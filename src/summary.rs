@@ -114,19 +114,27 @@ pub struct ConversionSummary {
     pub source_version: SourceVersion,
     /// The version of `rulec` that converted it ([`VERSION`]).
     pub rulec_version: String,
-    /// The number of rules accepted, by model.
+    /// The number of source rules with at least one retained kind, by model.
     pub accepted: BTreeMap<Model, usize>,
     /// The ids of the rules dropped, by reason name. See [`reason`] for
     /// the names `rulec` defines.
     pub dropped: BTreeMap<String, Vec<String>>,
-    /// The number of rules some of whose conditions are always false.
+    /// The number of retained rules, by Giganto kind name, for every source.
+    #[serde(default)]
+    pub rules_by_kind: BTreeMap<String, usize>,
+    /// Source rule ids retained for some kinds but dropped for others:
+    /// each dropped kind name maps to its reason.
+    #[serde(default)]
+    pub partially_dropped: BTreeMap<String, BTreeMap<String, String>>,
+    /// The number of retained rules some of whose conditions are always false.
     pub partly_never_true: usize,
-    /// How many of `partly_never_true` have such a condition under `not`.
+    /// How many of `partly_never_true` have such a condition under an odd
+    /// number of `not`s in identifiers used by the condition.
     pub partly_never_true_under_not: usize,
     /// The number of rules some of whose header values are missing.
     pub header_values_partly_missing: usize,
-    /// The number of rules that used each source field with no
-    /// counterpart, by field name.
+    /// The number of retained rules that used each source field with no
+    /// counterpart, once per field per rule, including unused identifiers.
     pub unmapped_fields: BTreeMap<String, usize>,
     /// The number of always-checked rules, by kind of raw event.
     pub always_check: Vec<KindCount>,
@@ -147,6 +155,8 @@ impl ConversionSummary {
             rulec_version: VERSION.to_string(),
             accepted: BTreeMap::new(),
             dropped: BTreeMap::new(),
+            rules_by_kind: BTreeMap::new(),
+            partially_dropped: BTreeMap::new(),
             partly_never_true: 0,
             partly_never_true_under_not: 0,
             header_values_partly_missing: 0,
@@ -171,22 +181,67 @@ impl ConversionSummary {
         self.dropped.get(reason).map_or(0, Vec::len)
     }
 
+    pub(crate) fn record_kind_dropped(&mut self, id: &str, kind: &str, why: &str) {
+        self.partially_dropped
+            .entry(id.to_string())
+            .or_default()
+            .insert(kind.to_string(), why.to_string());
+    }
+
     /// Fills the fields compilation decides from its statistics: the rules
-    /// of this source accepted, by model; the rules of this source left out,
-    /// as dropped for [`reason::UNSUPPORTED_REGEX`]; the always-checked
-    /// rules of this source, by kind; and the compile time and database
-    /// size, which are those of the whole compilation.
+    /// of this source accepted, once per source id by model; retained rules
+    /// by kind; per-kind regex exclusions and fully dropped sources using
+    /// the documented reason priority; always-checked rules by kind; and
+    /// the compile time and database size of the whole compilation.
+    /// Conversion-time kind failures recorded by the converter are combined
+    /// with compile exclusions before deciding full or partial rejection.
     pub fn apply_compile_stats(&mut self, stats: &CompileStats) {
         self.accepted = stats.accepted_for(self.source);
+        self.rules_by_kind = stats.rule_counts_for(self.source);
         for excluded in stats.excluded() {
             if excluded.source == self.source {
-                self.record_dropped(reason::UNSUPPORTED_REGEX, &excluded.source_rule_id);
+                if self.source == Source::EtOpen {
+                    self.record_dropped(reason::UNSUPPORTED_REGEX, &excluded.source_rule_id);
+                } else {
+                    self.record_kind_dropped(
+                        &excluded.source_rule_id,
+                        &crate::attrs::kind_name(excluded.kind),
+                        reason::UNSUPPORTED_REGEX,
+                    );
+                }
+            }
+        }
+        let failures = std::mem::take(&mut self.partially_dropped);
+        for (id, kinds) in failures {
+            if stats.contains_source_rule(self.source, &id) {
+                self.partially_dropped.insert(id, kinds);
+            } else if let Some(why) = kinds.values().min_by_key(|why| drop_priority(why)) {
+                self.record_dropped(why, &id);
             }
         }
         self.always_check = stats.always_check_for(self.source);
         self.compile_time = stats.compile_time();
         self.db_size = stats.db_size();
     }
+}
+
+// Same order as the SigmaHQ rejection contract in the crate documentation.
+fn drop_priority(why: &str) -> usize {
+    [
+        reason::BLOCKLIST,
+        reason::FORMAT_ERROR,
+        reason::MISSING_ATTRIBUTE,
+        reason::CORRELATION_RULE,
+        reason::NO_INPUT_KIND_MACOS,
+        reason::NO_INPUT_KIND,
+        reason::UNSUPPORTED_MODIFIER,
+        reason::PLACEHOLDER_VALUE_MISSING,
+        reason::KEYWORDS_WITHOUT_FIELD,
+        reason::UNSUPPORTED_REGEX,
+    ]
+    .iter()
+    .position(|name| why.split(':').next() == Some(*name))
+    .unwrap_or(usize::MAX)
 }
 
 /// An error reading a blocklist.

@@ -25,9 +25,24 @@ Local source downloads optionally use `GH_TOKEN` for the same purpose.
 For every source the example writes the unmodified conversion summary,
 its independently counted input total, accepted IDs, and an optional
 failure reason. It checks that accepted model counts plus dropped reason
-counts equal the input total, that accepted counts equal the rule list,
-that a dropped ID has exactly one entry/reason, and that recompilation of
-the complete accepted list excludes no rules.
+counts equal the input total, that model counts match distinct retained source
+IDs, that the sum of `rules_by_kind` equals the
+returned rule count and its per-kind breakdown, that a dropped ID has exactly
+one entry/reason, and that recompilation of the complete returned list
+excludes no rules. `accepted` counts each source rule once when at least one
+kind survives; `dropped` contains only source rules with no retained kind,
+using the earliest rejection reason in the crate documentation.
+`partially_dropped` lists dropped kinds and their reasons for partly retained
+source IDs. Accepted IDs are distinct even when several kinds survive.
+
+All matching mapping entries produce rules in table order. In particular,
+PowerShell `ps_script` produces Windows event log and AMSI rules.
+`partly_never_true`, `partly_never_true_under_not`, and `unmapped_fields`
+count retained output rules, not source rules. Unmapped fields count once
+per rule even in unused identifiers; never-true counts consider only
+identifiers used by `condition`. The under-not count requires an odd number
+of negations (including identifiers used under both parities); `not not`
+does not qualify.
 
 The independent ET reader includes only regular `.rules` files directly
 under `rules/`, allowing leading `./`. It excludes retired and reputation

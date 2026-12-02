@@ -171,9 +171,14 @@
 //! the result and accepts only fixed catalog columns, excluding normalized
 //! aliases of `unmapped` names too. The table excludes agent metadata and
 //! `logon_id_full`. `product`, `category`, and `service` match
-//! exactly, including absence; other logsource keys are ignored. Adding a
-//! mapping needs no converter code change. The data's header documents the
-//! same schema, and tests validate target fields and added conditions.
+//! exactly, including absence; other logsource keys are ignored. Every matching
+//! entry produces one rule, in table order; each (`logsource`, `kind`) pair
+//! must be unique. Rules share source id and source attributes but use each
+//! entry's kind, OS, fields, added conditions, keywords and prefilter.
+//! `ps_script` produces both Windows event log (4104) and AMSI rules. AMSI maps
+//! `ScriptBlockText` to `content_text` and adds `app_family: powershell`, without
+//! filtering `content_state`, so truncated `rate_limited` text can match too.
+//! The data's header documents the schema, and tests validate targets and guards.
 //!
 //! The converter maps field names and `fieldref` targets, preserving values,
 //! modifiers and conditions. Unmapped field conditions retain their original
@@ -211,7 +216,7 @@
 //!
 //! ## Dropped rules and partial conditions
 //!
-//! Each dropped rule has exactly one reason, in this priority order:
+//! Each fully dropped source rule has exactly one reason, in this priority order:
 //!
 //! 1. `blocklist` (only when an id can be read).
 //! 2. `format_error` or `missing_attribute` (missing Sigma `id` or `title`).
@@ -232,12 +237,22 @@
 //! returned rules exclude every compile failure and pass the catalog check.
 //! Whole-database compilation failure is an error, not a per-rule exclusion.
 //!
-//! `partly_never_true` counts rules with a never condition in identifiers
-//! actually used by `condition`; `partly_never_true_under_not` counts those
+//! Source-wide failures through placeholder validation are recorded once.
+//! Mapping conversion and regex failures are evaluated per kind. `accepted`
+//! counts a source rule once when any kind survives; `dropped` contains only
+//! sources with no retained kind, using the earliest reason above across kinds.
+//! `rules_by_kind` counts retained rules by Giganto kind name for every source.
+//! `partially_dropped` maps each partly retained source id to dropped kind names
+//! and reasons. Missing new fields deserialize as empty maps in older summaries.
+//! Accepted model counts plus dropped source counts equal the input source count;
+//! the sum of kind counts equals the number of returned rules.
+//!
+//! `partly_never_true` counts retained output rules with a never condition
+//! in identifiers actually used by `condition`; `partly_never_true_under_not` counts those
 //! with one under an odd number of `not`s. If an identifier appears with
 //! both parities it contributes to the latter. `unmapped_fields` counts
-//! rules per original source field, once per rule, including fields in
-//! unused identifiers. `header_values_partly_missing` is zero.
+//! retained output rules per original source field, once per rule, including
+//! fields in unused identifiers. `header_values_partly_missing` is zero.
 //!
 //! # Clumit Sigma
 //!
@@ -534,7 +549,9 @@
 //! [`catalog_fields`] also covers every Sysmon kind from
 //! `giganto-client::ingest::sysmon` (the exact struct columns except
 //! `endpoint`, including `logon_id_full`), `endpoint_windows_event_log`,
-//! `endpoint_journald`, and `endpoint_auditd`. Other raw kinds remain
+//! `endpoint_journald`, `endpoint_auditd`, `endpoint_amsi`, and `endpoint_etw`.
+//! AMSI exposes all `Amsi` columns except `endpoint`; ETW exposes all `Etw`
+//! columns except `endpoint` and `properties`. Other raw kinds remain
 //! uncataloged. These are catalog contracts; host record [`Event`]
 //! implementations are outside this version.
 //!
@@ -543,11 +560,12 @@
 //! `user_sid`, `user_data_xml`; auditd fixed columns are `serial` and
 //! `record_type`; journald has no fixed columns. [`catalog_field_prefixes`]
 //! returns `["event_data."]` for Windows event logs, `["fields."]` for
-//! journald and auditd, and an empty slice for other kinds. Prefixes require
+//! journald and auditd, `["properties."]` for ETW, and an empty slice for other
+//! kinds. `properties.<name>` gives that named ETW property value. Prefixes require
 //! a nonempty, case-preserved suffix: `event_data.CommandLine`,
-//! `fields.MESSAGE`, and `fields.a0` are known, while `event_data.` and
-//! `fields.` are not. [`field_status`] and [`unknown_fields`] check both
-//! fixed and dynamic names; [`catalog_fields`] returns fixed columns only.
+//! `fields.MESSAGE`, `fields.a0`, and `properties.CommandLine` are known,
+//! while `event_data.`, `fields.`, `properties.`, and `endpoint` are not.
+//! [`field_status`] and [`unknown_fields`] check both fixed and dynamic names; [`catalog_fields`] returns fixed columns only.
 //!
 //! Fixed columns use the network [value forms](#value-forms): strings give
 //! one UTF-8 [`FieldValue::Bytes`] (including one zero-length value for an

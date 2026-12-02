@@ -391,13 +391,66 @@ const WINDOWS_EVENT_LOG: &[&str] = &[
     "user_data_xml",
 ];
 
+const AMSI: &[&str] = &[
+    "app_name",
+    "app_family",
+    "content_name",
+    "session",
+    "process_id",
+    "process_start_time",
+    "process_image",
+    "user_sid",
+    "content_state",
+    "content_text",
+    "content_bytes",
+    "original_size",
+    "truncated",
+    "content_sha256",
+    "stored_sha256",
+    "suppressed_count",
+    "provider_dropped",
+];
+
+const ETW: &[&str] = &[
+    "provider",
+    "provider_guid",
+    "event_id",
+    "version",
+    "level",
+    "opcode",
+    "task",
+    "keywords",
+    "process_id",
+    "thread_id",
+    "process_start_time",
+    "process_image",
+];
+
+const SYSMON_SERVICE_STATE_CHANGE: &[&str] = &[
+    "agent_name",
+    "agent_id",
+    "state",
+    "version",
+    "schema_version",
+];
+
+const SYSMON_CONFIG_CHANGE: &[&str] = &[
+    "agent_name",
+    "agent_id",
+    "configuration",
+    "configuration_file_hash",
+];
+
+const SYSMON_ERROR: &[&str] = &["agent_name", "agent_id", "id", "description"];
+
 /// Returns the field names of `kind` in the catalog, or `None` if the
 /// catalog has no entry for the kind.
 ///
 /// The names are the record's column names, then its derived fields, in
 /// that order. The catalog covers the five network kinds, every Sysmon
-/// kind, Windows event logs, journald and auditd. Dynamic names are
-/// described by [`catalog_field_prefixes`].
+/// kind, Windows event logs, journald, auditd, AMSI and ETW. Dynamic names are
+/// described by [`catalog_field_prefixes`]. Host columns exclude `endpoint`;
+/// ETW also excludes its `properties` container from the fixed columns.
 #[must_use]
 pub fn catalog_fields(kind: RawEventKind) -> Option<&'static [&'static str]> {
     match kind {
@@ -425,6 +478,11 @@ pub fn catalog_fields(kind: RawEventKind) -> Option<&'static [&'static str]> {
         RawEventKind::RawAccessRead => Some(RAW_ACCESS_READ),
         RawEventKind::ProcessAccess => Some(PROCESS_ACCESS),
         RawEventKind::RegistryObjectAddDel => Some(REGISTRY_OBJECT_ADD_DEL),
+        RawEventKind::Amsi => Some(AMSI),
+        RawEventKind::Etw => Some(ETW),
+        RawEventKind::SysmonServiceStateChange => Some(SYSMON_SERVICE_STATE_CHANGE),
+        RawEventKind::SysmonConfigChange => Some(SYSMON_CONFIG_CHANGE),
+        RawEventKind::SysmonError => Some(SYSMON_ERROR),
         RawEventKind::WindowsEventLog => Some(WINDOWS_EVENT_LOG),
         RawEventKind::Journald => Some(&[]),
         RawEventKind::Auditd => Some(&["serial", "record_type"]),
@@ -434,11 +492,14 @@ pub fn catalog_fields(kind: RawEventKind) -> Option<&'static [&'static str]> {
 
 /// Returns the prefixes of dynamic field names for `kind`.
 ///
+/// Windows event logs use `event_data.`, journald and auditd use `fields.`,
+/// and ETW uses `properties.` for the value of the named property.
 /// A prefix must be followed by a nonempty, case-preserved source name.
 #[must_use]
 pub fn catalog_field_prefixes(kind: RawEventKind) -> &'static [&'static str] {
     match kind {
         RawEventKind::WindowsEventLog => &["event_data."],
+        RawEventKind::Etw => &["properties."],
         RawEventKind::Journald | RawEventKind::Auditd => &["fields."],
         _ => &[],
     }

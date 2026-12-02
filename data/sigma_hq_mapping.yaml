@@ -7,7 +7,8 @@
 # snake_case_column also excludes normalized aliases of unmapped names.
 # add: an optional AND map of target field conditions (lists are OR values).
 # keywords: an optional target field for keyword lists, with contains.
-# YAML aliases share data only; adding an entry requires no converter changes.
+# Every matching entry produces a rule, in table order. Each (logsource, kind)
+# pair must be unique. YAML aliases share data only.
 
 - logsource: {"category": "proxy"}
   kind: "http"
@@ -351,6 +352,14 @@
   unmapped: ["Keywords"]
   other: {"prefix": "event_data."}
   add: {"channel": ["Microsoft-Windows-PowerShell/Operational", "PowerShellCore/Operational"], "event_id": 4104}
+
+- logsource: {"product": "windows", "category": "ps_script"}
+  kind: "endpoint_amsi"
+  os: "windows"
+  fields: {"ScriptBlockText": "content_text"}
+  unmapped: ["EventID", "Channel", "Provider_Name", "Path", "ScriptBlockId", "MessageNumber", "MessageTotal"]
+  other: "none"
+  add: {"app_family": "powershell"}
 
 - logsource: {"product": "windows", "category": "ps_classic_start"}
   kind: "endpoint_windows_event_log"

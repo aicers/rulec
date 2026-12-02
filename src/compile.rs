@@ -2,7 +2,7 @@
 //! kind, and the residual conditions checked without vectorscan.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -47,6 +47,8 @@ pub struct ExcludedRule {
     pub source_rule_id: String,
     /// The detection model of the rule.
     pub model: Model,
+    /// The kind of raw event whose rule was excluded.
+    pub kind: RawEventKind,
     /// vectorscan's message.
     pub message: String,
 }
@@ -54,7 +56,8 @@ pub struct ExcludedRule {
 /// Statistics of one compilation.
 #[derive(Clone, Debug, Default)]
 pub struct CompileStats {
-    accepted: BTreeMap<(Source, Model), usize>,
+    accepted: BTreeMap<(Source, Model), BTreeSet<String>>,
+    rule_counts: BTreeMap<(Source, String), usize>,
     excluded: Vec<ExcludedRule>,
     always_check: BTreeMap<(Source, u32), KindCount>,
     compile_time: Duration,
@@ -65,17 +68,34 @@ impl CompileStats {
     /// Returns the number of rules compiled.
     #[must_use]
     pub fn accepted(&self) -> usize {
-        self.accepted.values().sum()
+        self.rule_counts.values().sum()
     }
 
-    /// Returns the number of rules of `source` compiled, by model.
+    /// Returns the number of distinct source rule ids compiled, by model.
+    /// A source rule compiled for several kinds counts once.
     #[must_use]
     pub fn accepted_for(&self, source: Source) -> BTreeMap<Model, usize> {
         self.accepted
             .iter()
             .filter(|((s, _), _)| *s == source)
-            .map(|((_, m), n)| (*m, *n))
+            .map(|((_, m), ids)| (*m, ids.len()))
             .collect()
+    }
+
+    /// Returns the number of compiled rules of `source`, by Giganto kind name.
+    #[must_use]
+    pub fn rule_counts_for(&self, source: Source) -> BTreeMap<String, usize> {
+        self.rule_counts
+            .iter()
+            .filter(|((s, _), _)| *s == source)
+            .map(|((_, kind), count)| (kind.clone(), *count))
+            .collect()
+    }
+
+    pub(crate) fn contains_source_rule(&self, source: Source, id: &str) -> bool {
+        self.accepted
+            .iter()
+            .any(|((s, _), ids)| *s == source && ids.contains(id))
     }
 
     /// Returns the rules left out, with vectorscan's message for each.
@@ -396,6 +416,7 @@ where
                 source: rule.source(),
                 source_rule_id: rule.source_rule_id().to_string(),
                 model: rule.model(),
+                kind: rule.kind(),
                 message: compile_message(e),
             });
             continue;
@@ -439,9 +460,14 @@ where
                 })
                 .count += 1;
         }
-        *stats
+        stats
             .accepted
             .entry((rule.source(), rule.model()))
+            .or_default()
+            .insert(rule.source_rule_id().to_string());
+        *stats
+            .rule_counts
+            .entry((rule.source(), crate::attrs::kind_name(rule.kind())))
             .or_default() += 1;
         compiled.push(CompiledRule { rule, expr, fields });
     }
