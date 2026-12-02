@@ -207,6 +207,9 @@ fn validate(input_count: usize, summary: &ConversionSummary, rules: &[rulec::Rul
     if !compiled.stats().excluded().is_empty() || compiled.stats().accepted() != rules.len() {
         return Err("accepted rules were excluded on recompilation".into());
     }
+    if compiled.stats().accepted_for(summary.source) != summary.accepted {
+        return Err("accepted source counts differ from retained rules".into());
+    }
     Ok(())
 }
 
@@ -358,7 +361,12 @@ mod tests {
             },
         );
         summary.apply_compile_stats(compiled.stats());
-        assert!(validate(1, &summary, &[rule.clone(), other]).is_ok());
+        assert!(validate(1, &summary, &[rule.clone(), other.clone()]).is_ok());
+        let mut wrong_accepted = summary.clone();
+        wrong_accepted.accepted.insert(rule.model(), 2);
+        assert!(validate(2, &wrong_accepted, &[rule.clone(), other.clone()]).is_err());
+        wrong_accepted.accepted = [(rulec::Model::EtSignature, 1)].into();
+        assert!(validate(1, &wrong_accepted, &[rule.clone(), other]).is_err());
         summary.rules_by_kind.insert("endpoint_amsi".into(), 2);
         assert!(validate(1, &summary, std::slice::from_ref(&rule)).is_err());
         summary.apply_compile_stats(compile([rule.clone()]).unwrap().stats());

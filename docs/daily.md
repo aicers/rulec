@@ -25,7 +25,8 @@ Local source downloads optionally use `GH_TOKEN` for the same purpose.
 For every source the example writes the unmodified conversion summary,
 its independently counted input total, accepted IDs, and an optional
 failure reason. It checks that accepted model counts plus dropped reason
-counts equal the input total, that the sum of `rules_by_kind` equals the
+counts equal the input total, that model counts match distinct retained source
+IDs, that the sum of `rules_by_kind` equals the
 returned rule count and its per-kind breakdown, that a dropped ID has exactly
 one entry/reason, and that recompilation of the complete returned list
 excludes no rules. `accepted` counts each source rule once when at least one

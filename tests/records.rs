@@ -303,6 +303,69 @@ fn summary_takes_compile_stats() {
 }
 
 #[test]
+fn multi_kind_compile_summaries_keep_sources_and_exclusions_separate() {
+    let mut rules = Vec::new();
+    for source in [Source::SigmaHq, Source::SigmaHqEmerging, Source::EtOpen] {
+        let model = if source == Source::EtOpen {
+            Model::EtSignature
+        } else {
+            Model::SigmaSignature
+        };
+        for (kind, field, pattern) in [
+            ("endpoint_amsi", "content_text", "needle"),
+            (
+                "endpoint_windows_event_log",
+                "event_data.ScriptBlockText",
+                if source == Source::SigmaHqEmerging {
+                    "(?<=a)b"
+                } else {
+                    "needle"
+                },
+            ),
+        ] {
+            rules.push(Rule::from_yaml(&format!(
+                "source: {source}\nsource_rule_id: shared\nmodel: {model}\ntitle: synthetic\nlogsource: {{category: {kind}}}\ndetection:\n  selection: {{{field}|re: '{pattern}'}}\n  condition: selection\n"
+            )).unwrap());
+        }
+    }
+    let compiled = compile(rules).unwrap();
+    assert_eq!(compiled.stats().accepted(), 5);
+    assert_eq!(compiled.stats().excluded().len(), 1);
+    for source in [Source::SigmaHq, Source::SigmaHqEmerging, Source::EtOpen] {
+        let mut summary = ConversionSummary::new(source, source_version());
+        summary.apply_compile_stats(compiled.stats());
+        assert_eq!(summary.accepted.values().sum::<usize>(), 1);
+        assert!(summary.dropped.is_empty());
+        let expected_kinds = if source == Source::SigmaHqEmerging {
+            [("endpoint_amsi".into(), 1)].into()
+        } else {
+            [
+                ("endpoint_amsi".into(), 1),
+                ("endpoint_windows_event_log".into(), 1),
+            ]
+            .into()
+        };
+        assert_eq!(summary.rules_by_kind, expected_kinds);
+        if source == Source::SigmaHqEmerging {
+            assert_eq!(
+                summary.partially_dropped,
+                [(
+                    "shared".into(),
+                    [(
+                        "endpoint_windows_event_log".into(),
+                        reason::UNSUPPORTED_REGEX.into(),
+                    )]
+                    .into(),
+                )]
+                .into()
+            );
+        } else {
+            assert!(summary.partially_dropped.is_empty());
+        }
+    }
+}
+
+#[test]
 fn records_round_trip_through_json() {
     let version = source_version();
     let json = serde_json::to_string(&version).unwrap();
