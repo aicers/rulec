@@ -331,27 +331,27 @@ fn convert(
             continue;
         }
         let source_id = get(&node, "id").and_then(text).filter(|s| !s.is_empty());
-        let id = source_id.unwrap_or(&path);
         if source_id.is_some_and(|id| blocklist.contains(source, id)) {
-            summary.record_dropped(reason::BLOCKLIST, id);
+            summary.record_dropped(reason::BLOCKLIST, &path);
             continue;
         }
         match convert_rule(&node, source, mappings) {
             Ok(entries) => {
                 for (kind, result) in entries {
                     match result {
-                        Ok((rule, unmapped)) => {
+                        Ok((mut rule, unmapped)) => {
+                            rule.source_rule_path = Some(path.clone());
                             diagnostics.insert(
-                                (id.to_string(), crate::attrs::kind_name(rule.kind())),
+                                (path.clone(), crate::attrs::kind_name(rule.kind())),
                                 unmapped,
                             );
                             rules.push(rule);
                         }
-                        Err(why) => summary.record_kind_dropped(id, &kind, &why),
+                        Err(why) => summary.record_kind_dropped(&path, &kind, &why),
                     }
                 }
             }
-            Err(why) => summary.record_dropped(&why, id),
+            Err(why) => summary.record_dropped(&why, &path),
         }
     }
     let compiled = compile(rules)?;
@@ -362,7 +362,7 @@ fn convert(
         summary.partly_never_true += usize::from(some);
         summary.partly_never_true_under_not += usize::from(under_not);
         if let Some(unmapped) = diagnostics.get(&(
-            rule.source_rule_id().to_string(),
+            rule.source_rule_key().to_string(),
             crate::attrs::kind_name(rule.kind()),
         )) {
             for name in unmapped {
@@ -978,14 +978,17 @@ mod tests {
                         converted
                             .summary
                             .partially_dropped
-                            .get("synthetic")
+                            .get("synthetic.yml")
                             .unwrap()
                             .get("endpoint_amsi")
                             .map(String::as_str),
                         Some(why)
                     );
                 } else {
-                    assert_eq!(converted.summary.dropped.get(why).unwrap(), &["synthetic"]);
+                    assert_eq!(
+                        converted.summary.dropped.get(why).unwrap(),
+                        &["synthetic.yml"]
+                    );
                     assert!(converted.summary.partially_dropped.is_empty());
                 }
             }

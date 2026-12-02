@@ -26,14 +26,15 @@ For every source the example writes the unmodified conversion summary,
 its independently counted input total, accepted IDs, and an optional
 failure reason. It checks that accepted model counts plus dropped reason
 counts equal the input total, that model counts match distinct retained source
-IDs, that the sum of `rules_by_kind` equals the
-returned rule count and its per-kind breakdown, that a dropped ID has exactly
+keys (Sigma file paths or ET Open SIDs), that the sum of `rules_by_kind` equals
+the returned rule count and its per-kind breakdown, that a dropped key has exactly
 one entry/reason, and that recompilation of the complete returned list
 excludes no rules. `accepted` counts each source rule once when at least one
 kind survives; `dropped` contains only source rules with no retained kind,
 using the earliest rejection reason in the crate documentation.
 `partially_dropped` lists dropped kinds and their reasons for partly retained
-source IDs. Accepted IDs are distinct even when several kinds survive.
+source file paths. Sigma files count separately even when their IDs are equal.
+Accepted IDs are distinct even when several files or kinds survive.
 
 All matching mapping entries produce rules in table order. In particular,
 PowerShell `ps_script` produces Windows event log and AMSI rules.
@@ -57,8 +58,9 @@ Malformed selected YAML still counts as an input to be rejected.
 The baseline is the last successful **scheduled** run on the default
 branch, excluding the current run. Manual and PR runs never become the
 baseline. `changes.json` records source and rulec versions before/after,
-model and rejection-reason count deltas, newly dropped IDs, and newly
-accepted IDs. The initial run explicitly reports no baseline. A missing,
+model and rejection-reason count deltas, newly dropped source keys
+(Sigma file paths or ET Open SIDs), and newly accepted IDs.
+The initial run explicitly reports no baseline. A missing,
 expired, or unreadable artifact on an existing baseline is recorded as
 an unavailable comparison with its reason. It never silently substitutes
 an older run or calls a retrieval failure the first run.

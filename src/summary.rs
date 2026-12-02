@@ -116,13 +116,14 @@ pub struct ConversionSummary {
     pub rulec_version: String,
     /// The number of source rules with at least one retained kind, by model.
     pub accepted: BTreeMap<Model, usize>,
-    /// The ids of the rules dropped, by reason name. See [`reason`] for
-    /// the names `rulec` defines.
+    /// The source accounting keys of rules dropped, by reason name:
+    /// Sigma file paths when available, otherwise ids; ET Open SIDs.
+    /// See [`reason`] for the names `rulec` defines.
     pub dropped: BTreeMap<String, Vec<String>>,
     /// The number of retained rules, by Giganto kind name, for every source.
     #[serde(default)]
     pub rules_by_kind: BTreeMap<String, usize>,
-    /// Source rule ids retained for some kinds but dropped for others:
+    /// Source accounting keys retained for some kinds but dropped for others:
     /// each dropped kind name maps to its reason.
     #[serde(default)]
     pub partially_dropped: BTreeMap<String, BTreeMap<String, String>>,
@@ -167,12 +168,12 @@ impl ConversionSummary {
         }
     }
 
-    /// Records a rule dropped for `reason`.
-    pub fn record_dropped(&mut self, reason: &str, source_rule_id: &str) {
+    /// Records a source accounting key dropped for `reason`.
+    pub fn record_dropped(&mut self, reason: &str, source_rule_key: &str) {
         self.dropped
             .entry(reason.to_string())
             .or_default()
-            .push(source_rule_id.to_string());
+            .push(source_rule_key.to_string());
     }
 
     /// Returns the number of rules dropped for `reason`.
@@ -181,16 +182,16 @@ impl ConversionSummary {
         self.dropped.get(reason).map_or(0, Vec::len)
     }
 
-    pub(crate) fn record_kind_dropped(&mut self, id: &str, kind: &str, why: &str) {
+    pub(crate) fn record_kind_dropped(&mut self, key: &str, kind: &str, why: &str) {
         self.partially_dropped
-            .entry(id.to_string())
+            .entry(key.to_string())
             .or_default()
             .insert(kind.to_string(), why.to_string());
     }
 
     /// Fills the fields compilation decides from its statistics: the rules
-    /// of this source accepted, once per source id by model; retained rules
-    /// by kind; per-kind regex exclusions and fully dropped sources using
+    /// of this source accepted, once per source accounting key by model;
+    /// retained rules by kind; per-kind regex exclusions and fully dropped sources using
     /// the documented reason priority; always-checked rules by kind; and
     /// the compile time and database size of the whole compilation.
     /// Conversion-time kind failures recorded by the converter are combined
@@ -204,7 +205,10 @@ impl ConversionSummary {
                     self.record_dropped(reason::UNSUPPORTED_REGEX, &excluded.source_rule_id);
                 } else {
                     self.record_kind_dropped(
-                        &excluded.source_rule_id,
+                        excluded
+                            .source_rule_path
+                            .as_deref()
+                            .unwrap_or(&excluded.source_rule_id),
                         &crate::attrs::kind_name(excluded.kind),
                         reason::UNSUPPORTED_REGEX,
                     );
@@ -212,11 +216,11 @@ impl ConversionSummary {
             }
         }
         let failures = std::mem::take(&mut self.partially_dropped);
-        for (id, kinds) in failures {
-            if stats.contains_source_rule(self.source, &id) {
-                self.partially_dropped.insert(id, kinds);
+        for (key, kinds) in failures {
+            if stats.contains_source_rule(self.source, &key) {
+                self.partially_dropped.insert(key, kinds);
             } else if let Some(why) = kinds.values().min_by_key(|why| drop_priority(why)) {
-                self.record_dropped(why, &id);
+                self.record_dropped(why, &key);
             }
         }
         self.always_check = stats.always_check_for(self.source);
@@ -325,7 +329,7 @@ impl Blocklist {
             .filter(|rule| {
                 let blocked = self.contains(rule.source(), rule.source_rule_id());
                 if blocked {
-                    summary.record_dropped(reason::BLOCKLIST, rule.source_rule_id());
+                    summary.record_dropped(reason::BLOCKLIST, rule.source_rule_key());
                 }
                 !blocked
             })

@@ -19,6 +19,8 @@ use crate::{
 pub struct Rule {
     source: Source,
     source_rule_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_rule_path: Option<String>,
     model: Model,
     title: String,
     source_rule_rev: Option<u64>,
@@ -160,6 +162,10 @@ impl Rule {
             }
         };
         let optional = |key: &str| get(key).map(|v| scalar_attr(key, v)).transpose();
+        let source_rule_path = optional("source_rule_path")?;
+        if source_rule_path.as_deref() == Some("") {
+            return Err(attr_err("source_rule_path", "is empty"));
+        }
         let license = optional("license")?;
         let severity = optional("severity")?;
         let classification = optional("classification")?;
@@ -200,6 +206,7 @@ impl Rule {
         Ok(Self {
             source,
             source_rule_id,
+            source_rule_path,
             model,
             title,
             source_rule_rev,
@@ -229,6 +236,25 @@ impl Rule {
     #[must_use]
     pub fn source_rule_id(&self) -> &str {
         &self.source_rule_id
+    }
+
+    /// Returns the source file path relative to the selected Sigma directory,
+    /// if the rule carries one.
+    #[must_use]
+    pub fn source_rule_path(&self) -> Option<&str> {
+        self.source_rule_path.as_deref()
+    }
+
+    /// Returns the source accounting key: a Sigma file path when available,
+    /// otherwise the source id. ET Open always uses its SID.
+    #[must_use]
+    pub fn source_rule_key(&self) -> &str {
+        if self.source == Source::EtOpen {
+            self.source_rule_id()
+        } else {
+            self.source_rule_path()
+                .unwrap_or_else(|| self.source_rule_id())
+        }
     }
 
     /// Returns the detection model the rule belongs to.
