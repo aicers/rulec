@@ -592,7 +592,7 @@ fn journald_keywords_and_named_fields_and_audit_prefixes() {
 }
 
 #[test]
-fn dropped_reasons_ids_paths_and_priority() {
+fn dropped_reasons_paths_and_priority() {
     let mut cases = vec![
         (
             "blocked",
@@ -721,7 +721,7 @@ fn dropped_reasons_ids_paths_and_priority() {
             c.summary
                 .dropped
                 .get(why)
-                .is_some_and(|ids| ids.iter().any(|actual| actual == id)),
+                .is_some_and(|ids| ids.iter().any(|actual| actual == &format!("{id}.yml"))),
             "{id}: {why} {:?}",
             c.summary.dropped
         );
@@ -1097,7 +1097,7 @@ fn emerging_status_and_source_specific_blocklist() {
     assert_accepted(&c, 0);
     assert_eq!(
         c.summary.dropped.get(reason::BLOCKLIST).unwrap(),
-        &["shared"]
+        &["deprecated/kept.yaml"]
     );
     assert_eq!(
         c.summary.source_version.content_digest,
@@ -1140,7 +1140,7 @@ fn blocklist_matches_only_source_ids_not_fallback_paths() {
     assert_accepted(&conversion, 0);
     assert_eq!(
         conversion.summary.dropped.get(reason::BLOCKLIST).unwrap(),
-        &["blocked"]
+        &["blocked.yml"]
     );
     assert_eq!(
         conversion
@@ -1467,7 +1467,7 @@ fn ps_script_partial_and_total_rejections_preserve_source_accounting() {
             assert_eq!(
                 converted.summary.partially_dropped,
                 [(
-                    "bad-regex".into(),
+                    "synthetic.yml".into(),
                     [(
                         "endpoint_windows_event_log".into(),
                         reason::UNSUPPORTED_REGEX.into()
@@ -1505,7 +1505,7 @@ fn ps_script_partial_and_total_rejections_preserve_source_accounting() {
             .dropped
             .get(reason::KEYWORDS_WITHOUT_FIELD)
             .unwrap(),
-        &["keywords"]
+        &["synthetic.yml"]
     );
     assert!(keywords.summary.partially_dropped.is_empty());
     let unsupported = convert_one(&simple(
@@ -1520,6 +1520,134 @@ fn ps_script_partial_and_total_rejections_preserve_source_accounting() {
             .dropped
             .get("unsupported_modifier:unknown")
             .unwrap(),
-        &["modifier"]
+        &["synthetic.yml"]
     );
+}
+
+#[test]
+fn duplicate_sigma_ids_are_accounted_for_by_source_file() {
+    let make = |fields: &str| {
+        simple(
+            "shared",
+            "{product: windows, category: ps_script}",
+            fields,
+            "selection",
+        )
+    };
+    let mapped = make("{ScriptBlockText: needle}");
+    let unmapped = make("{Path: example}");
+    let partial = make("{Path|re: '(?<=a)b'}");
+    let rejected = make("{ScriptBlockText|re: '(?<=a)b'}");
+    let keywords = source_rule(
+        "shared",
+        "{product: windows, category: ps_script}",
+        "  selection: [needle]\n  condition: selection\n",
+    );
+    for source in [Source::SigmaHq, Source::SigmaHqEmerging] {
+        for (first, second, accepted, dropped, unmapped_count, partial_path) in [
+            (&unmapped, &mapped, 2, 0, 1, None),
+            (&mapped, &unmapped, 2, 0, 1, None),
+            (&unmapped, &unmapped, 2, 0, 2, None),
+            (&mapped, &rejected, 1, 1, 0, None),
+            (&rejected, &mapped, 1, 1, 0, None),
+            (&keywords, &mapped, 1, 1, 0, None),
+            (&mapped, &keywords, 1, 1, 0, None),
+            (&partial, &rejected, 1, 1, 1, Some("first/shared.yml")),
+            (&rejected, &partial, 1, 1, 1, Some("second/shared.yml")),
+            (&keywords, &rejected, 0, 2, 0, None),
+            (&rejected, &keywords, 0, 2, 0, None),
+            (&rejected, &rejected, 0, 2, 0, None),
+        ] {
+            let converted = if source == Source::SigmaHq {
+                convert_sigma_hq(
+                    &release(&[
+                        ("rules/first/shared.yml", first),
+                        ("rules/second/shared.yml", second),
+                    ]),
+                    None,
+                    &Blocklist::default(),
+                )
+            } else {
+                convert_sigma_hq_emerging(
+                    &archive(
+                        &[
+                            (
+                                "sigma/rules-emerging-threats/first/shared.yml",
+                                first.as_bytes(),
+                            ),
+                            (
+                                "sigma/rules-emerging-threats/second/shared.yml",
+                                second.as_bytes(),
+                            ),
+                        ],
+                        SHA,
+                        &[Some(MTIME); 2],
+                    ),
+                    &Blocklist::default(),
+                )
+            }
+            .unwrap();
+            let summary = &converted.summary;
+            assert_eq!(summary.accepted.values().sum::<usize>(), accepted);
+            assert_eq!(
+                summary.dropped.values().map(Vec::len).sum::<usize>(),
+                dropped
+            );
+            assert_eq!(accepted + dropped, 2);
+            assert_eq!(
+                summary.unmapped_fields,
+                if unmapped_count == 0 {
+                    Default::default()
+                } else {
+                    [("Path".into(), unmapped_count)].into()
+                }
+            );
+            if let Some(path) = partial_path {
+                assert_eq!(
+                    summary.partially_dropped,
+                    [(
+                        path.into(),
+                        [(
+                            "endpoint_windows_event_log".into(),
+                            reason::UNSUPPORTED_REGEX.into()
+                        )]
+                        .into()
+                    )]
+                    .into()
+                );
+            } else {
+                assert!(summary.partially_dropped.is_empty());
+            }
+            let mut expected_drops = std::collections::BTreeMap::<String, Vec<String>>::new();
+            for (path, text) in [("first/shared.yml", first), ("second/shared.yml", second)] {
+                let why = if text == &keywords {
+                    Some(reason::KEYWORDS_WITHOUT_FIELD)
+                } else if text == &rejected {
+                    Some(reason::UNSUPPORTED_REGEX)
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    expected_drops
+                        .entry(why.into())
+                        .or_default()
+                        .push(path.into());
+                }
+            }
+            assert_eq!(summary.dropped, expected_drops);
+            for rule in &converted.rules {
+                assert_eq!(rule.source_rule_id(), "shared");
+                assert!(matches!(
+                    rule.source_rule_path(),
+                    Some("first/shared.yml" | "second/shared.yml")
+                ));
+            }
+            // Source identity must survive persisted bundles and recompilation.
+            let bundle = rulec::RuleBundle::new(source, converted.rules.clone()).unwrap();
+            let restored = rulec::RuleBundle::from_bytes(&bundle.to_bytes().unwrap()).unwrap();
+            assert_eq!(restored.rules(), converted.rules);
+            let compiled = compile(restored.into_rules()).unwrap();
+            assert_eq!(compiled.stats().accepted_for(source), summary.accepted);
+        }
+    }
 }

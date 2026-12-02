@@ -411,6 +411,40 @@ fn records_round_trip_through_json() {
 }
 
 #[test]
+fn source_paths_preserve_et_sid_accounting_and_legacy_rules() {
+    for source in [Source::EtOpen, Source::SigmaHq, Source::SigmaHqEmerging] {
+        let model = if source == Source::EtOpen {
+            "EtSignature"
+        } else {
+            "SigmaSignature"
+        };
+        let base = format!(
+            "source: {source}\nsource_rule_id: shared\nmodel: {model}\ntitle: synthetic\nlogsource: {{category: http}}\ndetection:\n  s: {{uri: needle}}\n  condition: s\n"
+        );
+        let legacy = Rule::from_yaml(&base).unwrap();
+        assert_eq!(legacy.source_rule_path(), None);
+        assert_eq!(legacy.source_rule_key(), "shared");
+        let json = serde_json::to_value(&legacy).unwrap();
+        assert!(json.get("source_rule_path").is_none());
+        assert_eq!(serde_json::from_value::<Rule>(json).unwrap(), legacy);
+        let rules: Vec<_> = ["first.yml", "second.yml"]
+            .into_iter()
+            .map(|path| {
+                let rule = Rule::from_yaml(&format!("{base}source_rule_path: {path}\n")).unwrap();
+                assert_eq!(rule.source_rule_path(), Some(path));
+                rule
+            })
+            .collect();
+        let stats = compile(rules).unwrap();
+        assert_eq!(
+            stats.stats().accepted_for(source).values().sum::<usize>(),
+            if source == Source::EtOpen { 1 } else { 2 }
+        );
+        assert!(Rule::from_yaml(&format!("{base}source_rule_path: ''\n")).is_err());
+    }
+}
+
+#[test]
 fn old_summaries_default_new_kind_fields_to_empty() {
     let summary = ConversionSummary::new(Source::SigmaHq, source_version());
     let mut old = serde_json::to_value(&summary).unwrap();

@@ -173,26 +173,26 @@ fn validate(input_count: usize, summary: &ConversionSummary, rules: &[rulec::Rul
         return Err(format!("accounting mismatch: input={input_count}, accepted={accepted}, dropped={dropped}, rules={}", rules.len()).into());
     }
     let mut reasons = BTreeMap::new();
-    for (reason, ids) in &summary.dropped {
-        for id in ids {
-            if reasons.insert(id, reason).is_some() {
-                return Err(format!("dropped id {id} has more than one reason/entry").into());
+    for (reason, keys) in &summary.dropped {
+        for key in keys {
+            if reasons.insert(key.as_str(), reason).is_some() {
+                return Err(format!("dropped source {key} has more than one reason/entry").into());
             }
         }
     }
-    let mut accepted_ids = BTreeSet::new();
+    let mut accepted_keys = BTreeSet::new();
     for rule in rules {
-        accepted_ids.insert(rule.source_rule_id());
-        if reasons.contains_key(&rule.source_rule_id().to_string()) {
-            return Err("retained source id also appears in dropped".into());
+        accepted_keys.insert(rule.source_rule_key());
+        if reasons.contains_key(rule.source_rule_key()) {
+            return Err("retained source also appears in dropped".into());
         }
     }
-    for (id, kinds) in &summary.partially_dropped {
-        if !accepted_ids.contains(id.as_str())
+    for (key, kinds) in &summary.partially_dropped {
+        if !accepted_keys.contains(key.as_str())
             || kinds.is_empty()
             || kinds.keys().any(|kind| {
                 rules.iter().any(|rule| {
-                    rule.source_rule_id() == id
+                    rule.source_rule_key() == key
                         && kind.parse::<giganto_client::RawEventKind>().ok() == Some(rule.kind())
                 })
             })
@@ -345,8 +345,8 @@ mod tests {
 
     #[test]
     fn accepts_multiple_kinds_per_source_and_checks_kind_counts_and_partial_drops() {
-        let rule = rulec::Rule::from_yaml("source: sigma_hq\nsource_rule_id: synthetic\nmodel: SigmaSignature\ntitle: test\nlogsource: {category: endpoint_amsi}\ndetection:\n  s: {content_text: needle}\n  condition: s").unwrap();
-        let other = rulec::Rule::from_yaml("source: sigma_hq\nsource_rule_id: synthetic\nmodel: SigmaSignature\ntitle: test\nlogsource: {category: endpoint_windows_event_log}\ndetection:\n  s: {event_data.ScriptBlockText: needle}\n  condition: s").unwrap();
+        let rule = rulec::Rule::from_yaml("source: sigma_hq\nsource_rule_id: synthetic\nsource_rule_path: first.yml\nmodel: SigmaSignature\ntitle: test\nlogsource: {category: endpoint_amsi}\ndetection:\n  s: {content_text: needle}\n  condition: s").unwrap();
+        let other = rulec::Rule::from_yaml("source: sigma_hq\nsource_rule_id: synthetic\nsource_rule_path: first.yml\nmodel: SigmaSignature\ntitle: test\nlogsource: {category: endpoint_windows_event_log}\ndetection:\n  s: {event_data.ScriptBlockText: needle}\n  condition: s").unwrap();
         let compiled = compile([rule.clone(), other.clone()]).unwrap();
         let mut summary = ConversionSummary::new(
             Source::SigmaHq,
@@ -362,6 +362,14 @@ mod tests {
         );
         summary.apply_compile_stats(compiled.stats());
         assert!(validate(1, &summary, &[rule.clone(), other.clone()]).is_ok());
+        let second = rulec::Rule::from_yaml("source: sigma_hq\nsource_rule_id: synthetic\nsource_rule_path: second.yml\nmodel: SigmaSignature\ntitle: test\nlogsource: {category: endpoint_amsi}\ndetection:\n  s: {content_text: needle}\n  condition: s").unwrap();
+        let mut duplicates = summary.clone();
+        duplicates.apply_compile_stats(compile([rule.clone(), second.clone()]).unwrap().stats());
+        assert!(validate(2, &duplicates, &[rule.clone(), second]).is_ok());
+        let mut mixed = summary.clone();
+        mixed.record_dropped(rulec::reason::UNSUPPORTED_REGEX, "second.yml");
+        assert!(validate(2, &mixed, &[rule.clone(), other.clone()]).is_ok());
+
         let mut wrong_accepted = summary.clone();
         wrong_accepted.accepted.insert(rule.model(), 2);
         assert!(validate(2, &wrong_accepted, &[rule.clone(), other.clone()]).is_err());
@@ -371,7 +379,7 @@ mod tests {
         assert!(validate(1, &summary, std::slice::from_ref(&rule)).is_err());
         summary.apply_compile_stats(compile([rule.clone()]).unwrap().stats());
         summary.partially_dropped.insert(
-            "synthetic".into(),
+            "first.yml".into(),
             [(
                 "endpoint_windows_event_log".into(),
                 "unsupported_regex".into(),
@@ -381,7 +389,7 @@ mod tests {
         assert!(validate(1, &summary, std::slice::from_ref(&rule)).is_ok());
         summary
             .partially_dropped
-            .get_mut("synthetic")
+            .get_mut("first.yml")
             .unwrap()
             .insert("endpoint_amsi".into(), "unsupported_regex".into());
         assert!(validate(1, &summary, &[rule]).is_err());

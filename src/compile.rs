@@ -45,6 +45,8 @@ pub struct ExcludedRule {
     pub source: Source,
     /// The id of the rule in its source.
     pub source_rule_id: String,
+    /// The source file path, if the rule carries one.
+    pub source_rule_path: Option<String>,
     /// The detection model of the rule.
     pub model: Model,
     /// The kind of raw event whose rule was excluded.
@@ -71,14 +73,15 @@ impl CompileStats {
         self.rule_counts.values().sum()
     }
 
-    /// Returns the number of distinct source rule ids compiled, by model.
+    /// Returns the number of distinct source rules compiled, by model:
+    /// Sigma file paths when available, otherwise ids; ET Open SIDs.
     /// A source rule compiled for several kinds counts once.
     #[must_use]
     pub fn accepted_for(&self, source: Source) -> BTreeMap<Model, usize> {
         self.accepted
             .iter()
             .filter(|((s, _), _)| *s == source)
-            .map(|((_, m), ids)| (*m, ids.len()))
+            .map(|((_, m), keys)| (*m, keys.len()))
             .collect()
     }
 
@@ -92,10 +95,10 @@ impl CompileStats {
             .collect()
     }
 
-    pub(crate) fn contains_source_rule(&self, source: Source, id: &str) -> bool {
+    pub(crate) fn contains_source_rule(&self, source: Source, key: &str) -> bool {
         self.accepted
             .iter()
-            .any(|((s, _), ids)| *s == source && ids.contains(id))
+            .any(|((s, _), keys)| *s == source && keys.contains(key))
     }
 
     /// Returns the rules left out, with vectorscan's message for each.
@@ -415,6 +418,7 @@ where
             stats.excluded.push(ExcludedRule {
                 source: rule.source(),
                 source_rule_id: rule.source_rule_id().to_string(),
+                source_rule_path: rule.source_rule_path().map(str::to_string),
                 model: rule.model(),
                 kind: rule.kind(),
                 message: compile_message(e),
@@ -464,7 +468,7 @@ where
             .accepted
             .entry((rule.source(), rule.model()))
             .or_default()
-            .insert(rule.source_rule_id().to_string());
+            .insert(rule.source_rule_key().to_string());
         *stats
             .rule_counts
             .entry((rule.source(), crate::attrs::kind_name(rule.kind())))

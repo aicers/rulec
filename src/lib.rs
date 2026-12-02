@@ -230,8 +230,7 @@
 //!
 //! The corresponding constants live in [`reason`]; `UNSUPPORTED_MODIFIER`
 //! is the prefix, and [`ReadError::reason`] alone does not append the name.
-//! Dropped lists use the Sigma id where readable, otherwise the file path
-//! relative to the selected directory, for example
+//! Dropped lists use the file path relative to the selected directory, for example
 //! `windows/process_creation/proc_creation_win_x.yml`. Compilation fills the
 //! accepted count, regex exclusions, always-check counts, time and DB size;
 //! returned rules exclude every compile failure and pass the catalog check.
@@ -242,10 +241,14 @@
 //! counts a source rule once when any kind survives; `dropped` contains only
 //! sources with no retained kind, using the earliest reason above across kinds.
 //! `rules_by_kind` counts retained rules by Giganto kind name for every source.
-//! `partially_dropped` maps each partly retained source id to dropped kind names
+//! `partially_dropped` maps each partly retained source file path to dropped kind names
 //! and reasons. Missing new fields deserialize as empty maps in older summaries.
 //! Accepted model counts plus dropped source counts equal the input source count;
 //! the sum of kind counts equals the number of returned rules.
+//! Sigma source rules are counted per file even when their ids are equal.
+//! Converted rules retain this path as `source_rule_path` through serialization
+//! and recompilation; their original `source_rule_id` is unchanged. Rules without
+//! a path fall back to their id for accounting. ET Open always counts unique SIDs.
 //!
 //! `partly_never_true` counts retained output rules with a never condition
 //! in identifiers actually used by `condition`; `partly_never_true_under_not` counts those
@@ -281,6 +284,7 @@
 //! | --- | --- | --- |
 //! | `source` | `et_open`, `sigma_hq` or `sigma_hq_emerging` ([`Source`]) | yes |
 //! | `source_rule_id` | the rule's id in the source (ET `sid`, Sigma `id`) | yes |
+//! | `source_rule_path` | source file path relative to the selected Sigma directory | no |
 //! | `model` | `EtSignature`, `EtPolicySignature` or `SigmaSignature` ([`Model`]) | yes |
 //! | `title` | the title | yes |
 //! | `source_rule_rev` | ET `rev` | no |
