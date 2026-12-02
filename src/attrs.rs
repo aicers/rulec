@@ -144,6 +144,30 @@ name_impls!(
 );
 name_impls!(Os, "OS", [Windows, Linux, Macos]);
 
+// RawEventKind parses Giganto names but does not expose their string form.
+pub(crate) fn kind_name(kind: giganto_client::RawEventKind) -> String {
+    use giganto_client::RawEventKind;
+
+    match kind {
+        RawEventKind::WindowsEventLog => "endpoint_windows_event_log".into(),
+        RawEventKind::Journald => "endpoint_journald".into(),
+        RawEventKind::Auditd => "endpoint_auditd".into(),
+        RawEventKind::HostState => "endpoint_host_state".into(),
+        RawEventKind::Amsi => "endpoint_amsi".into(),
+        RawEventKind::Etw => "endpoint_etw".into(),
+        _ => {
+            let mut name = String::new();
+            for c in format!("{kind:?}").chars() {
+                if c.is_ascii_uppercase() && !name.is_empty() {
+                    name.push('_');
+                }
+                name.push(c.to_ascii_lowercase());
+            }
+            name
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

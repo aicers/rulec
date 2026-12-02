@@ -318,6 +318,15 @@ fn records_round_trip_through_json() {
 
     let mut summary = ConversionSummary::new(Source::SigmaHqEmerging, version);
     summary.accepted.insert(Model::SigmaSignature, 7);
+    summary.rules_by_kind.insert("endpoint_amsi".into(), 7);
+    summary.partially_dropped.insert(
+        "partial".into(),
+        [(
+            "endpoint_windows_event_log".into(),
+            reason::UNSUPPORTED_REGEX.into(),
+        )]
+        .into(),
+    );
     summary.record_dropped(reason::BLOCKLIST, "x");
     summary.record_dropped("unmapped_logsource", "y");
     summary.record_dropped("unmapped_logsource", "z");
@@ -334,6 +343,19 @@ fn records_round_trip_through_json() {
     let json = serde_json::to_string(&summary).unwrap();
     assert_eq!(
         serde_json::from_str::<ConversionSummary>(&json).unwrap(),
+        summary
+    );
+}
+
+#[test]
+fn old_summaries_default_new_kind_fields_to_empty() {
+    let summary = ConversionSummary::new(Source::SigmaHq, source_version());
+    let mut old = serde_json::to_value(&summary).unwrap();
+    let object = old.as_object_mut().unwrap();
+    object.remove("rules_by_kind");
+    object.remove("partially_dropped");
+    assert_eq!(
+        serde_json::from_value::<ConversionSummary>(old).unwrap(),
         summary
     );
 }

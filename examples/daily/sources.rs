@@ -168,7 +168,8 @@ fn sigma_count(bytes: &[u8], emerging: bool) -> Result<usize> {
 fn validate(input_count: usize, summary: &ConversionSummary, rules: &[rulec::Rule]) -> Result<()> {
     let accepted: usize = summary.accepted.values().sum();
     let dropped: usize = summary.dropped.values().map(Vec::len).sum();
-    if accepted + dropped != input_count || accepted != rules.len() {
+    let by_kind: usize = summary.rules_by_kind.values().sum();
+    if accepted + dropped != input_count || by_kind != rules.len() {
         return Err(format!("accounting mismatch: input={input_count}, accepted={accepted}, dropped={dropped}, rules={}", rules.len()).into());
     }
     let mut reasons = BTreeMap::new();
@@ -179,8 +180,31 @@ fn validate(input_count: usize, summary: &ConversionSummary, rules: &[rulec::Rul
             }
         }
     }
+    let mut accepted_ids = BTreeSet::new();
+    for rule in rules {
+        accepted_ids.insert(rule.source_rule_id());
+        if reasons.contains_key(&rule.source_rule_id().to_string()) {
+            return Err("retained source id also appears in dropped".into());
+        }
+    }
+    for (id, kinds) in &summary.partially_dropped {
+        if !accepted_ids.contains(id.as_str())
+            || kinds.is_empty()
+            || kinds.keys().any(|kind| {
+                rules.iter().any(|rule| {
+                    rule.source_rule_id() == id
+                        && kind.parse::<giganto_client::RawEventKind>().ok() == Some(rule.kind())
+                })
+            })
+        {
+            return Err("partial drops must name only missing kinds of retained sources".into());
+        }
+    }
     let compiled = compile(rules.to_vec())?;
-    if !compiled.stats().excluded().is_empty() || compiled.stats().accepted() != accepted {
+    if compiled.stats().rule_counts_for(summary.source) != summary.rules_by_kind {
+        return Err("per-kind counts differ from retained rules".into());
+    }
+    if !compiled.stats().excluded().is_empty() || compiled.stats().accepted() != rules.len() {
         return Err("accepted rules were excluded on recompilation".into());
     }
     Ok(())
@@ -240,6 +264,8 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
                     .rules
                     .iter()
                     .map(|r| r.source_rule_id().to_owned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
                     .collect();
                 validate(report.input_count, &converted.summary, &converted.rules)?;
                 if item.source == "et_open" {
@@ -315,6 +341,45 @@ mod tests {
     }
 
     #[test]
+    fn accepts_multiple_kinds_per_source_and_checks_kind_counts_and_partial_drops() {
+        let rule = rulec::Rule::from_yaml("source: sigma_hq\nsource_rule_id: synthetic\nmodel: SigmaSignature\ntitle: test\nlogsource: {category: endpoint_amsi}\ndetection:\n  s: {content_text: needle}\n  condition: s").unwrap();
+        let other = rulec::Rule::from_yaml("source: sigma_hq\nsource_rule_id: synthetic\nmodel: SigmaSignature\ntitle: test\nlogsource: {category: endpoint_windows_event_log}\ndetection:\n  s: {event_data.ScriptBlockText: needle}\n  condition: s").unwrap();
+        let compiled = compile([rule.clone(), other.clone()]).unwrap();
+        let mut summary = ConversionSummary::new(
+            Source::SigmaHq,
+            rulec::SourceVersion {
+                version: "test".into(),
+                release_name: None,
+                order_key: rulec::OrderKey {
+                    date: "2026-01-01".parse().unwrap(),
+                    number: None,
+                },
+                content_digest: "test".into(),
+            },
+        );
+        summary.apply_compile_stats(compiled.stats());
+        assert!(validate(1, &summary, &[rule.clone(), other]).is_ok());
+        summary.rules_by_kind.insert("endpoint_amsi".into(), 2);
+        assert!(validate(1, &summary, std::slice::from_ref(&rule)).is_err());
+        summary.apply_compile_stats(compile([rule.clone()]).unwrap().stats());
+        summary.partially_dropped.insert(
+            "synthetic".into(),
+            [(
+                "endpoint_windows_event_log".into(),
+                "unsupported_regex".into(),
+            )]
+            .into(),
+        );
+        assert!(validate(1, &summary, std::slice::from_ref(&rule)).is_ok());
+        summary
+            .partially_dropped
+            .get_mut("synthetic")
+            .unwrap()
+            .insert("endpoint_amsi".into(), "unsupported_regex".into());
+        assert!(validate(1, &summary, &[rule]).is_err());
+    }
+
+    #[test]
     fn rejects_accepted_rules_excluded_on_recompilation() {
         let rule = rulec::Rule::from_yaml("source: et_open\nsource_rule_id: '1'\nmodel: EtSignature\ntitle: test\nlogsource:\n  category: http\ndetection:\n  s:\n    uri|re: '(?<=a)b'\n  condition: s\n").unwrap();
         let mut summary = ConversionSummary::new(
@@ -330,6 +395,7 @@ mod tests {
             },
         );
         summary.accepted.insert(rule.model(), 1);
+        summary.rules_by_kind.insert("http".into(), 1);
         assert!(validate(1, &summary, &[rule]).is_err());
     }
 

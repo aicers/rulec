@@ -372,7 +372,7 @@ fn added_conditions_guard_ps_channels_event_ids_and_registry_types() {
                 condition,
             );
             let c = convert_one(&rule);
-            assert_accepted(&c, 1);
+            assert_accepted(&c, if category == "ps_script" { 2 } else { 1 });
             let compiled = compile(c.rules).unwrap();
             for channel in [
                 "Microsoft-Windows-PowerShell/Operational",
@@ -1308,4 +1308,218 @@ fn selected_members_with_bad_crc_fail_both_apis_as_invalid_zip() {
         assert!(message.starts_with("cannot read the zip:"), "{message}");
         assert!(message.contains(&format!("reading {path}:")), "{message}");
     }
+}
+
+#[test]
+fn ps_script_emits_both_kinds_with_shared_attributes_and_amsi_guard() {
+    let text = format!(
+        "{}level: high\ntags: [attack.t1059.001, attack.execution]\nauthor: synthetic\n",
+        simple(
+            "ps-both",
+            "{product: windows, category: ps_script}",
+            "{ScriptBlockText|contains: needle}",
+            "selection"
+        )
+    );
+    let converted = convert_one(&text);
+    assert_accepted(&converted, 2);
+    assert_eq!(
+        converted
+            .rules
+            .iter()
+            .map(rulec::Rule::kind)
+            .collect::<Vec<_>>(),
+        [RawEventKind::WindowsEventLog, RawEventKind::Amsi]
+    );
+    let mut attributes: Vec<_> = converted
+        .rules
+        .iter()
+        .map(|rule| {
+            let mut value = serde_json::to_value(rule).unwrap();
+            let object = value.as_object_mut().unwrap();
+            for key in ["kind", "detection", "fields"] {
+                object.remove(key);
+            }
+            value
+        })
+        .collect();
+    assert_eq!(attributes.pop(), attributes.pop());
+    for rule in &converted.rules {
+        assert_eq!(rule.source(), Source::SigmaHq);
+        assert_eq!(rule.source_rule_id(), "ps-both");
+        assert_eq!(rule.os(), Some(Os::Windows));
+        assert_eq!(rule.severity(), Some("high"));
+        assert_eq!(rule.techniques(), &["T1059.001"]);
+    }
+    assert_eq!(
+        converted.summary.accepted.get(&Model::SigmaSignature),
+        Some(&1)
+    );
+    assert_eq!(
+        converted.summary.rules_by_kind,
+        [
+            ("endpoint_windows_event_log".into(), 1),
+            ("endpoint_amsi".into(), 1)
+        ]
+        .into()
+    );
+    assert!(converted.summary.partially_dropped.is_empty());
+    let compiled = compile(converted.rules).unwrap();
+    assert_eq!(compiled.stats().accepted(), 2);
+    assert_eq!(
+        compiled
+            .stats()
+            .accepted_for(Source::SigmaHq)
+            .get(&Model::SigmaSignature),
+        Some(&1)
+    );
+    for state in ["full", "rate_limited", "repeat", "omitted", "suppressed"] {
+        for family in ["powershell", "vbscript"] {
+            for content in [Some("prefix needle suffix"), Some("other"), None] {
+                let mut event = TestEvent::new(RawEventKind::Amsi)
+                    .os(OsFamily::Windows)
+                    .text("app_family", &[family])
+                    .text("content_state", &[state]);
+                if let Some(content) = content {
+                    event = event.text("content_text", &[content]);
+                }
+                assert_eq!(
+                    !matched_ids(&compiled, &event, &[]).is_empty(),
+                    family == "powershell" && content == Some("prefix needle suffix")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ps_script_unmapped_counts_only_retained_rules_and_used_negation_parity() {
+    for (condition, partly, under_not) in [
+        ("selection", 1, 0),
+        ("other", 0, 0),
+        ("not selection", 1, 1),
+        ("not not selection", 1, 0),
+        ("selection or not selection", 1, 1),
+    ] {
+        let text = source_rule(
+            "ps-path",
+            "{product: windows, category: ps_script}",
+            &format!(
+                "  selection: {{Path: example}}\n  other: {{ScriptBlockText: needle}}\n  duplicate: {{Path: another}}\n  condition: {condition}\n"
+            ),
+        );
+        let converted = convert_one(&text);
+        assert_accepted(&converted, 2);
+        assert_eq!(
+            converted.summary.unmapped_fields,
+            [("Path".into(), 1)].into()
+        );
+        assert_eq!(converted.summary.partly_never_true, partly, "{condition}");
+        assert_eq!(
+            converted.summary.partly_never_true_under_not, under_not,
+            "{condition}"
+        );
+        let amsi = converted
+            .rules
+            .iter()
+            .find(|r| r.kind() == RawEventKind::Amsi)
+            .unwrap();
+        assert!(!amsi.fields().iter().any(|f| f == "Path"));
+        let windows = converted
+            .rules
+            .iter()
+            .find(|r| r.kind() == RawEventKind::WindowsEventLog)
+            .unwrap();
+        assert!(windows.fields().iter().any(|f| f == "event_data.Path"));
+    }
+}
+
+#[test]
+fn ps_script_partial_and_total_rejections_preserve_source_accounting() {
+    for (field, expected_rules, expected_dropped) in [("Path", 1, 0), ("ScriptBlockText", 0, 1)] {
+        let converted = convert_one(&simple(
+            "bad-regex",
+            "{product: windows, category: ps_script}",
+            &format!("{{{field}|re: '(?<=a)b'}}"),
+            "selection",
+        ));
+        assert_accepted(&converted, expected_rules);
+        assert_eq!(
+            converted.summary.dropped_count(reason::UNSUPPORTED_REGEX),
+            expected_dropped
+        );
+        assert_eq!(
+            converted.summary.accepted.values().sum::<usize>()
+                + converted
+                    .summary
+                    .dropped
+                    .values()
+                    .map(Vec::len)
+                    .sum::<usize>(),
+            1
+        );
+        assert_eq!(
+            converted.summary.rules_by_kind.values().sum::<usize>(),
+            converted.rules.len()
+        );
+        if field == "Path" {
+            assert_eq!(converted.rules.first().unwrap().kind(), RawEventKind::Amsi);
+            assert_eq!(
+                converted.summary.partially_dropped,
+                [(
+                    "bad-regex".into(),
+                    [(
+                        "endpoint_windows_event_log".into(),
+                        reason::UNSUPPORTED_REGEX.into()
+                    )]
+                    .into()
+                )]
+                .into()
+            );
+            assert_eq!(converted.summary.unmapped_fields.get("Path"), Some(&1));
+            assert_eq!(converted.summary.partly_never_true, 1);
+        } else {
+            assert!(converted.summary.partially_dropped.is_empty());
+            assert!(converted.summary.unmapped_fields.is_empty());
+            assert_eq!(converted.summary.partly_never_true, 0);
+        }
+    }
+    let excluded_partial = convert_one(&simple(
+        "excluded-partial",
+        "{product: windows, category: ps_script}",
+        "{Path: example, ScriptBlockText|re: '(?<=a)b'}",
+        "selection",
+    ));
+    assert_accepted(&excluded_partial, 0);
+    assert!(excluded_partial.summary.unmapped_fields.is_empty());
+    assert_eq!(excluded_partial.summary.partly_never_true, 0);
+    let keywords = convert_one(&source_rule(
+        "keywords",
+        "{product: windows, category: ps_script}",
+        "  selection: [needle]\n  condition: selection\n",
+    ));
+    assert_accepted(&keywords, 0);
+    assert_eq!(
+        keywords
+            .summary
+            .dropped
+            .get(reason::KEYWORDS_WITHOUT_FIELD)
+            .unwrap(),
+        &["keywords"]
+    );
+    assert!(keywords.summary.partially_dropped.is_empty());
+    let unsupported = convert_one(&simple(
+        "modifier",
+        "{product: windows, category: ps_script}",
+        "{Path|unknown: x}",
+        "selection",
+    ));
+    assert_eq!(
+        unsupported
+            .summary
+            .dropped
+            .get("unsupported_modifier:unknown")
+            .unwrap(),
+        &["modifier"]
+    );
 }

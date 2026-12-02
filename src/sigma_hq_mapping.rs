@@ -32,6 +32,7 @@ pub(super) fn text(node: &Node) -> Option<&str> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Mapping {
     pub(super) logsource: Node,
     pub(super) kind: RawEventKind,
@@ -44,6 +45,7 @@ pub(super) struct Mapping {
     pub(super) keywords: Option<String>,
 }
 
+#[derive(Clone)]
 enum Other {
     None,
     SnakeCaseColumn,
@@ -202,15 +204,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_loads_and_has_unique_logsource_triples() {
+    fn table_loads_and_has_unique_logsource_kind_pairs() {
         let mappings = load().unwrap();
-        assert_eq!(mappings.len(), 64);
+        assert_eq!(mappings.len(), 65);
         for (i, mapping) in mappings.iter().enumerate() {
+            assert_eq!(crate::attrs::kind_name(mapping.kind), mapping.kind_name);
             assert!(
                 !mappings
                     .iter()
                     .skip(i + 1)
-                    .any(|other| other.matches(&mapping.logsource))
+                    .any(|other| other.matches(&mapping.logsource) && other.kind == mapping.kind)
             );
             if let Other::Prefix(prefix) = &mapping.other {
                 assert!(crate::catalog_field_prefixes(mapping.kind).contains(&prefix.as_str()));
@@ -608,6 +611,38 @@ mod contract_tests {
     }
 
     #[test]
+    fn amsi_ps_script_mapping_has_exact_contract() {
+        let mapping = MAPPINGS
+            .iter()
+            .find(|m| m.kind_name == "endpoint_amsi")
+            .unwrap();
+        assert_eq!(
+            mapping.logsource,
+            yaml::load("product: windows\ncategory: ps_script").unwrap()
+        );
+        assert_eq!(mapping.os.as_deref(), Some("windows"));
+        fields(mapping, &[("ScriptBlockText", "content_text")]);
+        add(mapping, Some("app_family: powershell"));
+        assert!(mapping.keywords.is_none());
+        assert!(matches!(mapping.other, Other::None));
+        assert_eq!(
+            mapping.unmapped,
+            [
+                "EventID",
+                "Channel",
+                "Provider_Name",
+                "Path",
+                "ScriptBlockId",
+                "MessageNumber",
+                "MessageTotal"
+            ]
+        );
+        for name in &mapping.unmapped {
+            assert_eq!(mapping.field(name), None);
+        }
+    }
+
+    #[test]
     fn journald_and_auditd_have_only_the_specified_mappings() {
         for (service, condition) in [
             (None, None),
@@ -634,6 +669,6 @@ mod contract_tests {
         assert_eq!(mapping.field("a0").as_deref(), Some("fields.a0"));
         assert!(mapping.keywords.is_none());
         add(mapping, None);
-        assert_eq!(MAPPINGS.len(), 8 + 20 + 6 + 21 + 8 + 1);
+        assert_eq!(MAPPINGS.len(), 8 + 20 + 6 + 22 + 8 + 1);
     }
 }

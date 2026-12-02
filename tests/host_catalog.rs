@@ -3,29 +3,30 @@
 use giganto_client::{RawEventKind, ingest::sysmon};
 use rulec::{FieldStatus, catalog_fields, field_status};
 
+fn check(kind: RawEventKind, record: impl serde::Serialize) {
+    let value = serde_json::to_value(record).unwrap();
+    let object = value.as_object().unwrap();
+    let mut expected: Vec<_> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !["endpoint", "properties"].contains(name))
+        .collect();
+    let mut actual = catalog_fields(kind).unwrap().to_vec();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    assert_eq!(actual, expected, "{kind:?}");
+    for name in actual {
+        assert_eq!(field_status(kind, name), FieldStatus::Known);
+    }
+    assert_eq!(field_status(kind, "endpoint"), FieldStatus::NotInKind);
+    assert_eq!(
+        field_status(kind, "nonexistent_column"),
+        FieldStatus::NotInKind
+    );
+}
+
 #[test]
 fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
-    fn check(kind: RawEventKind, record: impl serde::Serialize) {
-        let value = serde_json::to_value(record).unwrap();
-        let object = value.as_object().unwrap();
-        let mut expected: Vec<_> = object
-            .keys()
-            .map(String::as_str)
-            .filter(|name| *name != "endpoint")
-            .collect();
-        let mut actual = catalog_fields(kind).unwrap().to_vec();
-        expected.sort_unstable();
-        actual.sort_unstable();
-        assert_eq!(actual, expected, "{kind:?}");
-        for name in actual {
-            assert_eq!(field_status(kind, name), FieldStatus::Known);
-        }
-        assert_eq!(field_status(kind, "endpoint"), FieldStatus::NotInKind);
-        assert_eq!(
-            field_status(kind, "nonexistent_column"),
-            FieldStatus::NotInKind
-        );
-    }
     check(
         RawEventKind::ProcessCreate,
         sysmon::ProcessCreate {
@@ -341,4 +342,123 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             endpoint: Default::default(),
         },
     );
+}
+
+#[test]
+fn new_host_catalogs_match_pinned_record_columns() {
+    use giganto_client::ingest::{
+        endpoint::{CollectionMode, EndpointHeader, NetStateSource, OsFamily},
+        log::{Amsi, Etw},
+    };
+
+    fn header() -> EndpointHeader {
+        EndpointHeader {
+            endpoint_id: Default::default(),
+            stream: Default::default(),
+            seq: 0,
+            event_time: 0,
+            collected_at: 0,
+            clock_offset: None,
+            hostname: String::new(),
+            ips: Vec::new(),
+            default_route_ip: None,
+            net_state_source: NetStateSource::Unknown,
+            os_family: OsFamily::Windows,
+            os_version: String::new(),
+            collection_mode: CollectionMode::Essential,
+            process_key: None,
+            schema: 1,
+        }
+    }
+    check(
+        RawEventKind::Amsi,
+        Amsi {
+            app_name: Default::default(),
+            app_family: Default::default(),
+            content_name: Default::default(),
+            session: Default::default(),
+            process_id: Default::default(),
+            process_start_time: Default::default(),
+            process_image: Default::default(),
+            user_sid: Default::default(),
+            content_state: Default::default(),
+            content_text: Default::default(),
+            content_bytes: Default::default(),
+            original_size: Default::default(),
+            truncated: Default::default(),
+            content_sha256: Default::default(),
+            stored_sha256: Default::default(),
+            suppressed_count: Default::default(),
+            provider_dropped: Default::default(),
+            endpoint: header(),
+        },
+    );
+    check(
+        RawEventKind::Etw,
+        Etw {
+            provider: Default::default(),
+            provider_guid: Default::default(),
+            event_id: Default::default(),
+            version: Default::default(),
+            level: Default::default(),
+            opcode: Default::default(),
+            task: Default::default(),
+            keywords: Default::default(),
+            process_id: Default::default(),
+            thread_id: Default::default(),
+            process_start_time: Default::default(),
+            process_image: Default::default(),
+            properties: Default::default(),
+            endpoint: header(),
+        },
+    );
+    check(
+        RawEventKind::SysmonServiceStateChange,
+        sysmon::SysmonServiceStateChange {
+            agent_name: Default::default(),
+            agent_id: Default::default(),
+            state: Default::default(),
+            version: Default::default(),
+            schema_version: Default::default(),
+            endpoint: Default::default(),
+        },
+    );
+    check(
+        RawEventKind::SysmonConfigChange,
+        sysmon::SysmonConfigChange {
+            agent_name: Default::default(),
+            agent_id: Default::default(),
+            configuration: Default::default(),
+            configuration_file_hash: Default::default(),
+            endpoint: Default::default(),
+        },
+    );
+    check(
+        RawEventKind::SysmonError,
+        sysmon::SysmonError {
+            agent_name: Default::default(),
+            agent_id: Default::default(),
+            id: Default::default(),
+            description: Default::default(),
+            endpoint: Default::default(),
+        },
+    );
+    assert_eq!(
+        rulec::catalog_field_prefixes(RawEventKind::Etw),
+        &["properties."]
+    );
+    assert_eq!(
+        field_status(RawEventKind::Etw, "properties.CommandLine"),
+        FieldStatus::Known
+    );
+    for name in ["properties.", "properties", "endpoint"] {
+        assert_eq!(
+            field_status(RawEventKind::Etw, name),
+            FieldStatus::NotInKind
+        );
+    }
+    assert!(rulec::catalog_field_prefixes(RawEventKind::Amsi).is_empty());
+    for kind in [RawEventKind::HostState, RawEventKind::Arp] {
+        assert!(catalog_fields(kind).is_none());
+    }
 }

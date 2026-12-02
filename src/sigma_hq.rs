@@ -1,7 +1,7 @@
 //! Converts the two SigmaHQ archive sources without accessing the network.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::{Cursor, Read},
 };
 
@@ -58,7 +58,7 @@ pub fn convert_sigma_hq(
     blocklist: &Blocklist,
 ) -> Result<Conversion, SigmaHqError> {
     let archive = unpack(zip, Source::SigmaHq, release_name)?;
-    convert(archive, Source::SigmaHq, blocklist)
+    convert(archive, Source::SigmaHq, blocklist, &MAPPINGS)
 }
 
 /// Reads a SigmaHQ release's version and content digest without converting rules.
@@ -84,7 +84,7 @@ pub fn convert_sigma_hq_emerging(
     blocklist: &Blocklist,
 ) -> Result<Conversion, SigmaHqError> {
     let archive = unpack(zip, Source::SigmaHqEmerging, None)?;
-    convert(archive, Source::SigmaHqEmerging, blocklist)
+    convert(archive, Source::SigmaHqEmerging, blocklist, &MAPPINGS)
 }
 
 /// Reads a GitHub source zip's commit version and digest without converting rules.
@@ -308,9 +308,11 @@ fn convert(
     archive: Archive,
     source: Source,
     blocklist: &Blocklist,
+    mappings: &[Mapping],
 ) -> Result<Conversion, SigmaHqError> {
     let mut summary = ConversionSummary::new(source, archive.version);
     let mut rules = Vec::new();
+    let mut diagnostics = BTreeMap::new();
     for (path, contents) in archive.files {
         let node = std::str::from_utf8(&contents)
             .map_err(|e| e.to_string())
@@ -334,22 +336,40 @@ fn convert(
             summary.record_dropped(reason::BLOCKLIST, id);
             continue;
         }
-        match convert_rule(&node, source) {
-            Ok((rule, unmapped)) => {
-                let (some, under_not) = never_usage(&rule.detection, false);
-                summary.partly_never_true += usize::from(some);
-                summary.partly_never_true_under_not += usize::from(under_not);
-                for name in unmapped {
-                    *summary.unmapped_fields.entry(name).or_default() += 1;
+        match convert_rule(&node, source, mappings) {
+            Ok(entries) => {
+                for (kind, result) in entries {
+                    match result {
+                        Ok((rule, unmapped)) => {
+                            diagnostics.insert(
+                                (id.to_string(), crate::attrs::kind_name(rule.kind())),
+                                unmapped,
+                            );
+                            rules.push(rule);
+                        }
+                        Err(why) => summary.record_kind_dropped(id, &kind, &why),
+                    }
                 }
-                rules.push(rule);
             }
             Err(why) => summary.record_dropped(&why, id),
         }
     }
     let compiled = compile(rules)?;
     summary.apply_compile_stats(compiled.stats());
-    let rules = compiled.rules().cloned().collect();
+    let rules: Vec<_> = compiled.rules().cloned().collect();
+    for rule in &rules {
+        let (some, under_not) = never_usage(&rule.detection, false);
+        summary.partly_never_true += usize::from(some);
+        summary.partly_never_true_under_not += usize::from(under_not);
+        if let Some(unmapped) = diagnostics.get(&(
+            rule.source_rule_id().to_string(),
+            crate::attrs::kind_name(rule.kind()),
+        )) {
+            for name in unmapped {
+                *summary.unmapped_fields.entry(name.clone()).or_default() += 1;
+            }
+        }
+    }
     Ok(Conversion { rules, summary })
 }
 
@@ -373,7 +393,13 @@ fn never_usage(expr: &Expr, negated: bool) -> (bool, bool) {
     }
 }
 
-fn convert_rule(node: &Node, source: Source) -> Result<(Rule, BTreeSet<String>), String> {
+type MappedRule = Result<(Rule, BTreeSet<String>), String>;
+
+fn convert_rule(
+    node: &Node,
+    source: Source,
+    mappings: &[Mapping],
+) -> Result<Vec<(String, MappedRule)>, String> {
     let Node::Map(_) = node else {
         return Err(reason::FORMAT_ERROR.into());
     };
@@ -388,7 +414,7 @@ fn convert_rule(node: &Node, source: Source) -> Result<(Rule, BTreeSet<String>),
             return Err(reason::FORMAT_ERROR.into());
         }
     }
-    let mut attributes = attributes(node, source)?;
+    let attributes = attributes(node, source)?;
     if get(node, "correlation").is_some() {
         return Err(reason::CORRELATION_RULE.into());
     }
@@ -408,13 +434,32 @@ fn convert_rule(node: &Node, source: Source) -> Result<(Rule, BTreeSet<String>),
     if get(logsource, "product").and_then(text) == Some("macos") {
         return Err(reason::NO_INPUT_KIND_MACOS.into());
     }
-    let mapping = MAPPINGS
+    let mappings: Vec<_> = mappings
         .iter()
-        .find(|mapping| mapping.matches(logsource))
-        .ok_or(reason::NO_INPUT_KIND)?;
+        .filter(|mapping| mapping.matches(logsource))
+        .collect();
+    if mappings.is_empty() {
+        return Err(reason::NO_INPUT_KIND.into());
+    }
     if let Some(why) = deferred {
         return Err(why);
     }
+    Ok(mappings
+        .into_iter()
+        .map(|mapping| {
+            (
+                mapping.kind_name.clone(),
+                convert_mapping(detection, attributes.clone(), mapping),
+            )
+        })
+        .collect())
+}
+
+fn convert_mapping(
+    detection: &Node,
+    mut attributes: Vec<(String, Node)>,
+    mapping: &Mapping,
+) -> MappedRule {
     let mut converted = detection.clone();
     let mut unmapped = BTreeSet::new();
     transform_detection(&mut converted, mapping, &mut unmapped)?;
@@ -879,6 +924,75 @@ mod tests {
     }
 
     #[test]
+    fn entry_failures_combine_conversion_and_compilation_in_priority_order() {
+        let mut mappings: Vec<_> = MAPPINGS
+            .iter()
+            .filter(|m| {
+                m.kind_name == "endpoint_amsi"
+                    || get(&m.logsource, "category").and_then(text) == Some("ps_script")
+            })
+            .cloned()
+            .collect();
+        // Only Windows event log gets a keyword field; AMSI rejects keywords.
+        let windows = mappings.first_mut().unwrap();
+        windows.keywords = Some("event_data.ScriptBlockText".into());
+        for (pattern, retained, why) in [
+            ("needle", 1, reason::KEYWORDS_WITHOUT_FIELD),
+            ("(?<=a)b", 0, reason::KEYWORDS_WITHOUT_FIELD),
+        ] {
+            let node = format!(
+                "id: synthetic\ntitle: synthetic\nlogsource: {{product: windows, category: ps_script}}\ndetection:\n  selection: [needle]\n  regex: {{ScriptBlockText|re: '{pattern}'}}\n  condition: selection and regex\n"
+            );
+            for entries in [
+                &mappings,
+                &mappings.iter().cloned().rev().collect::<Vec<_>>(),
+            ] {
+                let archive = Archive {
+                    files: vec![("synthetic.yml".into(), node.as_bytes().to_vec())],
+                    version: SourceVersion {
+                        version: "synthetic".into(),
+                        release_name: None,
+                        order_key: OrderKey {
+                            date: "2026-01-01".parse().unwrap(),
+                            number: None,
+                        },
+                        content_digest: String::new(),
+                    },
+                };
+                let converted =
+                    convert(archive, Source::SigmaHq, &Blocklist::default(), entries).unwrap();
+                assert_eq!(converted.rules.len(), retained);
+                assert_eq!(
+                    converted.summary.accepted.values().sum::<usize>()
+                        + converted
+                            .summary
+                            .dropped
+                            .values()
+                            .map(Vec::len)
+                            .sum::<usize>(),
+                    1
+                );
+                if retained == 1 {
+                    assert!(converted.summary.dropped.is_empty());
+                    assert_eq!(
+                        converted
+                            .summary
+                            .partially_dropped
+                            .get("synthetic")
+                            .unwrap()
+                            .get("endpoint_amsi")
+                            .map(String::as_str),
+                        Some(why)
+                    );
+                } else {
+                    assert_eq!(converted.summary.dropped.get(why).unwrap(), &["synthetic"]);
+                    assert!(converted.summary.partially_dropped.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_mapping_converts_to_its_kind_os_and_added_expression() {
         for mapping in MAPPINGS.iter() {
             let detection = Node::Map(vec![
@@ -897,7 +1011,13 @@ mod tests {
                 ("logsource".into(), mapping.logsource.clone()),
                 ("detection".into(), detection),
             ]);
-            let (rule, unmapped) = convert_rule(&node, Source::SigmaHq).unwrap();
+            let entries = convert_rule(&node, Source::SigmaHq, &MAPPINGS).unwrap();
+            let (rule, unmapped) = entries
+                .into_iter()
+                .find(|(kind, _)| kind == &mapping.kind_name)
+                .unwrap()
+                .1
+                .unwrap();
             assert_eq!(rule.kind(), mapping.kind);
             assert_eq!(rule.os().map(|os| os.to_string()), mapping.os);
             let expected = if let Some(add) = &mapping.add {
@@ -938,7 +1058,13 @@ mod tests {
         );
         let original = "selection";
         let node = yaml::load("id: x\ntitle: x\nlogsource: {category: proxy}\ndetection:\n  selection: {c-uri: /x}\n  condition: selection").unwrap();
-        let rule = convert_rule(&node, Source::SigmaHq).unwrap().0;
+        let rule = convert_rule(&node, Source::SigmaHq, &MAPPINGS)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1
+            .unwrap()
+            .0;
         assert_eq!(
             rule.detection,
             detection::parse(
@@ -1011,7 +1137,7 @@ mod tests {
         ] {
             let node = yaml::load(&format!("id: x\ntitle: x\nlogsource: {{product: macos}}\ndetection:\n  selection: {{{field}}}\n  condition: selection")).unwrap();
             assert_eq!(
-                convert_rule(&node, Source::SigmaHq).unwrap_err(),
+                convert_rule(&node, Source::SigmaHq, &MAPPINGS).unwrap_err(),
                 reason::FORMAT_ERROR
             );
         }
