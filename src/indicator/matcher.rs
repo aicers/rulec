@@ -82,9 +82,12 @@ impl<'a> IndicatorMatcher<'a> {
     }
 
     /// Normalizes an observed domain and returns matching parents, most specific first.
+    ///
+    /// Public-suffix rejection applies only when loading indicators, so an
+    /// observed public suffix can still match a stored parent domain.
     #[must_use]
     pub fn match_domain(&self, observed: &str) -> Vec<&'a Indicator> {
-        let Ok(normalized) = normalize::domain(observed) else {
+        let Some(normalized) = normalize::domain_name(observed) else {
             return Vec::new();
         };
         let mut domain = normalized.as_str();
@@ -102,6 +105,8 @@ impl<'a> IndicatorMatcher<'a> {
     }
 
     /// Removes an HTTP Host port, normalizes its name and returns matching domains.
+    ///
+    /// Uses the same observation normalization and parent lookup as [`Self::match_domain`].
     #[must_use]
     pub fn match_http_domain(&self, host: &str) -> Vec<&'a Indicator> {
         normalize::authority(host).map_or_else(Vec::new, |(host, _)| self.match_domain(&host))

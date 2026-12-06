@@ -110,10 +110,14 @@ limits (IPv4 /8, IPv6 /32) apply per resulting CIDR. Any overlap with a
 forbidden block discards that entire CIDR, including globally reachable
 special-purpose allocations; width failures take precedence.
 
-Domains trim whitespace, trailing dots and a leading `*.`, normalize
-IDNA and ASCII case, and reject IP-shaped names, single labels and public
-suffixes from both PSL sections, including wildcard/exception semantics.
-A domain matches itself and its subdomains at dot boundaries.
+Domains trim whitespace, trailing dots and a leading `*.`, and normalize
+IDNA and ASCII case. Loading rejects IP-shaped names, single labels and
+public suffixes from both PSL sections, including wildcard/exception
+semantics. Observations use the same normalization without these loading
+checks, then match stored domains at dot boundaries. An observed public
+suffix such as `s3.amazonaws.com` can therefore match a stored parent
+`amazonaws.com`, while loading `s3.amazonaws.com` remains forbidden.
+IP-shaped and single-label observations return no domain matches.
 
 Loaded URLs require absolute HTTP(S). They discard scheme and fragment,
 normalize host whitespace, trailing dots, IDNA, case and IP literals,

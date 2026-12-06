@@ -147,10 +147,14 @@ fn host(value: &str) -> Option<String> {
     }
 }
 
-pub(super) fn domain(value: &str) -> Result<String, DiscardReason> {
+pub(super) fn domain_name(value: &str) -> Option<String> {
     let value = value.trim();
     let value = value.strip_prefix("*.").unwrap_or(value);
-    let normalized = host(value).ok_or(DiscardReason::KindMismatch)?;
+    host(value)
+}
+
+fn domain(value: &str) -> Result<String, DiscardReason> {
+    let normalized = domain_name(value).ok_or(DiscardReason::KindMismatch)?;
     if normalized.parse::<IpAddr>().is_ok()
         || normalized.starts_with('[')
         || !normalized.contains('.')

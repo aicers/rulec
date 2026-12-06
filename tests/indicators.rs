@@ -527,6 +527,46 @@ fn domain_idna_psl_wildcards_exceptions_and_boundaries() {
 }
 
 #[test]
+fn observed_public_suffix_matches_stored_parent_without_relaxing_load_policy() {
+    let result = from_records(
+        b"source",
+        [
+            record(Kind::Domain, "amazonaws.com", Some(42), Some("parent")),
+            record(Kind::Domain, "s3.amazonaws.com", None, None),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(values(&result), ["amazonaws.com"]);
+    assert_eq!(count(&result, DiscardReason::ForbiddenDomain), 1);
+    let restored = IndicatorBundle::from_bytes(&result.bundle.to_bytes().unwrap()).unwrap();
+    for bundle in [&result.bundle, &restored] {
+        let matcher = bundle.matcher();
+        let expected = bundle.indicators().first().unwrap();
+        assert_eq!(expected.score, Some(42));
+        assert_eq!(expected.reference.as_deref(), Some("parent"));
+        for observed in ["s3.amazonaws.com", " S3.AMAZONAWS.COM. "] {
+            assert_eq!(matcher.match_domain(observed), [expected], "{observed}");
+        }
+        for host in ["s3.amazonaws.com", " S3.AMAZONAWS.COM.:8443 "] {
+            assert_eq!(matcher.match_http_domain(host), [expected], "{host}");
+        }
+        for observed in [
+            "1.2.3.4",
+            "127.1",
+            "0x7f000001",
+            "[2001:db8::1]",
+            "localhost",
+        ] {
+            assert!(matcher.match_domain(observed).is_empty(), "{observed}");
+            assert!(matcher.match_http_domain(observed).is_empty(), "{observed}");
+            let host = format!("{observed}:80");
+            assert!(matcher.match_http_domain(&host).is_empty(), "{host}");
+        }
+    }
+}
+
+#[test]
 fn url_normalization_and_observed_http_share_policy_and_uri_behavior() {
     let cases = [
         (
