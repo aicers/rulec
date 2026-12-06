@@ -427,6 +427,55 @@ fn missing_malformed_and_row_invalid_csv_never_cause_partial_elision() {
 }
 
 #[test]
+fn late_csv_encoding_errors_never_elide_rules_or_return_partial_indicators() {
+    let rule = ip_rule("[8.8.8.8]", 1);
+    // Validate every column, including `reported`, which is not retained.
+    for column in 0..10 {
+        let mut bytes = format!("{HEADER}ipv4,8.8.8.8,high,,,,,,,\n").into_bytes();
+        let mut fields = [
+            "domain",
+            "evil.example.com",
+            "high",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+        ]
+        .map(|field| field.as_bytes().to_vec());
+        fields.get_mut(column).unwrap().push(0xff);
+        bytes.extend(fields.join(&b','));
+        bytes.push(b'\n');
+        let files = [
+            ("wrapper/suricata/a-ip.rules", rule.as_bytes()),
+            ("wrapper/iocs/indicators.csv", bytes.as_slice()),
+        ];
+        let zip = archive(&files, SHA, &[Some(MTIME); 2]);
+        let converted =
+            convert_agentic_attack_detections(&zip, None, &Blocklist::default()).unwrap();
+        assert_eq!(converted.rules.len(), 1, "column {column}");
+        assert_eq!(converted.summary.address_rules_not_in_indicators, 1);
+        assert_eq!(
+            converted
+                .summary
+                .dropped_count(reason::GENERATED_FROM_INDICATORS),
+            0
+        );
+        assert_eq!(
+            converted.summary.source_version.content_digest,
+            content_digest([
+                ("suricata/a-ip.rules", rule.as_bytes()),
+                ("iocs/indicators.csv", bytes.as_slice()),
+            ])
+        );
+        assert!(extract_agentic_attack_csv(&bytes, date(2026, 12, 7), None).is_err());
+        assert!(extract_agentic_attack_indicators(&zip, date(2026, 12, 7), None).is_err());
+    }
+}
+
+#[test]
 fn csv_filters_scores_context_winner_bundle_and_matching() {
     let rows = csv(&[
         "domain,EVIL.example.com.,medium,first,actor1,source1,https://example.com/1,2026-01-01,,framework1",

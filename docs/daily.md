@@ -60,6 +60,9 @@ reader selects release `rules/**` (excluding `deprecated` directories) or
 Root selection takes precedence; the reader never mixes several wrappers.
 YAML documents with status `deprecated` or `unsupported` are not inputs.
 Malformed selected YAML still counts as an input to be rejected.
+The agentic input audit shares the converter's bounded YAML reader, so
+excessive nesting or alias expansion counts as a format error before
+status filtering and cannot expand an unrestricted tree during the audit.
 
 The baseline is the last successful **scheduled** run on the default
 branch, excluding the current run. Manual and PR runs never become the

@@ -14,6 +14,12 @@ use yaml_rust2::YamlLoader;
 
 use super::{Result, read, write};
 
+// Share the bounded grammar without exposing a library API for the audit tool.
+// The standalone loader's type-diagnostic helper is unused in this example.
+#[allow(dead_code)]
+#[path = "../../src/yaml.rs"]
+mod yaml;
+
 #[derive(Deserialize)]
 struct Input {
     source: String,
@@ -174,9 +180,10 @@ fn sigma_count(bytes: &[u8], emerging: bool) -> Result<usize> {
     Ok(count)
 }
 
-fn agentic_count(bytes: &[u8]) -> Result<usize> {
+fn agentic_count(bytes: &[u8], limit: usize) -> Result<usize> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
     let mut count = 0;
+    let mut remaining = u64::try_from(limit)?;
     for index in 0..zip.len() {
         let file = zip.by_index_raw(index)?;
         if !file.is_file() {
@@ -203,20 +210,32 @@ fn agentic_count(bytes: &[u8]) -> Result<usize> {
         }
         drop(file);
         let mut contents = Vec::new();
-        zip.by_index(index)?.read_to_end(&mut contents)?;
+        // This audit runs before the library's bounded archive reader.
+        zip.by_index(index)?
+            .take(remaining.saturating_add(1))
+            .read_to_end(&mut contents)?;
+        remaining = remaining
+            .checked_sub(u64::try_from(contents.len())?)
+            .ok_or("agentic audit exceeds unpacked source limit")?;
         if suricata {
             count += logical_lines(&contents).len();
         } else {
             let skipped = std::str::from_utf8(&contents)
                 .ok()
-                .and_then(|s| YamlLoader::load_from_str(s).ok())
-                .filter(|docs| docs.len() == 1)
-                .and_then(|docs| {
-                    docs.first()
-                        .and_then(|doc| doc["status"].as_str())
-                        .map(str::to_owned)
-                })
-                .is_some_and(|s| matches!(s.as_str(), "deprecated" | "unsupported"));
+                .and_then(|s| yaml::load(s).ok())
+                .is_some_and(|node| {
+                    let yaml::Node::Map(entries) = node else {
+                        return false;
+                    };
+                    let Some(yaml::Node::Str(status)) = entries
+                        .iter()
+                        .find(|(key, _)| key == "status")
+                        .map(|(_, value)| value)
+                    else {
+                        return false;
+                    };
+                    matches!(status.as_str(), "deprecated" | "unsupported")
+                });
             count += usize::from(!skipped);
         }
     }
@@ -325,7 +344,8 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
                         let archive = zip::ZipArchive::new(Cursor::new(&bytes))?;
                         report.source_commit =
                             Some(std::str::from_utf8(archive.comment())?.to_owned());
-                        report.input_count = agentic_count(&bytes)?;
+                        report.input_count =
+                            agentic_count(&bytes, rulec::indicator::MAX_UNPACKED_BYTES)?;
                         let indicators = item
                             .utc_date
                             .ok_or("missing fixed UTC evaluation date")
@@ -396,6 +416,90 @@ mod tests {
     use rulec::Source;
 
     use super::*;
+
+    #[test]
+    fn agentic_audit_counts_yaml_rejected_by_resource_limits() {
+        use std::io::Write;
+
+        use zip::{ZipWriter, write::FullFileOptions};
+
+        let nested = format!(
+            "status: deprecated\nnested: {}0{}\n",
+            "[".repeat(65),
+            "]".repeat(65)
+        );
+        let aliases = format!(
+            "status: unsupported\na: &a {}\nb: [*a, *a, *a]\n",
+            "x".repeat(1 << 19)
+        );
+        for (text, expected) in [
+            (nested, 1),
+            (aliases, 1),
+            ("status: deprecated\nstatus: deprecated\n".into(), 1),
+            ("status: deprecated\n".into(), 0),
+            ("status: unsupported\n".into(), 0),
+            ("label: &status deprecated\nstatus: *status\n".into(), 0),
+            ("status: experimental\n".into(), 1),
+        ] {
+            let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+            archive
+                .set_comment("0123456789abcdef0123456789abcdef01234567")
+                .unwrap();
+            let mut options = FullFileOptions::default();
+            let mut mtime = vec![1];
+            mtime.extend_from_slice(&1_783_598_400_u32.to_le_bytes());
+            options
+                .add_extra_field(0x5455, mtime.into_boxed_slice(), false)
+                .unwrap();
+            archive
+                .start_file("wrapper/sigma/limited.yml", options)
+                .unwrap();
+            archive.write_all(text.as_bytes()).unwrap();
+            let bytes = archive.finish().unwrap().into_inner();
+            // Invalid documents count as format errors before status filtering.
+            assert_eq!(agentic_count(&bytes, text.len()).unwrap(), expected);
+            let converted =
+                rulec::convert_agentic_attack_detections(&bytes, None, &Blocklist::default())
+                    .unwrap();
+            validate(expected, &converted.summary, &converted.rules).unwrap();
+            if expected == 1 && !text.contains("experimental") {
+                assert_eq!(
+                    converted.summary.dropped_count(rulec::reason::FORMAT_ERROR),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agentic_audit_bounds_actual_cumulative_expansion() {
+        use std::io::Write;
+
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+        for path in [
+            "wrapper/suricata/first.rules",
+            "wrapper/nested/suricata/second.rules",
+            "wrapper/tests/suricata/excluded.rules",
+        ] {
+            archive
+                .start_file(
+                    path,
+                    SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated),
+                )
+                .unwrap();
+            archive.write_all(b"# ignored comment\n").unwrap();
+        }
+        let bytes = archive.finish().unwrap().into_inner();
+        let one_member = b"# ignored comment\n".len();
+        assert_eq!(agentic_count(&bytes, one_member * 2).unwrap(), 0);
+        for limit in [0, one_member - 1, one_member, one_member * 2 - 1] {
+            let error = agentic_count(&bytes, limit).unwrap_err();
+            assert!(error.to_string().contains("unpacked source limit"));
+        }
+    }
 
     #[test]
     fn agentic_offline_audit_preserves_independent_indicator_failure() {
