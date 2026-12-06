@@ -23,6 +23,13 @@
 //! and SigmaHQ releases and emerging threats ([`convert_sigma_hq`],
 //! [`convert_sigma_hq_emerging`]).
 //!
+//! # Offline indicators
+//!
+//! The separate [`indicator`] API extracts IP networks, domains, URLs, JA3
+//! and User-Agent indicators, stores versioned bundles and matches normalized
+//! observations. It includes portable extraction definitions and embedded
+//! product policy without collecting feeds or making network requests.
+//!
 //! # ET Open conversion
 //!
 //! [`convert_et_open`] accepts the bytes of the Suricata 7.0.3 ET Open
@@ -600,6 +607,7 @@ mod detection;
 mod et_open;
 mod event;
 mod expr;
+pub mod indicator;
 mod matcher;
 mod network;
 mod normalize;

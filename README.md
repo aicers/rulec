@@ -37,6 +37,10 @@ conditions.
 
 Not there yet: event-interface implementations for host records.
 
+The separate [offline indicator API](docs/indicators.md) extracts, stores
+and matches IP networks, domains, URLs, JA3 and User-Agent indicators. It
+includes eight saved feed definitions and embedded PSL/special-use policy.
+
 ## Daily source checks
 
 The independent [daily workflow](docs/daily.md) audits the latest three

@@ -1,0 +1,10 @@
+# ThreatFox CSV export (synthetic)
+# generated for offline tests
+#
+# first_seen_utc,ioc_id,ioc_value,ioc_type,threat_type,malware,malware_alias,malware_printable,last_seen_utc,confidence_level,reference,tags,anonymous,reporter
+"2026-01-01", "1", "8.8.8.8:443", "ip:port", "botnet_cc", "test", "", "Test", "", "90", "", "", "0", "test"
+"2026-01-01", "2", "EVIL.example.com.", "domain", "botnet_cc", "test", "", "Test", "", "90", "", "", "0", "test"
+"2026-01-01", "3", "https://evil.example.com/p", "url", "botnet_cc", "test", "", "Test", "", "90", "", "", "0", "test"
+"2026-01-01", "4", "ignored", "md5_hash", "botnet_cc", "test", "", "Test", "", "90", "", "", "0", "test"
+"2026-01-01", "5", "ignored", "md5_hash", "botnet_cc", "test", "", "Test", "", "90", "", "", "0", "test"
+"2026-01-01", "6", "ignored", "sha256_hash", "botnet_cc", "test", "", "Test", "", "90", "", "", "0", "test"

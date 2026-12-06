@@ -1,0 +1,73 @@
+{
+  "lines": {
+    "schema_version": 1,
+    "compression": "None",
+    "format": "Lines",
+    "kind": { "Fixed": "Domain" },
+    "reference": null,
+    "filters": [],
+    "metadata": null
+  },
+  "csv_named": {
+    "schema_version": 1,
+    "compression": "None",
+    "format": {
+      "Csv": {
+        "delimiter": 59,
+        "header": "FirstRow",
+        "value": { "Name": "value" },
+        "skip_initial_space": false
+      }
+    },
+    "kind": {
+      "Mapping": {
+        "column": { "Name": "type" },
+        "values": { "domain": "Domain" }
+      }
+    },
+    "reference": null,
+    "filters": [
+      { "column": { "Name": "status" }, "exclude": ["drop", "skip"] }
+    ],
+    "metadata": null
+  },
+  "csv_numbered": {
+    "schema_version": 1,
+    "compression": "None",
+    "format": {
+      "Csv": {
+        "delimiter": 59,
+        "header": "None",
+        "value": { "Number": 2 },
+        "skip_initial_space": false
+      }
+    },
+    "kind": {
+      "Mapping": {
+        "column": { "Number": 1 },
+        "values": { "domain": "Domain" }
+      }
+    },
+    "reference": null,
+    "filters": [
+      { "column": { "Number": 3 }, "exclude": ["drop", "skip"] }
+    ],
+    "metadata": null
+  },
+  "json_lines": {
+    "schema_version": 1,
+    "compression": "None",
+    "format": { "JsonLines": { "value": "value" } },
+    "kind": {
+      "Mapping": {
+        "column": { "Name": "type" },
+        "values": { "domain": "Domain" }
+      }
+    },
+    "reference": null,
+    "filters": [
+      { "column": { "Name": "status" }, "exclude": ["drop", "skip"] }
+    ],
+    "metadata": null
+  }
+}
