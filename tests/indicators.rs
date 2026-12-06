@@ -828,6 +828,23 @@ fn summary_counts_differences_samples_and_provenance() {
 }
 
 #[test]
+fn zip_with_duplicate_file_names_fails_without_partial_success() {
+    // Python zipfile wrote two regular entries named "ips", containing
+    // 8.8.8.8 and 1.1.1.1 respectively; ZipWriter rejects duplicate names.
+    let raw = include_bytes!("fixtures/indicators/duplicate-names.zip");
+    let archive = zip::ZipArchive::new(Cursor::new(raw)).unwrap();
+    assert_eq!(archive.len(), 1);
+    assert!(archive.has_duplicate_names());
+
+    let mut definition = plain(Kind::IpNetwork);
+    definition.compression = Compression::Zip;
+    assert!(matches!(
+        extract(raw, &definition, None),
+        Err(IndicatorError::ZipFileCount)
+    ));
+}
+
+#[test]
 fn compressed_damage_file_count_and_metadata_fail_without_partial_success() {
     let mut definition = plain(Kind::IpNetwork);
     for compression in [Compression::Gzip, Compression::Zip] {

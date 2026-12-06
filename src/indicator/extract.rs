@@ -111,7 +111,8 @@ fn unpack(raw: &[u8], compression: Compression, limit: usize) -> Result<Vec<u8>,
         Compression::Zip => {
             let mut archive = zip::ZipArchive::new(Cursor::new(raw))
                 .map_err(|error| damaged("zip", error.to_string()))?;
-            if archive.len() != 1 {
+            // len() counts unique names, so duplicate entries need a separate check.
+            if archive.len() != 1 || archive.has_duplicate_names() {
                 return Err(IndicatorError::ZipFileCount);
             }
             let mut file = archive

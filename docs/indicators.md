@@ -141,7 +141,8 @@ Existing rule `normalize_host` and `normalize_uri` semantics are unchanged.
 All extraction is atomic from the caller's perspective. More than
 512 MiB decompressed bytes or 2,000,000 unique accepted indicators fails
 the whole extraction, as do damaged compression, zero/multiple/non-file
-zip entries, incorrect metadata and malformed input encoding. Typed
+zip entries (including multiple entries with the same name), incorrect
+metadata and malformed input encoding. Typed
 `IndicatorError` variants distinguish these failures. Invalid kind values,
 unsupported types, filtered rows, broad prefixes, forbidden networks,
 forbidden domains and duplicates appear in reason counts instead.
