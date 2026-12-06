@@ -1,0 +1,5 @@
+# URLhaus CSV export (synthetic)
+# generated for offline tests
+#
+# id,dateadded,url,url_status,last_online,threat,tags,urlhaus_link,reporter
+"321", "2026-01-01", "http://EVIL.example.com/a,b", "online", "2026-01-01", "malware_download", "x", "https://example.com/detail", "test"

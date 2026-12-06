@@ -1,0 +1,2 @@
+phish_id,url,phish_detail_url,submission_time,verified,verification_time,online,target
+123,"http://EVIL.example.com/a/../b?q=%41#ignored",https://example.com/detail,2026-01-01,yes,2026-01-01,yes,Other

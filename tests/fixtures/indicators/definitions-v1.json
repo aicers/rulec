@@ -1,0 +1,152 @@
+{
+  "spamhaus_drop_v4": {
+    "schema_version": 1,
+    "compression": "None",
+    "format": {
+      "JsonLines": {
+        "value": "cidr"
+      }
+    },
+    "kind": {
+      "Fixed": "IpNetwork"
+    },
+    "reference": {
+      "Name": "sblid"
+    },
+    "filters": [],
+    "metadata": {
+      "FinalJsonRecordCount": {
+        "field": "records"
+      }
+    }
+  },
+  "spamhaus_drop_v6": {
+    "schema_version": 1,
+    "compression": "None",
+    "format": {
+      "JsonLines": {
+        "value": "cidr"
+      }
+    },
+    "kind": {
+      "Fixed": "IpNetwork"
+    },
+    "reference": {
+      "Name": "sblid"
+    },
+    "filters": [],
+    "metadata": {
+      "FinalJsonRecordCount": {
+        "field": "records"
+      }
+    }
+  },
+  "cert_polska": {
+    "schema_version": 1,
+    "compression": "None",
+    "format": "Lines",
+    "kind": {
+      "Fixed": "Domain"
+    },
+    "reference": null,
+    "filters": [],
+    "metadata": null
+  },
+  "cins_army": {
+    "schema_version": 1,
+    "compression": "None",
+    "format": "Lines",
+    "kind": {
+      "Fixed": "IpNetwork"
+    },
+    "reference": null,
+    "filters": [],
+    "metadata": null
+  },
+  "phishtank": {
+    "schema_version": 1,
+    "compression": "Gzip",
+    "format": {
+      "Csv": {
+        "delimiter": 44,
+        "header": "FirstRow",
+        "value": {
+          "Name": "url"
+        },
+        "skip_initial_space": false
+      }
+    },
+    "kind": {
+      "Fixed": "Url"
+    },
+    "reference": {
+      "Name": "phish_id"
+    },
+    "filters": [],
+    "metadata": null
+  },
+  "urlhaus": {
+    "schema_version": 1,
+    "compression": "None",
+    "format": {
+      "Csv": {
+        "delimiter": 44,
+        "header": "LastComment",
+        "value": {
+          "Name": "url"
+        },
+        "skip_initial_space": true
+      }
+    },
+    "kind": {
+      "Fixed": "Url"
+    },
+    "reference": {
+      "Name": "id"
+    },
+    "filters": [],
+    "metadata": null
+  },
+  "threatfox": {
+    "schema_version": 1,
+    "compression": "Zip",
+    "format": {
+      "Csv": {
+        "delimiter": 44,
+        "header": "LastComment",
+        "value": {
+          "Name": "ioc_value"
+        },
+        "skip_initial_space": true
+      }
+    },
+    "kind": {
+      "Mapping": {
+        "column": {
+          "Name": "ioc_type"
+        },
+        "values": {
+          "ip:port": "IpNetwork",
+          "domain": "Domain",
+          "url": "Url"
+        }
+      }
+    },
+    "reference": {
+      "Name": "ioc_id"
+    },
+    "filters": [],
+    "metadata": null
+  },
+  "abuseipdb": {
+    "schema_version": 1,
+    "compression": "None",
+    "format": "Lines",
+    "kind": {
+      "Fixed": "IpNetwork"
+    },
+    "reference": null,
+    "filters": [],
+    "metadata": null
+  }
+}
