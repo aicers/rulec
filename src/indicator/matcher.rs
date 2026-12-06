@@ -85,6 +85,7 @@ impl<'a> IndicatorMatcher<'a> {
     ///
     /// Public-suffix rejection applies only when loading indicators, so an
     /// observed public suffix can still match a stored parent domain.
+    /// Normalization removes a trailing dot even when IDNA conversion produces it.
     #[must_use]
     pub fn match_domain(&self, observed: &str) -> Vec<&'a Indicator> {
         let Some(normalized) = normalize::domain_name(observed) else {
@@ -116,6 +117,7 @@ impl<'a> IndicatorMatcher<'a> {
     ///
     /// Absolute HTTP(S) targets override Host. Relative targets remove Host port
     /// 80. Both use indicator host policy and the existing URI normalizer.
+    /// Empty ports are treated as omitted in Host and absolute targets.
     #[must_use]
     pub fn match_http_url(&self, host: &str, uri: &str) -> Option<&'a Indicator> {
         self.urls

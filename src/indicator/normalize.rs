@@ -128,6 +128,7 @@ fn host(value: &str) -> Option<String> {
         Host::Ipv4(address) => Some(address.to_string()),
         Host::Ipv6(address) => Some(format!("[{address}]")),
         Host::Domain(domain) => {
+            let domain = domain.strip_suffix('.').unwrap_or(&domain);
             if domain.len() > 253
                 || domain.split('.').any(|label| {
                     label.is_empty()
@@ -181,15 +182,15 @@ pub(super) fn authority(value: &str) -> Option<(String, Option<u16>)> {
     let (hostname, port) = if value.starts_with('[') {
         let end = value.find(']')? + 1;
         (value.get(..end)?, value.get(end..)?)
-    } else if let Some((name, port)) = value.rsplit_once(':') {
+    } else if let Some((name, _)) = value.rsplit_once(':') {
         if name.contains(':') {
             return None;
         }
-        (name, value.get(name.len()..).filter(|_| !port.is_empty())?)
+        (name, value.get(name.len()..)?)
     } else {
         (value, "")
     };
-    let port = if port.is_empty() {
+    let port = if port.is_empty() || port == ":" {
         None
     } else {
         let port = port.strip_prefix(':')?;

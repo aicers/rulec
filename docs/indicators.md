@@ -111,7 +111,9 @@ forbidden block discards that entire CIDR, including globally reachable
 special-purpose allocations; width failures take precedence.
 
 Domains trim whitespace, trailing dots and a leading `*.`, and normalize
-IDNA and ASCII case. Loading rejects IP-shaped names, single labels and
+IDNA and ASCII case. A trailing dot produced by IDNA conversion (for
+example, from `BÜCHER.de。`) is also removed; empty intermediate labels
+remain invalid. Loading rejects IP-shaped names, single labels and
 public suffixes from both PSL sections, including wildcard/exception
 semantics. Observations use the same normalization without these loading
 checks, then match stored domains at dot boundaries. An observed public
@@ -121,9 +123,12 @@ IP-shaped and single-label observations return no domain matches.
 
 Loaded URLs require absolute HTTP(S). They discard scheme and fragment,
 normalize host whitespace, trailing dots, IDNA, case and IP literals,
-retain IPv6 brackets, and remove only the scheme's default port. URL
-hosts deliberately allow IPs (including forbidden networks), single
-labels and public suffixes. Paths and queries use the existing
+retain IPv6 brackets, and remove only the scheme's default port. Empty URL
+ports, as in `http://example.com:/a` or
+`http://[2606:4700::1]:/a`, are treated as omitted, including in HTTP Host
+and absolute request targets. URL hosts deliberately allow IPs (including
+forbidden networks), single labels and public suffixes. Paths and queries
+use the existing
 `normalize_uri` behavior with `/` for an empty path. That function can
 produce non-UTF-8 bytes; the URL key maps each normalized URI byte directly
 to the same-numbered Unicode character U+0000–U+00FF. This is lossless,

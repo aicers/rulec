@@ -567,6 +567,90 @@ fn observed_public_suffix_matches_stored_parent_without_relaxing_load_policy() {
 }
 
 #[test]
+fn idna_trailing_dot_is_normalized_for_loading_and_observations() {
+    for suffix in ["。", "．", "｡"] {
+        let domain = format!(" BÜCHER.de{suffix} ");
+        let host = format!(" BÜCHER.de{suffix}:80 ");
+        let url = format!("http://BÜCHER.de{suffix}/a");
+        let result = records(&[(Kind::Domain, &domain), (Kind::Url, &url)]);
+        assert_eq!(values(&result), ["xn--bcher-kva.de", "xn--bcher-kva.de/a"]);
+        let restored = IndicatorBundle::from_bytes(&result.bundle.to_bytes().unwrap()).unwrap();
+        for bundle in [&result.bundle, &restored] {
+            let matcher = bundle.matcher();
+            let domain_indicator = bundle.indicators().first().unwrap();
+            let url_indicator = bundle.indicators().get(1).unwrap();
+            assert_eq!(matcher.match_domain(&domain), [domain_indicator]);
+            assert_eq!(matcher.match_http_domain(&host), [domain_indicator]);
+            assert_eq!(matcher.match_http_url(&host, "/a"), Some(url_indicator));
+            assert_eq!(matcher.match_http_url("unused", &url), Some(url_indicator));
+            for invalid in [
+                "a..b",
+                "a。。b",
+                "a..bücher.de",
+                "a。。bücher.de",
+                "bücher.de。。",
+            ] {
+                let invalid_url = format!("http://{invalid}/a");
+                let rejected = records(&[(Kind::Domain, invalid), (Kind::Url, &invalid_url)]);
+                assert!(rejected.bundle.indicators().is_empty(), "{invalid}");
+                assert_eq!(count(&rejected, DiscardReason::KindMismatch), 2);
+                assert!(matcher.match_domain(invalid).is_empty(), "{invalid}");
+                assert!(matcher.match_http_domain(invalid).is_empty(), "{invalid}");
+                assert!(matcher.match_http_url(invalid, "/a").is_none(), "{invalid}");
+                assert!(
+                    matcher.match_http_url("unused", &invalid_url).is_none(),
+                    "{invalid}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_url_ports_are_equivalent_to_omitted_ports() {
+    for (input, expected, host) in [
+        ("http://example.com:/a", "example.com/a", "example.com:"),
+        ("https://example.com:/a", "example.com/a", "example.com:"),
+        ("http://8.8.8.8:/a", "8.8.8.8/a", "8.8.8.8:"),
+        (
+            "http://[2606:4700::1]:/a",
+            "[2606:4700::1]/a",
+            "[2606:4700::1]:",
+        ),
+        (
+            "https://[2606:4700::1]:/a",
+            "[2606:4700::1]/a",
+            "[2606:4700::1]:",
+        ),
+    ] {
+        let result = records(&[(Kind::Url, input)]);
+        assert_eq!(values(&result), [expected], "{input}");
+        let omitted = records(&[(Kind::Url, &input.replace(":/a", "/a"))]);
+        assert_eq!(result.bundle.indicators(), omitted.bundle.indicators());
+        let restored = IndicatorBundle::from_bytes(&result.bundle.to_bytes().unwrap()).unwrap();
+        for bundle in [&result.bundle, &restored] {
+            let matcher = bundle.matcher();
+            let expected = bundle.indicators().first();
+            assert_eq!(matcher.match_http_url("unused", input), expected, "{input}");
+            assert_eq!(matcher.match_http_url(host, "/a"), expected, "{host}");
+        }
+    }
+    for host in [
+        "example.com:bad",
+        "example.com:65536",
+        "example.com::",
+        "[2606:4700::1]:bad",
+        "[2606:4700::1]:65536",
+        "[2606:4700::1]::",
+    ] {
+        let url = format!("http://{host}/a");
+        let result = records(&[(Kind::Url, &url)]);
+        assert!(result.bundle.indicators().is_empty(), "{host}");
+        assert_eq!(count(&result, DiscardReason::KindMismatch), 1);
+    }
+}
+
+#[test]
 fn url_normalization_and_observed_http_share_policy_and_uri_behavior() {
     let cases = [
         (
