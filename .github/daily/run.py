@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Network/process boundary for the offline Rust example; standard library only."""
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -60,7 +61,7 @@ def fetch(url, token=None):
 def download_sources(work, get=fetch):
     work.mkdir(parents=True, exist_ok=True)
     sources = []
-    for name in ("et_open", "sigma_hq", "sigma_hq_emerging"):
+    for name in ("et_open", "sigma_hq", "sigma_hq_emerging", "agentic_attack_detections"):
         item = {"source": name, "path": None, "version": None, "error": None}
         try:
             if name == "et_open":
@@ -76,6 +77,15 @@ def download_sources(work, get=fetch):
                     raise ValueError("latest release has no sigma_all_rules.zip asset")
                 data = get(asset["browser_download_url"])
                 path = work / "sigma.zip"
+            elif name == "agentic_attack_detections":
+                release = json.loads(get("https://api.github.com/repos/ThreatDefence/agentic-attack-detections/releases/latest"))
+                tag = release["tag_name"]
+                if not isinstance(tag, str) or not tag.strip():
+                    raise ValueError("latest agentic release has no nonempty tag_name")
+                item["version"] = tag
+                item["utc_date"] = datetime.now(timezone.utc).date().isoformat()
+                data = get("https://github.com/ThreatDefence/agentic-attack-detections/archive/refs/tags/" + urllib.parse.quote(tag, safe="") + ".zip")
+                path = work / "agentic.zip"
             else:
                 commits = json.loads(get("https://api.github.com/repos/SigmaHQ/sigma/commits?path=rules-emerging-threats&per_page=1"))
                 sha = commits[0]["sha"]
@@ -168,6 +178,21 @@ def run_suricata(work, output, manifest=HERE / "pcaps.json", get=fetch, execute=
         save(work / "pcap-runs.json", runs)
 
 
+def indicator_delta(current, previous):
+    after, before = current.get("indicator_summary"), previous.get("indicator_summary")
+    if current.get("source") != "agentic_attack_detections":
+        return None
+    if not after or not before or current.get("indicator_error") or previous.get("indicator_error"):
+        return {"comparison_unavailable": True, "error": current.get("indicator_error") or previous.get("indicator_error") or "이전 지표 요약이 없습니다."}
+    def counts(summary, field):
+        value = summary[field]
+        return {json.dumps(k, ensure_ascii=False, sort_keys=True): v for k, v in value} if isinstance(value, list) else value
+    def difference(field):
+        a, b = counts(before, field), counts(after, field)
+        return {key: b.get(key, 0) - a.get(key, 0) for key in sorted(a.keys() | b.keys())}
+    return {"accepted_delta": difference("accepted"), "discarded_delta": difference("discarded"), "evaluation_date": {"before": previous.get("evaluation_date"), "after": current.get("evaluation_date")}, "source_sha256": {"before": before["source_sha256"], "after": after["source_sha256"]}}
+
+
 def delta(current, previous):
     if previous is None:
         return {"first_run": True, "message": "직전 성공한 예약 실행 결과가 없습니다."}
@@ -176,7 +201,7 @@ def delta(current, previous):
     for item in current:
         old = prior.get(item["source"])
         if item["error"] or not old or old["error"]:
-            changes.append({"source": item["source"], "error": item["error"], "baseline_unavailable": not old or bool(old["error"])})
+            changes.append({"source": item["source"], "error": item["error"], "baseline_unavailable": not old or bool(old["error"]), "reason": item["error"] or (old or {}).get("error") or "원천의 이전 요약이 없습니다."})
             continue
         before, after = old["summary"], item["summary"]
         def counts(summary, field):
@@ -186,7 +211,8 @@ def delta(current, previous):
             return {key: b.get(key, 0) - a.get(key, 0) for key in sorted(a.keys() | b.keys())}
         old_drop = {sid for ids in before["dropped"].values() for sid in ids}
         new_drop = {sid for ids in after["dropped"].values() for sid in ids}
-        changes.append({"source": item["source"], "source_version": {"before": before["source_version"], "after": after["source_version"]}, "rulec_version": {"before": before["rulec_version"], "after": after["rulec_version"]}, "accepted_delta": changes_in("accepted"), "dropped_delta": changes_in("dropped"), "newly_dropped_ids": sorted(new_drop - old_drop), "newly_accepted_ids": sorted(set(item["accepted_ids"]) - set(old["accepted_ids"]))})
+        indicator_change = indicator_delta(item, old)
+        changes.append({"source": item["source"], "source_commit": {"before": old.get("source_commit"), "after": item.get("source_commit")}, "indicators": indicator_change, "address_rules_not_in_indicators": {"before": before.get("address_rules_not_in_indicators", 0), "after": after.get("address_rules_not_in_indicators", 0), "delta": after.get("address_rules_not_in_indicators", 0) - before.get("address_rules_not_in_indicators", 0)}, "source_version": {"before": before["source_version"], "after": after["source_version"]}, "rulec_version": {"before": before["rulec_version"], "after": after["rulec_version"]}, "accepted_delta": changes_in("accepted"), "dropped_delta": changes_in("dropped"), "newly_dropped_ids": sorted(new_drop - old_drop), "newly_accepted_ids": sorted(set(item["accepted_ids"]) - set(old["accepted_ids"]))})
     return {"first_run": False, "sources": changes}
 
 
@@ -295,17 +321,25 @@ def baseline(output, api, default_branch):
 def finish(output, previous=None, baseline_error=None):
     reports = load(output / "conversion.json")
     differential = load(output / "differential.json")
-    changes = delta(reports, previous)
+    try:
+        changes = delta(reports, previous)
+    except Exception as error:
+        changes = {"first_run": False, "comparison_unavailable": True, "error": "요약 비교 실패: " + failure_reason(error)}
     if baseline_error:
         changes = {"first_run": False, "comparison_unavailable": True, "error": baseline_error}
     save(output / "changes.json", changes)
-    failed = any(r["error"] for r in reports) or bool(differential.get("errors"))
+    failed = any(r["error"] or r.get("indicator_error") for r in reports) or bool(differential.get("errors"))
     lines = ["## 원천 매일 변환과 Suricata 차분 시험", "", "| 원천 | 입력 | 모델별 받아들임 | 이유별 버림 | 상태 |", "| --- | ---: | --- | --- | --- |"]
     for report in reports:
         summary = report["summary"] or {"accepted": {}, "dropped": {}}
         accepted = ", ".join(f"{k}: {v}" for k, v in summary["accepted"].items())
         dropped = ", ".join(f"{k}: {len(v)}" for k, v in summary["dropped"].items())
         lines.append(f'| {report["source"]} | {report["input_count"]} | {accepted} | {dropped} | {report["error"] or "성공"} |')
+        if report["source"] == "agentic_attack_detections":
+            provenance = {"원천 판": summary.get("source_version"), "커밋": report.get("source_commit"), "rulec 판": summary.get("rulec_version"), "기준 UTC 날짜": report.get("evaluation_date"), "지표에 없는 주소 규칙": summary.get("address_rules_not_in_indicators", 0), "지표 요약": report.get("indicator_summary"), "지표 오류": report.get("indicator_error")}
+            lines += ["", "```json", json.dumps(provenance, ensure_ascii=False, indent=2), "```", ""]
+    # Include actual deltas and explicit per-source comparison failures in the visible report.
+    lines += ["", "```json", json.dumps(changes, ensure_ascii=False, indent=2), "```", ""]
     lines += ["", changes.get("message", changes.get("error", "직전 성공한 예약 실행과 비교했습니다.")), "", f'Suricata: {differential.get("suricata_version", "미실행")}', f'차분 상태: {differential["status"]} {differential.get("reason") or ""}', "", "분류: " + json.dumps(differential.get("counts", {}), ensure_ascii=False), ""]
     for scope, rules in differential.get("coverage", {}).items():
         rejected = differential.get("no_comparable_rules", {}).get(scope)

@@ -134,6 +134,9 @@ pub struct ConversionSummary {
     pub partly_never_true_under_not: usize,
     /// The number of rules some of whose header values are missing.
     pub header_values_partly_missing: usize,
+    /// Generated-shape address rules not verified against the complete CSV.
+    #[serde(default)]
+    pub address_rules_not_in_indicators: usize,
     /// The number of retained rules that used each source field with no
     /// counterpart, once per field per rule, including unused identifiers.
     pub unmapped_fields: BTreeMap<String, usize>,
@@ -161,6 +164,7 @@ impl ConversionSummary {
             partly_never_true: 0,
             partly_never_true_under_not: 0,
             header_values_partly_missing: 0,
+            address_rules_not_in_indicators: 0,
             unmapped_fields: BTreeMap::new(),
             always_check: Vec::new(),
             compile_time: Duration::ZERO,

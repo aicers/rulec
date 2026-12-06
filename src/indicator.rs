@@ -17,6 +17,7 @@
 //! # Ok::<(), rulec::indicator::IndicatorError>(())
 //! ```
 
+pub(crate) mod agentic;
 mod bundle;
 mod definition;
 mod extract;
@@ -29,6 +30,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use self::{
+    agentic::{
+        AGENTIC_ATTACK_INDICATORS, extract_agentic_attack_csv, extract_agentic_attack_indicators,
+    },
     bundle::IndicatorBundle,
     definition::{
         Column, Compression, Definition, Format, Header, KindSelection, MetadataCheck, RowFilter,
@@ -85,6 +89,21 @@ pub struct Record {
     pub score: Option<i64>,
     /// A source reference belonging to this row, not to other duplicate rows.
     pub reference: Option<String>,
+    /// The source framework.
+    #[serde(default)]
+    pub framework: Option<String>,
+    /// The attributed actor.
+    #[serde(default)]
+    pub actor: Option<String>,
+    /// The reporting source.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// The reporting source URL.
+    #[serde(default)]
+    pub source_url: Option<String>,
+    /// The source review deadline, as a UTC date.
+    #[serde(default)]
+    pub review_by: Option<String>,
 }
 
 /// A normalized list indicator with the winning source row's metadata.
@@ -100,6 +119,21 @@ pub struct Indicator {
     pub score: Option<i64>,
     /// The selected row's reference, including none if it has no reference.
     pub reference: Option<String>,
+    /// The source framework.
+    #[serde(default)]
+    pub framework: Option<String>,
+    /// The attributed actor.
+    #[serde(default)]
+    pub actor: Option<String>,
+    /// The reporting source.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// The reporting source URL.
+    #[serde(default)]
+    pub source_url: Option<String>,
+    /// The source review deadline, as a UTC date.
+    #[serde(default)]
+    pub review_by: Option<String>,
 }
 
 /// A reason a row or an expanded IP network was discarded.
@@ -119,6 +153,14 @@ pub enum DiscardReason {
     ForbiddenDomain,
     /// A normalized key already exists, whether or not metadata was replaced.
     Duplicate,
+    /// A low-confidence source row.
+    LowConfidence,
+    /// An undefined confidence label.
+    UnknownConfidence,
+    /// A review deadline before the supplied UTC date.
+    Expired,
+    /// A nonempty review deadline is not a strict UTC calendar date.
+    InvalidReviewBy,
 }
 
 /// A change classification in a deterministic sample.

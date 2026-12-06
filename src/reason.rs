@@ -51,3 +51,6 @@ pub const NO_INPUT_KIND_MACOS: &str = "no_input_kind_macos";
 pub const NO_INPUT_KIND: &str = "no_input_kind";
 /// The logsource has no field for keyword searches.
 pub const KEYWORDS_WITHOUT_FIELD: &str = "keywords_without_field";
+
+/// An address-only rule fully represented in the source indicator CSV.
+pub const GENERATED_FROM_INDICATORS: &str = "generated_from_indicators";

@@ -238,8 +238,11 @@ impl Rule {
         &self.source_rule_id
     }
 
-    /// Returns the source file path relative to the selected Sigma directory,
-    /// if the rule carries one.
+    /// Returns the source accounting path, if the rule carries one.
+    ///
+    /// SigmaHQ paths are relative to the selected Sigma directory. Agentic
+    /// paths are repository-relative; Suricata paths include `:<line>` to
+    /// distinguish multiple rules in a file.
     #[must_use]
     pub fn source_rule_path(&self) -> Option<&str> {
         self.source_rule_path.as_deref()

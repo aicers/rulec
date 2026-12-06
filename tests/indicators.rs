@@ -20,6 +20,11 @@ fn record(kind: Kind, value: &str, score: Option<i64>, reference: Option<&str>) 
         value: value.to_owned(),
         score,
         reference: reference.map(str::to_owned),
+        framework: None,
+        actor: None,
+        source: None,
+        source_url: None,
+        review_by: None,
     }
 }
 
@@ -850,6 +855,47 @@ fn duplicate_metadata_selection_kind_separation_and_exact_matches() {
     assert_eq!(matcher.match_user_agent("evil.com").unwrap().score, Some(4));
     assert_eq!(count(&result, DiscardReason::KindMismatch), 2);
     assert_eq!(count(&result, DiscardReason::Duplicate), 6);
+}
+
+#[test]
+fn record_context_follows_the_entire_winning_row() {
+    let mut first = record(Kind::Domain, " EVIL.COM. ", Some(-10), Some("first"));
+    first.framework = Some("framework".into());
+    first.actor = Some("actor".into());
+    first.source = Some("source".into());
+    first.source_url = Some("https://example.com/report".into());
+    first.review_by = Some("2026-12-07".into());
+    let mut winner = first.clone();
+    winner.value = "evil.com".into();
+    winner.score = Some(-1);
+    winner.framework = None;
+    winner.actor = Some("winning actor".into());
+    winner.source = None;
+    winner.reference = None;
+    let mut tie = first.clone();
+    tie.score = winner.score;
+    let result = from_records(b"records", [first, winner.clone(), tie], None).unwrap();
+    assert_eq!(count(&result, DiscardReason::Duplicate), 2);
+    let restored = IndicatorBundle::from_bytes(&result.bundle.to_bytes().unwrap()).unwrap();
+    assert_eq!(result.bundle, restored);
+    let matcher = restored.matcher();
+    let matches = matcher.match_domain("sub.evil.com");
+    let matched = matches.first().unwrap();
+    assert_eq!(matched.score, winner.score);
+    assert_eq!(matched.reference, winner.reference);
+    assert_eq!(matched.framework, winner.framework);
+    assert_eq!(matched.actor, winner.actor);
+    assert_eq!(matched.source, winner.source);
+    assert_eq!(matched.source_url, winner.source_url);
+    assert_eq!(matched.review_by, winner.review_by);
+
+    let generic = records(&[(Kind::Domain, "evil.com")]);
+    let generic = generic.bundle.indicators().first().unwrap();
+    assert_eq!(generic.framework, None);
+    assert_eq!(generic.actor, None);
+    assert_eq!(generic.source, None);
+    assert_eq!(generic.source_url, None);
+    assert_eq!(generic.review_by, None);
 }
 
 #[test]

@@ -35,6 +35,10 @@ They accept zip bytes and make no network requests. See the crate
 documentation for mapping data, conversion summaries and `!never`
 conditions.
 
+The [agentic attack source](docs/agentic-attacks.md) converts Sigma and
+Suricata rules from the same GitHub source zip, and extracts its indicators
+with a caller-supplied UTC evaluation date.
+
 Not there yet: event-interface implementations for host records.
 
 The separate [offline indicator API](docs/indicators.md) extracts, stores
@@ -43,7 +47,7 @@ includes eight saved feed definitions and embedded PSL/special-use policy.
 
 ## Daily source checks
 
-The independent [daily workflow](docs/daily.md) audits the latest three
+The independent [daily workflow](docs/daily.md) audits the latest four
 source conversions and compares ET Open against Suricata 7.0.3 on public
 captures and a fixed synthetic probe. HTTP response coverage still relies
 on that probe, a documented deviation from the requirement for existing

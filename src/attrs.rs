@@ -18,6 +18,8 @@ pub enum Source {
     SigmaHq,
     /// The emerging-threats rules of SigmaHQ (`sigma_hq_emerging`).
     SigmaHqEmerging,
+    /// Agentic attack detections (`agentic_attack_detections`).
+    AgenticAttackDetections,
 }
 
 impl Source {
@@ -28,6 +30,7 @@ impl Source {
             Self::EtOpen => "et_open",
             Self::SigmaHq => "sigma_hq",
             Self::SigmaHqEmerging => "sigma_hq_emerging",
+            Self::AgenticAttackDetections => "agentic_attack_detections",
         }
     }
 }
@@ -44,6 +47,8 @@ pub enum Model {
     EtPolicySignature,
     /// A Sigma signature (`SigmaSignature`).
     SigmaSignature,
+    /// An agentic attack signature (`AgenticAttackSignature`).
+    AgenticAttackSignature,
 }
 
 impl Model {
@@ -54,6 +59,7 @@ impl Model {
             Self::EtSignature => "EtSignature",
             Self::EtPolicySignature => "EtPolicySignature",
             Self::SigmaSignature => "SigmaSignature",
+            Self::AgenticAttackSignature => "AgenticAttackSignature",
         }
     }
 
@@ -62,6 +68,7 @@ impl Model {
     pub fn pairs_with(self, source: Source) -> bool {
         match self {
             Self::EtSignature | Self::EtPolicySignature => source == Source::EtOpen,
+            Self::AgenticAttackSignature => source == Source::AgenticAttackDetections,
             Self::SigmaSignature => {
                 matches!(source, Source::SigmaHq | Source::SigmaHqEmerging)
             }
@@ -136,11 +143,20 @@ macro_rules! name_impls {
     };
 }
 
-name_impls!(Source, "source", [EtOpen, SigmaHq, SigmaHqEmerging]);
+name_impls!(
+    Source,
+    "source",
+    [EtOpen, SigmaHq, SigmaHqEmerging, AgenticAttackDetections]
+);
 name_impls!(
     Model,
     "model",
-    [EtSignature, EtPolicySignature, SigmaSignature]
+    [
+        EtSignature,
+        EtPolicySignature,
+        SigmaSignature,
+        AgenticAttackSignature
+    ]
 );
 name_impls!(Os, "OS", [Windows, Linux, Macos]);
 

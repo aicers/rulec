@@ -13,7 +13,7 @@ use crate::{
 
 mod conditions;
 mod data;
-mod parse;
+pub(crate) mod parse;
 
 /// An error reading or compiling an ET Open bundle.
 #[derive(Debug, thiserror::Error)]

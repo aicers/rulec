@@ -315,16 +315,25 @@ fn csv_rows(
 }
 
 type Key = (IndicatorKind, String);
-type Metadata = (Option<i64>, Option<String>);
+#[derive(Clone)]
+struct Metadata {
+    score: Option<i64>,
+    reference: Option<String>,
+    framework: Option<String>,
+    actor: Option<String>,
+    source: Option<String>,
+    source_url: Option<String>,
+    review_by: Option<String>,
+}
 
-struct Builder {
+pub(super) struct Builder {
     accepted: HashMap<Key, Metadata>,
     discarded: BTreeMap<DiscardReason, usize>,
     limit: usize,
 }
 
 impl Builder {
-    fn new(limit: usize) -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self {
             accepted: HashMap::new(),
             discarded: BTreeMap::new(),
@@ -332,7 +341,7 @@ impl Builder {
         }
     }
 
-    fn discard(&mut self, reason: DiscardReason) {
+    pub(super) fn discard(&mut self, reason: DiscardReason) {
         *self.discarded.entry(reason).or_default() += 1;
     }
 
@@ -371,10 +380,15 @@ impl Builder {
             value,
             score: None,
             reference: definition.reference.as_ref().and_then(field),
+            framework: None,
+            actor: None,
+            source: None,
+            source_url: None,
+            review_by: None,
         })
     }
 
-    fn insert(&mut self, record: Record) -> Result<(), IndicatorError> {
+    pub(super) fn insert(&mut self, record: Record) -> Result<(), IndicatorError> {
         let normalized = if record.kind == IndicatorKind::IpNetwork {
             match normalize::networks(&record.value) {
                 Some(networks) => networks.into_iter().map(normalize::check_network).collect(),
@@ -382,6 +396,15 @@ impl Builder {
             }
         } else {
             vec![normalize::exact(record.kind, &record.value)]
+        };
+        let metadata = Metadata {
+            score: record.score,
+            reference: record.reference,
+            framework: record.framework,
+            actor: record.actor,
+            source: record.source,
+            source_url: record.source_url,
+            review_by: record.review_by,
         };
         for value in normalized {
             let value = match value {
@@ -392,32 +415,35 @@ impl Builder {
                 }
             };
             let key = (record.kind, value);
-            if let Some((score, reference)) = self.accepted.get_mut(&key) {
-                if record.score > *score {
-                    *score = record.score;
-                    reference.clone_from(&record.reference);
+            if let Some(winner) = self.accepted.get_mut(&key) {
+                if metadata.score > winner.score {
+                    winner.clone_from(&metadata);
                 }
                 self.discard(DiscardReason::Duplicate);
             } else {
                 if self.accepted.len() == self.limit {
                     return Err(IndicatorError::IndicatorLimit);
                 }
-                self.accepted
-                    .insert(key, (record.score, record.reference.clone()));
+                self.accepted.insert(key, metadata.clone());
             }
         }
         Ok(())
     }
 
-    fn finish(self, raw: &[u8], previous: Option<&IndicatorBundle>) -> Extraction {
+    pub(super) fn finish(self, raw: &[u8], previous: Option<&IndicatorBundle>) -> Extraction {
         let mut indicators: Vec<_> = self
             .accepted
             .into_iter()
-            .map(|((kind, value), (score, reference))| Indicator {
+            .map(|((kind, value), row)| Indicator {
                 kind,
                 value,
-                score,
-                reference,
+                score: row.score,
+                reference: row.reference,
+                framework: row.framework,
+                actor: row.actor,
+                source: row.source,
+                source_url: row.source_url,
+                review_by: row.review_by,
             })
             .collect();
         indicators
@@ -534,6 +560,11 @@ mod tests {
             value: value.to_owned(),
             score: None,
             reference: None,
+            framework: None,
+            actor: None,
+            source: None,
+            source_url: None,
+            review_by: None,
         };
         builder.insert(record("8.8.8.0-8.8.8.2")).unwrap();
         builder.insert(record("8.8.8.2")).unwrap();
@@ -562,6 +593,11 @@ mod product_limit_tests {
                     value: index.to_string(),
                     score: None,
                     reference: None,
+                    framework: None,
+                    actor: None,
+                    source: None,
+                    source_url: None,
+                    review_by: None,
                 })
                 .unwrap();
         }
@@ -570,6 +606,11 @@ mod product_limit_tests {
             value: value.to_owned(),
             score: None,
             reference: None,
+            framework: None,
+            actor: None,
+            source: None,
+            source_url: None,
+            review_by: None,
         };
         builder.insert(record("0")).unwrap();
         assert_eq!(builder.accepted.len(), MAX_INDICATORS);

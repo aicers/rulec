@@ -12,7 +12,13 @@ chance of a pending scheduled run being displaced by unrelated library PRs.
 The workflow downloads ET Open's Suricata 7.0.3 archive and adjacent
 `version.txt`, SigmaHQ's latest `sigma_all_rules.zip` and release
 `tag_name`, and the emerging-threats source archive at the last commit
-changing that directory. Archives remain in the runner's working directory.
+changing that directory. It also checks the latest release of
+ThreatDefence/agentic-attack-detections through `releases/latest` and
+converts the **tag source zip**, including Sigma rules and
+`iocs/indicators.csv`. Its `utc_date` input fixes the UTC date used for
+indicator expiry; the downloader records today's UTC date. See the
+[agentic source contract and pinned replay](agentic-attacks.md).
+Archives remain in the runner's working directory.
 The Rust example consumes local files; the library and Rust tests never
 make network requests. Only development dependencies support the example.
 GitHub API metadata requests use the job's read-only token to avoid the
@@ -54,12 +60,22 @@ reader selects release `rules/**` (excluding `deprecated` directories) or
 Root selection takes precedence; the reader never mixes several wrappers.
 YAML documents with status `deprecated` or `unsupported` are not inputs.
 Malformed selected YAML still counts as an input to be rejected.
+The agentic input audit shares the converter's bounded YAML reader, so
+excessive nesting or alias expansion counts as a format error before
+status filtering and cannot expand an unrestricted tree during the audit.
 
 The baseline is the last successful **scheduled** run on the default
 branch, excluding the current run. Manual and PR runs never become the
 baseline. `changes.json` records source and rulec versions before/after,
 model and rejection-reason count deltas, newly dropped source keys
 (Sigma file paths or ET Open SIDs), and newly accepted IDs.
+Agentic reports also carry the complete commit SHA, indicator summary or
+error, evaluation date, and `address_rules_not_in_indicators`. The visible
+summary includes rule and indicator count deltas, including unsupported
+indicator kinds and discard reasons. Older reports without the new counter
+compare as zero; missing older indicator summaries report an unavailable
+indicator comparison with a reason. Indicator extraction failure fails the
+source check while preserving the independent rule result.
 The initial run explicitly reports no baseline. A missing,
 expired, or unreadable artifact on an existing baseline is recorded as
 an unavailable comparison with its reason. It never silently substitutes

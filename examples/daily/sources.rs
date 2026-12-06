@@ -7,12 +7,18 @@ use std::{
 };
 
 use flate2::read::MultiGzDecoder;
-use rulec::{Blocklist, Conversion, ConversionSummary, RuleBundle, Source, compile};
+use rulec::{Blocklist, Conversion, ConversionSummary, RuleBundle, compile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use yaml_rust2::YamlLoader;
 
 use super::{Result, read, write};
+
+// Share the bounded grammar without exposing a library API for the audit tool.
+// The standalone loader's type-diagnostic helper is unused in this example.
+#[allow(dead_code)]
+#[path = "../../src/yaml.rs"]
+mod yaml;
 
 #[derive(Deserialize)]
 struct Input {
@@ -20,6 +26,7 @@ struct Input {
     path: Option<String>,
     version: Option<String>,
     error: Option<String>,
+    utc_date: Option<jiff::civil::Date>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -29,6 +36,14 @@ pub(super) struct Report {
     pub input_count: usize,
     pub summary: Option<ConversionSummary>,
     pub accepted_ids: Vec<String>,
+    #[serde(default)]
+    pub source_commit: Option<String>,
+    #[serde(default)]
+    pub evaluation_date: Option<jiff::civil::Date>,
+    #[serde(default)]
+    pub indicator_summary: Option<rulec::indicator::Summary>,
+    #[serde(default)]
+    pub indicator_error: Option<String>,
 }
 
 pub(super) fn included_et(path: &str) -> Option<&str> {
@@ -165,6 +180,68 @@ fn sigma_count(bytes: &[u8], emerging: bool) -> Result<usize> {
     Ok(count)
 }
 
+fn agentic_count(bytes: &[u8], limit: usize) -> Result<usize> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
+    let mut count = 0;
+    let mut remaining = u64::try_from(limit)?;
+    for index in 0..zip.len() {
+        let file = zip.by_index_raw(index)?;
+        if !file.is_file() {
+            continue;
+        }
+        let name = file.name()?;
+        let Some((_, path)) = name.split_once('/') else {
+            continue;
+        };
+        let parts: Vec<_> = path.split('/').collect();
+        let Some((name, dirs)) = parts.split_last() else {
+            continue;
+        };
+        if dirs
+            .iter()
+            .any(|d| ["generated", "lab", "tests", "deploy", "waf"].contains(d))
+        {
+            continue;
+        }
+        let sigma = dirs.contains(&"sigma") && (name.ends_with(".yml") || name.ends_with(".yaml"));
+        let suricata = dirs.last() == Some(&"suricata") && name.ends_with(".rules");
+        if !sigma && !suricata {
+            continue;
+        }
+        drop(file);
+        let mut contents = Vec::new();
+        // This audit runs before the library's bounded archive reader.
+        zip.by_index(index)?
+            .take(remaining.saturating_add(1))
+            .read_to_end(&mut contents)?;
+        remaining = remaining
+            .checked_sub(u64::try_from(contents.len())?)
+            .ok_or("agentic audit exceeds unpacked source limit")?;
+        if suricata {
+            count += logical_lines(&contents).len();
+        } else {
+            let skipped = std::str::from_utf8(&contents)
+                .ok()
+                .and_then(|s| yaml::load(s).ok())
+                .is_some_and(|node| {
+                    let yaml::Node::Map(entries) = node else {
+                        return false;
+                    };
+                    let Some(yaml::Node::Str(status)) = entries
+                        .iter()
+                        .find(|(key, _)| key == "status")
+                        .map(|(_, value)| value)
+                    else {
+                        return false;
+                    };
+                    matches!(status.as_str(), "deprecated" | "unsupported")
+                });
+            count += usize::from(!skipped);
+        }
+    }
+    Ok(count)
+}
+
 fn validate(input_count: usize, summary: &ConversionSummary, rules: &[rulec::Rule]) -> Result<()> {
     let accepted: usize = summary.accepted.values().sum();
     let dropped: usize = summary.dropped.values().map(Vec::len).sum();
@@ -226,6 +303,10 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
             input_count: 0,
             summary: None,
             accepted_ids: Vec::new(),
+            source_commit: None,
+            evaluation_date: item.utc_date,
+            indicator_summary: None,
+            indicator_error: None,
         };
         if report.error.is_none() {
             let result = (|| -> Result<Conversion> {
@@ -259,6 +340,42 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
                         report.input_count = sigma_count(&bytes, true)?;
                         rulec::convert_sigma_hq_emerging(&bytes, &blocklist)?
                     }
+                    "agentic_attack_detections" => {
+                        let archive = zip::ZipArchive::new(Cursor::new(&bytes))?;
+                        report.source_commit =
+                            Some(std::str::from_utf8(archive.comment())?.to_owned());
+                        report.input_count =
+                            agentic_count(&bytes, rulec::indicator::MAX_UNPACKED_BYTES)?;
+                        let indicators = item
+                            .utc_date
+                            .ok_or("missing fixed UTC evaluation date")
+                            .map_err(|e| e.to_string())
+                            .and_then(|today| {
+                                rulec::indicator::extract_agentic_attack_indicators(
+                                    &bytes, today, None,
+                                )
+                                .map_err(|e| e.to_string())
+                            });
+                        match indicators {
+                            Ok(extraction) => {
+                                let stored = extraction.bundle.to_bytes()?;
+                                let restored =
+                                    rulec::indicator::IndicatorBundle::from_bytes(&stored)?;
+                                if restored != extraction.bundle {
+                                    return Err(
+                                        "indicator bundle round trip changed metadata".into()
+                                    );
+                                }
+                                report.indicator_summary = Some(extraction.summary);
+                            }
+                            Err(error) => report.indicator_error = Some(error),
+                        }
+                        rulec::convert_agentic_attack_detections(
+                            &bytes,
+                            item.version.as_deref(),
+                            &blocklist,
+                        )?
+                    }
                     _ => return Err("unknown source".into()),
                 };
                 // Keep the summary even if the independent audit fails.
@@ -271,8 +388,12 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
                     .into_iter()
                     .collect();
                 validate(report.input_count, &converted.summary, &converted.rules)?;
+                let bundle = RuleBundle::new(converted.summary.source, converted.rules.clone())?;
+                let stored = bundle.to_bytes()?;
+                if RuleBundle::from_bytes(&stored)? != bundle {
+                    return Err("rule bundle round trip changed rules".into());
+                }
                 if item.source == "et_open" {
-                    let bundle = RuleBundle::new(Source::EtOpen, converted.rules.clone())?;
                     let path = input.join("et.bundle");
                     fs::write(&path, bundle.to_bytes()?).map_err(|error| {
                         format!("writing ephemeral bundle {}: {error}", path.display())
@@ -292,7 +413,185 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use rulec::Source;
+
     use super::*;
+
+    #[test]
+    fn agentic_audit_counts_yaml_rejected_by_resource_limits() {
+        use std::io::Write;
+
+        use zip::{ZipWriter, write::FullFileOptions};
+
+        let nested = format!(
+            "status: deprecated\nnested: {}0{}\n",
+            "[".repeat(65),
+            "]".repeat(65)
+        );
+        let aliases = format!(
+            "status: unsupported\na: &a {}\nb: [*a, *a, *a]\n",
+            "x".repeat(1 << 19)
+        );
+        for (text, expected) in [
+            (nested, 1),
+            (aliases, 1),
+            ("status: deprecated\nstatus: deprecated\n".into(), 1),
+            ("status: deprecated\n".into(), 0),
+            ("status: unsupported\n".into(), 0),
+            ("label: &status deprecated\nstatus: *status\n".into(), 0),
+            ("status: experimental\n".into(), 1),
+        ] {
+            let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+            archive
+                .set_comment("0123456789abcdef0123456789abcdef01234567")
+                .unwrap();
+            let mut options = FullFileOptions::default();
+            let mut mtime = vec![1];
+            mtime.extend_from_slice(&1_783_598_400_u32.to_le_bytes());
+            options
+                .add_extra_field(0x5455, mtime.into_boxed_slice(), false)
+                .unwrap();
+            archive
+                .start_file("wrapper/sigma/limited.yml", options)
+                .unwrap();
+            archive.write_all(text.as_bytes()).unwrap();
+            let bytes = archive.finish().unwrap().into_inner();
+            // Invalid documents count as format errors before status filtering.
+            assert_eq!(agentic_count(&bytes, text.len()).unwrap(), expected);
+            let converted =
+                rulec::convert_agentic_attack_detections(&bytes, None, &Blocklist::default())
+                    .unwrap();
+            validate(expected, &converted.summary, &converted.rules).unwrap();
+            if expected == 1 && !text.contains("experimental") {
+                assert_eq!(
+                    converted.summary.dropped_count(rulec::reason::FORMAT_ERROR),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agentic_audit_bounds_actual_cumulative_expansion() {
+        use std::io::Write;
+
+        use zip::{ZipWriter, write::SimpleFileOptions};
+
+        let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+        for path in [
+            "wrapper/suricata/first.rules",
+            "wrapper/nested/suricata/second.rules",
+            "wrapper/tests/suricata/excluded.rules",
+        ] {
+            archive
+                .start_file(
+                    path,
+                    SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated),
+                )
+                .unwrap();
+            archive.write_all(b"# ignored comment\n").unwrap();
+        }
+        let bytes = archive.finish().unwrap().into_inner();
+        let one_member = b"# ignored comment\n".len();
+        assert_eq!(agentic_count(&bytes, one_member * 2).unwrap(), 0);
+        for limit in [0, one_member - 1, one_member, one_member * 2 - 1] {
+            let error = agentic_count(&bytes, limit).unwrap_err();
+            assert!(error.to_string().contains("unpacked source limit"));
+        }
+    }
+
+    #[test]
+    fn agentic_offline_audit_preserves_independent_indicator_failure() {
+        use std::io::Write;
+
+        use zip::{ZipWriter, write::FullFileOptions};
+
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("input");
+        let output = root.path().join("results");
+        fs::create_dir(&input).unwrap();
+        for csv in [
+            Some(
+                "type,value,confidence,context,actor,source,source_url,reported,review_by,framework\nipv4,8.8.8.8,high,,,,,,,\n",
+            ),
+            Some("malformed CSV"),
+            None,
+        ] {
+            let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+            archive
+                .set_comment("0123456789abcdef0123456789abcdef01234567")
+                .unwrap();
+            let mut files = vec![
+                (
+                    "wrapper/rearranged/sigma/a.yaml",
+                    "id: synthetic\ntitle: synthetic\nlogsource: {category: proxy}\ndetection:\n  s: {c-uri: /probe}\n  condition: s\n",
+                ),
+                (
+                    "wrapper/rearranged/suricata/a-ip.rules",
+                    "alert ip $HOME_NET any -> [8.8.8.8] any (msg:\"synthetic\"; sid:1;)\n",
+                ),
+                ("wrapper/rearranged/lab/sigma/excluded.yml", "invalid"),
+                ("wrapper/rearranged/sigma/tests/excluded.yaml", "invalid"),
+            ];
+            if let Some(csv) = csv {
+                files.push(("wrapper/iocs/indicators.csv", csv));
+            }
+            for (path, text) in files {
+                let mut options = FullFileOptions::default();
+                let mut extra = vec![1];
+                extra.extend_from_slice(&1_783_598_400_u32.to_le_bytes());
+                options
+                    .add_extra_field(0x5455, extra.into_boxed_slice(), false)
+                    .unwrap();
+                archive.start_file(path, options).unwrap();
+                archive.write_all(text.as_bytes()).unwrap();
+            }
+            fs::write(
+                input.join("agentic.zip"),
+                archive.finish().unwrap().into_inner(),
+            )
+            .unwrap();
+            write(
+                &input.join("sources.json"),
+                &serde_json::json!([{
+                    "source": "agentic_attack_detections", "path": "agentic.zip",
+                    "version": "v-test", "utc_date": "2026-12-07", "error": null
+                }]),
+            )
+            .unwrap();
+            run(&input, &output).unwrap();
+            let report: Report = read(&output.join("agentic_attack_detections.json")).unwrap();
+            assert!(report.error.is_none(), "{:?}", report.error);
+            assert_eq!(report.input_count, 2);
+            assert_eq!(
+                report.source_commit.as_deref(),
+                Some("0123456789abcdef0123456789abcdef01234567")
+            );
+            assert_eq!(report.evaluation_date, Some("2026-12-07".parse().unwrap()));
+            let valid = csv.is_some_and(|csv| csv.starts_with("type,"));
+            let summary = report.summary.unwrap();
+            assert_eq!(summary.source_version.version, "v-test (2026-07-09)");
+            assert_eq!(summary.address_rules_not_in_indicators, usize::from(!valid));
+            assert_eq!(
+                summary.dropped_count(rulec::reason::GENERATED_FROM_INDICATORS),
+                usize::from(valid)
+            );
+            assert_eq!(report.indicator_error.is_none(), valid);
+            assert_eq!(report.indicator_summary.is_some(), valid);
+            if let Some(indicators) = report.indicator_summary {
+                assert_eq!(
+                    indicators
+                        .accepted
+                        .get(&rulec::indicator::IndicatorKind::IpNetwork),
+                    Some(&1)
+                );
+            }
+            let text = fs::read_to_string(output.join("conversion.json")).unwrap();
+            assert!(!text.contains("alert ip"));
+            assert!(!text.contains("detection:"));
+        }
+    }
 
     #[test]
     fn et_selection_matches_shared_path_cases() {
