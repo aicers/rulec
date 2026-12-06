@@ -40,6 +40,78 @@ def report(source, error=None):
 
 
 class DailyTests(unittest.TestCase):
+    def test_agentic_latest_tag_uses_source_zip_not_release_assets(self):
+        calls = []
+        def fetch(url):
+            calls.append(url)
+            if "ThreatDefence/agentic-attack-detections/releases/latest" in url:
+                return json.dumps({"tag_name": "v1/test", "assets": [{"browser_download_url": "must-not-use-assets"}]}).encode()
+            if "ThreatDefence/agentic-attack-detections/archive/refs/tags/" in url:
+                return b"source zip including sigma"
+            raise OSError("other sources unavailable")
+        with tempfile.TemporaryDirectory() as name:
+            work = Path(name)
+            items = run.download_sources(work, fetch)
+            self.assertEqual(len(items), 4)
+            agentic = items[-1]
+            self.assertIsNone(agentic["error"])
+            self.assertEqual(agentic["version"], "v1/test")
+            self.assertRegex(agentic["utc_date"], r"^\d{4}-\d{2}-\d{2}$")
+            self.assertEqual((work / agentic["path"]).read_bytes(), b"source zip including sigma")
+            self.assertIn("https://github.com/ThreatDefence/agentic-attack-detections/archive/refs/tags/v1%2Ftest.zip", calls)
+            self.assertNotIn("must-not-use-assets", calls)
+
+    def test_agentic_invalid_tag_and_download_failure_are_explicit(self):
+        for release in [{}, {"tag_name": ""}, {"tag_name": 123}, {"tag_name": "v1"}]:
+            def fetch(url):
+                if url.endswith("releases/latest"):
+                    return json.dumps(release).encode()
+                raise OSError("zip unavailable")
+            with tempfile.TemporaryDirectory() as name:
+                item = run.download_sources(Path(name), fetch)[-1]
+                self.assertIn("download failed", item["error"])
+                self.assertIsNone(item["path"])
+
+    def test_agentic_rule_indicator_deltas_and_legacy_summary_defaults(self):
+        old = report("agentic_attack_detections")
+        old["source_commit"] = "a" * 40
+        old["evaluation_date"] = "2026-12-06"
+        old["indicator_summary"] = {"accepted": {"Domain": 2}, "discarded": [[{"UnsupportedKind": "hash"}, 1]], "source_sha256": "old"}
+        new = json.loads(json.dumps(old))
+        new["source_commit"] = "b" * 40
+        new["evaluation_date"] = "2026-12-07"
+        new["summary"]["address_rules_not_in_indicators"] = 3
+        new["indicator_summary"] = {"accepted": {"Domain": 1, "UserAgent": 2}, "discarded": [["Expired", 2]], "source_sha256": "new"}
+        result = run.delta([new], [old])["sources"][0]
+        self.assertEqual(result["source_commit"]["after"], "b" * 40)
+        self.assertEqual(result["address_rules_not_in_indicators"], {"before": 0, "after": 3, "delta": 3})
+        self.assertEqual(result["indicators"]["accepted_delta"], {"Domain": -1, "UserAgent": 2})
+        self.assertEqual(result["indicators"]["discarded_delta"]['"Expired"'], 2)
+        self.assertEqual(result["indicators"]["evaluation_date"]["after"], "2026-12-07")
+        self.assertTrue(run.delta([new], [report("et_open")])["sources"][0]["baseline_unavailable"])
+        old.pop("indicator_summary")
+        self.assertTrue(run.delta([new], [old])["sources"][0]["indicators"]["comparison_unavailable"])
+        new["indicator_error"] = "malformed CSV"
+        self.assertEqual(run.delta([new], [old])["sources"][0]["indicators"]["error"], "malformed CSV")
+
+    def test_agentic_summary_provenance_counts_failure_and_comparison_error(self):
+        item = report("agentic_attack_detections")
+        item["source_commit"] = "c" * 40
+        item["summary"]["source_version"] = {"version": "v-test (2026-12-07)", "release_name": "v-test"}
+        item["summary"]["address_rules_not_in_indicators"] = 4
+        item["indicator_error"] = "missing iocs/indicators.csv"
+        with tempfile.TemporaryDirectory() as name:
+            output = Path(name)
+            run.save(output / "conversion.json", [item])
+            run.save(output / "differential.json", {"status": "completed", "errors": []})
+            self.assertTrue(run.finish(output))
+            summary = (output / "summary.md").read_text()
+            for expected in ["v-test", "c" * 40, "0.1.0", "지표에 없는 주소 규칙", "missing iocs/indicators.csv", "직전 성공한 예약 실행 결과가 없습니다."]:
+                self.assertIn(expected, summary)
+            self.assertTrue(run.finish(output, previous={"garbled": "baseline"}))
+            self.assertTrue(run.load(output / "changes.json")["comparison_unavailable"])
+            self.assertIn("요약 비교 실패", (output / "summary.md").read_text())
+
     def test_download_authentication_is_scoped_to_github_api(self):
         for url, authenticated in [
             ("https://api.github.com/repos/SigmaHQ/sigma/releases/latest", True),
@@ -80,14 +152,14 @@ class DailyTests(unittest.TestCase):
             self.assertIsNotNone(result[1]["error"])
             self.assertIsNone(result[2]["error"])
             self.assertEqual(result[2]["version"], "a" * 40)
-            self.assertEqual(len(calls), 5)
+            self.assertEqual(len(calls), 6)
 
     def test_download_failure_records_http_status_without_response_body(self):
         def fetch(url):
             raise urllib.error.HTTPError(url, 503, "Service Unavailable", None, None)
         with tempfile.TemporaryDirectory() as name:
             reports = run.download_sources(Path(name), fetch)
-            self.assertEqual(len(reports), 3)
+            self.assertEqual(len(reports), 4)
             self.assertTrue(all("HTTP 503" in report["error"] for report in reports))
 
     def test_et_download_failure_does_not_stop_sigma(self):

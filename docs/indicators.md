@@ -24,10 +24,13 @@ assert_eq!(matches[0].value, "evil.example.com");
 
 Source adapters use `from_records(original_bytes, records, previous)`.
 Each `Record` supplies a kind, value, optional signed integer score and
-optional source reference. All five kinds, including `UserAgent`, use the
-same normalization, product policy, deduplication and indicator limit.
+optional source reference, plus optional `framework`, `actor`, `source`,
+`source_url` and `review_by` strings. All five kinds, including `UserAgent`,
+use the same normalization, product policy, deduplication and indicator
+limit.
 Any score outranks no score; the largest wins; ties keep the first row.
-The winning row's reference stays with its score, even when absent.
+The winning row's entire context stays with its score, including absent
+fields.
 
 `Extraction` contains an immutable `IndicatorBundle` and a `Summary`.
 `previous: Option<&IndicatorBundle>` compares only `(kind, value)` keys.
@@ -45,10 +48,59 @@ The source hash covers unchanged bytes, including compression wrappers.
 `IndicatorMatcher` borrows its bundle. IP matching uses a hash table per
 occupied prefix length, domain matching walks dot-separated parents, and
 URL/JA3/User-Agent matching uses exact hash lookups. Matching returns the
-list indicators and their scores/references; it never substitutes an
+list indicators and their scores, references and optional context; it never
+substitutes an
 observed host, address or subdomain for the stored key. Overlapping CIDRs
 return all matches in ascending prefix order; domains return all parents,
 most specific first. Invalid observations yield no matches.
+
+## Agentic attack source adapter
+
+`extract_agentic_attack_csv(csv_bytes, utc_today, previous)` and
+`extract_agentic_attack_indicators(zip_bytes, utc_today, previous)` extract
+the `agentic_attack_indicators` list. The latter reads the same unmodified
+GitHub source zip as the [rule converter](agentic-attacks.md). The former
+accepts raw CSV for callers that already hold it. The caller supplies a
+`jiff::civil::Date` in UTC; no library code reads today's date or accesses
+the network. The zip summary hashes zip bytes; the CSV summary hashes CSV
+bytes. The same 512 MiB expansion and 2,000,000 unique-indicator limits,
+normalization, safety policy and duplicate selection apply.
+
+All ten headers must be present exactly once, in any order:
+`type,value,confidence,context,actor,source,source_url,reported,review_by,framework`.
+CSV quoting supports commas, newlines and doubled quotes. Missing CSV,
+missing/duplicate headers, malformed quoting/UTF-8 and inconsistent row
+lengths fail the whole extraction. A bad value in a well-formed row only
+discards that row. No whole-file failure returns partial results.
+
+Types `ipv4` and `ipv6` require literal addresses of that family and map
+to `IpNetwork`; `domain`, `url` and `user_agent` map to `Domain`, `Url` and
+`UserAgent`. Other types are counted separately as `UnsupportedKind`.
+`context` becomes the existing `reference`. The five optional context
+fields preserve the source row's strings; empty strings become `None`.
+`reported` is not retained. User-Agent trims only surrounding whitespace
+and preserves case. All type and confidence labels are case-sensitive.
+
+Scores remain `Option<i64>` signed integers. The source adapter uses a
+percentage-integer scale: `high` is `Some(75)`, `medium` is `Some(50)`.
+`low` is discarded as `LowConfidence`; other labels as `UnknownConfidence`.
+A blank `review_by` is accepted. A nonempty value must be a strict
+`YYYY-MM-DD` calendar date: invalid dates report `InvalidReviewBy`, dates
+before `utc_today` report `Expired`, and today is included. Kind selection
+precedes confidence, then review date, then value normalization and safety
+checks, so each discarded row has one reason.
+
+Duplicate identity remains `(kind, normalized value)`. The highest-score
+accepted row supplies **all** context; equal scores keep the earlier CSV
+row. Bundles preserve kinds, values, signed scores and context, and matcher
+results borrow those same indicators. Generic extraction continues to
+produce `None` context fields and generic registration still prohibits
+User-Agent. Adding the optional fields to public `Record` and `Indicator`
+is a Rust struct-literal API break; callers must initialize them.
+
+Schema-1 `Definition` cannot encode confidence, deadlines or this context,
+so `agentic_attack_indicators` is a dedicated adapter, never a
+`builtin_definition` entry. Existing saved definitions are unchanged.
 
 ## Definition storage and registration
 

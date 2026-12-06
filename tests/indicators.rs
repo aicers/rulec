@@ -20,6 +20,11 @@ fn record(kind: Kind, value: &str, score: Option<i64>, reference: Option<&str>) 
         value: value.to_owned(),
         score,
         reference: reference.map(str::to_owned),
+        framework: None,
+        actor: None,
+        source: None,
+        source_url: None,
+        review_by: None,
     }
 }
 

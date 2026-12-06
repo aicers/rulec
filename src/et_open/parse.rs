@@ -51,7 +51,7 @@ impl Pattern {
     }
 }
 
-pub(super) struct Header<'a> {
+pub(crate) struct Header<'a> {
     pub protocol: &'a str,
     pub src_addr: &'a str,
     pub src_port: &'a str,
@@ -118,7 +118,7 @@ fn rank(value: &str) -> usize {
 }
 
 /// Joins physical lines and preserves the first physical line number.
-pub(super) fn lines(bytes: &[u8]) -> Vec<(usize, Vec<u8>)> {
+pub(crate) fn lines(bytes: &[u8]) -> Vec<(usize, Vec<u8>)> {
     let mut result = Vec::new();
     let mut pending: Option<(usize, Vec<u8>)> = None;
     for (index, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
@@ -174,7 +174,7 @@ fn options(text: &str) -> (Vec<(&str, &str)>, bool) {
     )
 }
 
-fn rule_options(text: &str) -> (Vec<(&str, &str)>, bool) {
+pub(crate) fn rule_options(text: &str) -> (Vec<(&str, &str)>, bool) {
     let Some((_, rest)) = text.split_once('(') else {
         return (Vec::new(), false);
     };
@@ -186,7 +186,7 @@ fn rule_options(text: &str) -> (Vec<(&str, &str)>, bool) {
     (options, closed && valid)
 }
 
-pub(super) fn sid(bytes: &[u8]) -> Option<String> {
+pub(crate) fn sid(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     rule_options(&text)
         .0
@@ -213,7 +213,7 @@ pub(super) fn updated_at(bytes: &[u8]) -> Option<jiff::civil::Date> {
         .max()
 }
 
-fn header(text: &str) -> Option<Header<'_>> {
+pub(crate) fn header(text: &str) -> Option<Header<'_>> {
     let text = text.split_once('(')?.0;
     let mut words = Vec::new();
     let mut depth = 0_u32;
@@ -356,7 +356,7 @@ fn metadata(options: &[(&str, &str)], key: &str) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn convert(bytes: &[u8], model: Model) -> Result<(Rule, bool), String> {
+pub(crate) fn convert(bytes: &[u8], model: Model) -> Result<(Rule, bool), String> {
     let text = std::str::from_utf8(bytes).map_err(|_| reason::FORMAT_ERROR.to_string())?;
     let header = header(text).ok_or_else(|| reason::FORMAT_ERROR.to_string())?;
     let (options, valid) = rule_options(text);
@@ -665,8 +665,13 @@ pub(super) fn convert(bytes: &[u8], model: Model) -> Result<(Rule, bool), String
         "BSD"
     };
     let mut yaml = format!(
-        "title: {}\nsource: et_open\nsource_rule_id: '{sid}'\nmodel: {}\nlicense: '{license}'\n",
+        "title: {}\nsource: {}\nsource_rule_id: '{sid}'\nmodel: {}\nlicense: '{license}'\n",
         conditions::quote(&title),
+        if model == Model::AgenticAttackSignature {
+            "agentic_attack_detections"
+        } else {
+            "et_open"
+        },
         model.as_str()
     );
     if let Some(rev) = get("rev") {

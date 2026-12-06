@@ -96,9 +96,9 @@ pub fn read_sigma_hq_emerging_version(zip: &[u8]) -> Result<SourceVersion, Sigma
     Ok(unpack(zip, Source::SigmaHqEmerging, None)?.version)
 }
 
-struct Archive {
-    files: Vec<(String, Vec<u8>)>,
-    version: SourceVersion,
+pub(crate) struct Archive {
+    pub(crate) files: Vec<(String, Vec<u8>)>,
+    pub(crate) version: SourceVersion,
 }
 
 fn bad_zip(error: impl std::fmt::Display) -> SigmaHqError {
@@ -268,7 +268,7 @@ fn strict_date(text: &str) -> Option<Date> {
 
 /// Borrows the original central extra fields so timestamp flags stay intact.
 /// zip 9's `extra_data()` serializes parsed fields and recomputes those flags.
-fn central_extra_data(bytes: &[u8], header_start: u64) -> Option<&[u8]> {
+pub(crate) fn central_extra_data(bytes: &[u8], header_start: u64) -> Option<&[u8]> {
     const HEADER_BYTES: usize = 46;
     let entry = bytes.get(usize::try_from(header_start).ok()?..)?;
     let header = entry.get(..HEADER_BYTES)?;
@@ -286,7 +286,7 @@ fn central_extra_data(bytes: &[u8], header_start: u64) -> Option<&[u8]> {
 /// Both archive/876eb7b8cfbcce4d690dff8c3439ecdc7dc8175f.zip and the
 /// master zip observed on 2026-11-27 carry 0x5455, flags=1, on every
 /// entry, all with the same mtime. No DOS fallback is needed or guessed.
-fn utc_mtime(mut extra: &[u8]) -> Option<u32> {
+pub(crate) fn utc_mtime(mut extra: &[u8]) -> Option<u32> {
     let mut mtime = None;
     while !extra.is_empty() {
         let header = extra.get(..4)?;
@@ -304,7 +304,7 @@ fn utc_mtime(mut extra: &[u8]) -> Option<u32> {
     mtime
 }
 
-fn convert(
+pub(crate) fn convert(
     archive: Archive,
     source: Source,
     blocklist: &Blocklist,
@@ -822,7 +822,17 @@ fn attributes(node: &Node, source: Source) -> Result<Vec<(String, Node)>, String
             "source_rule_id".into(),
             get(node, "id").cloned().ok_or(reason::MISSING_ATTRIBUTE)?,
         ),
-        ("model".into(), Node::Str("SigmaSignature".into())),
+        (
+            "model".into(),
+            Node::Str(
+                if source == Source::AgenticAttackDetections {
+                    "AgenticAttackSignature"
+                } else {
+                    "SigmaSignature"
+                }
+                .into(),
+            ),
+        ),
         ("license".into(), Node::Str("DRL-1.1".into())),
     ];
     for key in ["title", "author", "references"] {

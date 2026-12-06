@@ -1,6 +1,6 @@
 //! A rule compiler for public signature rules.
 //!
-//! `rulec` turns public signature rules (ET Open, SigmaHQ) into one rule
+//! `rulec` turns public signature rules into one rule
 //! format, **Clumit Sigma**, compiles rules in that format with vectorscan,
 //! and matches them against raw events of `giganto-client`. The server that
 //! keeps converted rules uses this crate to convert and compile them, which
@@ -21,7 +21,8 @@
 //! [`join_cert_name`], [`join_header_names`], [`header_block`],
 //! [`split_ssh_banner`]). It converts ET Open bundles ([`convert_et_open`])
 //! and SigmaHQ releases and emerging threats ([`convert_sigma_hq`],
-//! [`convert_sigma_hq_emerging`]).
+//! [`convert_sigma_hq_emerging`]), and agentic attack source zips
+//! ([`convert_agentic_attack_detections`], [`read_agentic_attack_version`]).
 //!
 //! # Offline indicators
 //!
@@ -289,10 +290,10 @@
 //!
 //! | Key | Meaning | Required |
 //! | --- | --- | --- |
-//! | `source` | `et_open`, `sigma_hq` or `sigma_hq_emerging` ([`Source`]) | yes |
+//! | `source` | `et_open`, `sigma_hq`, `sigma_hq_emerging` or `agentic_attack_detections` ([`Source`]) | yes |
 //! | `source_rule_id` | the rule's id in the source (ET `sid`, Sigma `id`) | yes |
-//! | `source_rule_path` | source file path relative to the selected Sigma directory | no |
-//! | `model` | `EtSignature`, `EtPolicySignature` or `SigmaSignature` ([`Model`]) | yes |
+//! | `source_rule_path` | source accounting path ([`Rule::source_rule_path`]) | no |
+//! | `model` | `EtSignature`, `EtPolicySignature`, `SigmaSignature` or `AgenticAttackSignature` ([`Model`]) | yes |
 //! | `title` | the title | yes |
 //! | `source_rule_rev` | ET `rev` | no |
 //! | `license` | the rule's license | no |
@@ -306,7 +307,8 @@
 //! | `references` | reference URLs | no |
 //!
 //! The ET models pair only with `et_open`, and `SigmaSignature` only with
-//! the two SigmaHQ sources. Other top-level keys are ignored.
+//! the two SigmaHQ sources. `AgenticAttackSignature` pairs only with
+//! `agentic_attack_detections`. Other top-level keys are ignored.
 //!
 //! ## Modifiers
 //!
@@ -599,6 +601,7 @@
 //!
 //! [sigma]: https://github.com/SigmaHQ/sigma-specification/tree/v2.1.0
 
+mod agentic_attack;
 mod attrs;
 mod bestfit;
 mod body;
@@ -625,6 +628,7 @@ mod summary;
 mod wildcard;
 mod yaml;
 
+pub use agentic_attack::{convert_agentic_attack_detections, read_agentic_attack_version};
 pub use attrs::{Model, Os, Source, UnknownName};
 pub use body::{MAX_DECODED_BODY_LEN, decode_body};
 pub use bundle::{BundleError, RuleBundle};

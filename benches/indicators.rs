@@ -22,6 +22,11 @@ fn population(kind: IndicatorKind, count: u32) -> rulec::indicator::IndicatorBun
             },
             score: Some(i64::from(index % 101)),
             reference: Some(format!("row-{index}")),
+            framework: None,
+            actor: None,
+            source: None,
+            source_url: None,
+            review_by: None,
         }),
         None,
     )

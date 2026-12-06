@@ -1,0 +1,7 @@
+{
+  "sigma_directory": "sigma",
+  "sigma_extensions": ["yml", "yaml"],
+  "suricata_directory": "suricata",
+  "suricata_extension": "rules",
+  "excluded_directories": ["generated", "lab", "tests", "deploy", "waf"]
+}
