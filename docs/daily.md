@@ -240,18 +240,23 @@ and incomplete messages would otherwise get invented lengths).
 | Record field | Source or empty |
 | --- | --- |
 | `query` | `dns.rrname`, or first `dns.queries[].rrname` in response |
-| `answer` | `dns.answers[].rdata` strings |
+| `answer` | Answer section only: `Dns::answer_texts()` from imported `dns.answers[].rdata` strings |
 | `trans_id` | `dns.id` |
 | `qtype` | `rrtype` of query (or first response query): A, NS, CNAME, SOA, PTR, MX, TXT, AAAA, SRV, ANY, or a numeric string; others empty |
 | `rcode` | `dns.rcode`: NOERROR=0, SERVFAIL=2, NXDOMAIN=3, numeric string; others empty |
-| `ttl` | `dns.answers[].ttl` representable as i32 |
+| `ttl` | Answer section only: `Dns::answer_ttls()` from `dns.answers[].ttl` representable as u32 |
 | `rtt`, `qclass`, `aa_flag`, `tc_flag`, `rd_flag`, `ra_flag` | Empty |
 <!-- markdownlint-enable MD013 -->
 
-If any answer lacks a string `rdata` or an i32-representable TTL, that
-array field retains its representable values and is marked incomplete
-for input-limit checks. A supplied empty answer array is complete;
-an absent array is unavailable.
+Each Suricata answer with a string `rdata` and a TTL representable as u32
+becomes one answer-section resource record with `DnsRecordData::Text`
+data and that TTL. Thus `answer` preserves the exact UTF-8 bytes of
+`rdata`. The unused record name is empty and its type and class are zero.
+If any item lacks either value or has an unrepresentable TTL, the whole
+item is omitted and both `answer` and `ttl` are marked incomplete for
+input-limit checks. A supplied empty answer array is complete; an absent
+array is unavailable. Authority and additional sections stay empty, and
+`ad_flag`, `cd_flag` and `edns` are not rule fields.
 
 ### Tls
 

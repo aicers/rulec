@@ -1375,7 +1375,7 @@ fn converted_rules_match_all_five_giganto_record_kinds() {
         ["90001", "90006"]
     );
     let dns: Dns = record(
-        serde_json::json!({"query":"probe.example","answer":[],"trans_id":1,"rtt":0,"qclass":1,"qtype":1,"rcode":0,"aa_flag":false,"tc_flag":false,"rd_flag":true,"ra_flag":false,"ttl":[]}),
+        serde_json::json!({"query":"probe.example","answers":[],"authorities":[],"additionals":[],"ad_flag":false,"cd_flag":false,"edns":null,"trans_id":1,"rtt":0,"qclass":1,"qtype":1,"rcode":0,"aa_flag":false,"tc_flag":false,"rd_flag":true,"ra_flag":false}),
     );
     assert_eq!(
         matcher.matches(&dns, &home).unwrap()[0]

@@ -14,7 +14,7 @@ use common::rule_text_with;
 use flate2::{Compression, write::GzEncoder};
 use giganto_client::{
     RawEventKind,
-    ingest::network::{Conn, Dns, Http, Ssh, Tls},
+    ingest::network::{Conn, Dns, DnsRecordData, DnsResourceRecord, Http, Ssh, Tls},
 };
 use rulec::{
     Cidr, Event, FieldStatus, FieldValue, KindNotCataloged, ReadError, Rule, catalog_fields,
@@ -60,6 +60,16 @@ fn conn() -> Conn {
     }
 }
 
+fn dns_record(data: DnsRecordData, ttl: u32) -> DnsResourceRecord {
+    DnsResourceRecord {
+        name: "example.com".to_string(),
+        rtype: 0,
+        class: 1,
+        ttl,
+        data,
+    }
+}
+
 fn dns() -> Dns {
     Dns {
         orig_addr: v4(10, 0, 0, 5),
@@ -74,7 +84,6 @@ fn dns() -> Dns {
         orig_l2_bytes: 80,
         resp_l2_bytes: 120,
         query: "evil.example.com".to_string(),
-        answer: vec!["192.0.2.1".to_string(), "192.0.2.2".to_string()],
         trans_id: 4660,
         rtt: 15,
         qclass: 1,
@@ -84,7 +93,15 @@ fn dns() -> Dns {
         tc_flag: false,
         rd_flag: true,
         ra_flag: false,
-        ttl: vec![300, -1],
+        ad_flag: false,
+        cd_flag: false,
+        answers: vec![
+            dns_record(DnsRecordData::Address(v4(192, 0, 2, 1)), 300),
+            dns_record(DnsRecordData::Address(v4(192, 0, 2, 2)), u32::MAX),
+        ],
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
     }
 }
 
@@ -238,7 +255,7 @@ fn columns<T: serde::Serialize>(record: &T) -> Vec<String> {
     map.keys().cloned().collect()
 }
 
-/// Checks that every column of the record is in the catalog, every name
+/// Checks that each exposed column or projection is in the catalog, every name
 /// in the catalog but those in `no_value` gives a value for the filled
 /// record, and the catalog holds exactly the columns and the given
 /// derived fields.
@@ -246,6 +263,19 @@ fn check_catalog<E: Event + serde::Serialize>(record: &E, derived: &[&str], no_v
     let kind = record.kind();
     let fields = catalog_fields(kind).unwrap();
     let mut expected: BTreeSet<String> = columns(record).into_iter().collect();
+    if kind == RawEventKind::Dns {
+        for hidden in [
+            "ad_flag",
+            "cd_flag",
+            "answers",
+            "authorities",
+            "additionals",
+            "edns",
+        ] {
+            expected.remove(hidden);
+        }
+        expected.extend(["answer".to_owned(), "ttl".to_owned()]);
+    }
     expected.extend(derived.iter().map(ToString::to_string));
     let catalog: BTreeSet<String> = fields.iter().map(ToString::to_string).collect();
     assert_eq!(catalog, expected, "{kind:?}");
@@ -316,7 +346,17 @@ fn kinds_and_catalog_answers() {
         field_status(RawEventKind::Conn, "uri.normalized"),
         FieldStatus::NotInKind
     );
-    for kind in [RawEventKind::Smb, RawEventKind::Smtp, RawEventKind::Log] {
+    for kind in [
+        RawEventKind::Smb,
+        RawEventKind::Smtp,
+        RawEventKind::Log,
+        RawEventKind::TcpSyn,
+        RawEventKind::Mdns,
+        RawEventKind::Llmnr,
+        RawEventKind::Nbns,
+        RawEventKind::Ssdp,
+        RawEventKind::Dhcpv6,
+    ] {
         assert_eq!(catalog_fields(kind), None);
         assert_eq!(
             field_status(kind, "orig_addr"),
@@ -352,13 +392,12 @@ fn value_shapes() {
     let d = dns();
     assert_eq!(d.field("query"), vec![b("evil.example.com")]);
     assert_eq!(d.field("answer"), vec![b("192.0.2.1"), b("192.0.2.2")]);
-    assert_eq!(d.field("ttl"), vec![i(300), i(-1)]);
+    assert_eq!(d.field("ttl"), vec![i(300), i(i64::from(u32::MAX))]);
     assert_eq!(d.field("qtype"), vec![i(1)]);
     assert_eq!(d.field("aa_flag"), vec![b("true")]);
     assert_eq!(d.field("tc_flag"), vec![b("false")]);
     let mut d = dns();
-    d.answer.clear();
-    d.ttl.clear();
+    d.answers.clear();
     d.query.clear();
     assert!(d.field("answer").is_empty());
     assert!(d.field("ttl").is_empty());
@@ -696,12 +735,13 @@ fn rules_match_dns_records() {
             &sel("        query|endswith: '.example.com'\n"),
         ),
         rule("answer", "dns", &sel("        answer|cidr: 192.0.2.0/24\n")),
-        rule("ttl", "dns", &sel("        ttl|lt: 0\n")),
+        rule("ttl", "dns", &sel("        ttl|gt: 2147483647\n")),
         rule(
             "flag",
             "dns",
             &sel("        aa_flag: 'true'\n        qtype: 1\n"),
         ),
+        rule("negative_ttl", "dns", &sel("        ttl|lt: 0\n")),
         rule("miss_flag", "dns", &sel("        tc_flag: 'true'\n")),
         rule(
             "miss_query",
@@ -713,6 +753,138 @@ fn rules_match_dns_records() {
         ids(&rules, &dns(), &[]),
         vec!["query", "answer", "ttl", "flag"]
     );
+}
+
+#[test]
+fn dns_fields_project_only_answers_and_keep_catalog_order() {
+    let mut event = dns();
+    event.authorities = vec![dns_record(DnsRecordData::Name("ns.example".into()), 700)];
+    event.additionals = vec![dns_record(DnsRecordData::Address(v4(203, 0, 113, 1)), 900)];
+    event.ad_flag = true;
+    event.cd_flag = true;
+    event.edns = Some(giganto_client::ingest::network::DnsEdns {
+        udp_payload_size: 1232,
+        extended_rcode: 0,
+        version: 0,
+        dnssec_ok: true,
+        options: Vec::new(),
+    });
+    let texts = event.answer_texts();
+    assert_eq!(
+        event.field("answer"),
+        texts.iter().map(|text| b(text)).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        event.field("ttl"),
+        event
+            .answer_ttls()
+            .into_iter()
+            .map(|ttl| i(i64::from(ttl)))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        catalog_fields(RawEventKind::Dns).unwrap(),
+        &[
+            "orig_addr",
+            "orig_port",
+            "resp_addr",
+            "resp_port",
+            "proto",
+            "start_time",
+            "duration",
+            "orig_pkts",
+            "resp_pkts",
+            "orig_l2_bytes",
+            "resp_l2_bytes",
+            "query",
+            "answer",
+            "trans_id",
+            "rtt",
+            "qclass",
+            "qtype",
+            "rcode",
+            "aa_flag",
+            "tc_flag",
+            "rd_flag",
+            "ra_flag",
+            "ttl",
+        ]
+    );
+    for hidden in [
+        "ad_flag",
+        "cd_flag",
+        "answers",
+        "authorities",
+        "additionals",
+        "edns",
+    ] {
+        assert!(event.field(hidden).is_empty(), "{hidden}");
+        assert_eq!(
+            field_status(RawEventKind::Dns, hidden),
+            FieldStatus::NotInKind
+        );
+    }
+    let rules = vec![
+        rule("answer", "dns", &sel("        answer|cidr: 192.0.2.0/24\n")),
+        rule(
+            "additional",
+            "dns",
+            &sel("        answer|cidr: 203.0.113.0/24\n"),
+        ),
+        rule("ttl", "dns", &sel("        ttl|gt: 2147483647\n")),
+        rule("authority_ttl", "dns", &sel("        ttl: 700\n")),
+        rule("additional_ttl", "dns", &sel("        ttl: 900\n")),
+    ];
+    assert_eq!(ids(&rules, &event, &[]), vec!["answer", "ttl"]);
+    event.answers.clear();
+    assert!(event.field("answer").is_empty());
+    assert!(event.field("ttl").is_empty());
+    assert!(ids(&rules, &event, &[]).is_empty());
+}
+
+#[test]
+fn dns_answer_bytes_follow_display_for_every_record_data_variant() {
+    let data = vec![
+        DnsRecordData::Address(v4(192, 0, 2, 1)),
+        DnsRecordData::Address("2001:db8::1".parse().unwrap()),
+        DnsRecordData::Name("MiXeD.example".into()),
+        DnsRecordData::Mx {
+            preference: 10,
+            exchange: "mail.example".into(),
+        },
+        DnsRecordData::Srv {
+            priority: 1,
+            weight: 2,
+            port: 443,
+            target: "srv.example".into(),
+        },
+        DnsRecordData::Txt(vec![
+            b"first".to_vec(),
+            vec![0xff, 0],
+            "한글".as_bytes().to_vec(),
+        ]),
+        DnsRecordData::Soa {
+            mname: "ns.example".into(),
+            rname: "hostmaster.example".into(),
+            serial: 1,
+            refresh: 2,
+            retry: 3,
+            expire: 4,
+            minimum: 5,
+        },
+        DnsRecordData::Raw(vec![0, 0xff, 0x42]),
+        DnsRecordData::Text(" imported 한글 ".into()),
+        DnsRecordData::Text(String::new()),
+    ];
+    let expected: Vec<_> = data.iter().map(ToString::to_string).collect();
+    let mut event = dns();
+    event.answers = data.into_iter().map(|data| dns_record(data, 0)).collect();
+    assert_eq!(event.answer_texts(), expected);
+    assert_eq!(
+        event.field("answer"),
+        expected.iter().map(|text| b(text)).collect::<Vec<_>>()
+    );
+    assert_eq!(event.field("ttl"), vec![i(0); expected.len()]);
 }
 
 #[test]

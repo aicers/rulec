@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use giganto_client::{
     RawEventKind,
-    ingest::network::{Conn, Dns, Http, Ssh, Tls},
+    ingest::network::{Conn, Dns, DnsRecordData, DnsResourceRecord, Http, Ssh, Tls},
 };
 use rulec::{Event, catalog_fields};
 use serde_json::{Value, json};
@@ -105,8 +105,18 @@ pub(super) fn make(eve: &Value, flow: &Value) -> Result<Option<Record>> {
         } else {
             json!("")
         };
-        data.insert(field.into(), default);
+        if kind != RawEventKind::Dns || !matches!(field, "answer" | "ttl") {
+            data.insert(field.into(), default);
+        }
         missing.insert(field.to_owned());
+    }
+    if kind == RawEventKind::Dns {
+        for section in ["answers", "authorities", "additionals"] {
+            data.insert(section.into(), json!([]));
+        }
+        data.insert("ad_flag".into(), json!(false));
+        data.insert("cd_flag".into(), json!(false));
+        data.insert("edns".into(), Value::Null);
     }
     let mut set = |field: &str, value: Value| {
         if !value.is_null() {
@@ -247,22 +257,25 @@ pub(super) fn make(eve: &Value, flow: &Value) -> Result<Option<Record>> {
                 }
             }
             if let Some(answers) = dns["answers"].as_array() {
-                let values: Vec<_> = answers.iter().filter_map(|a| a["rdata"].as_str()).collect();
-                let ttls: Vec<_> = answers
+                let records: Vec<_> = answers
                     .iter()
-                    .filter_map(|a| a["ttl"].as_i64())
-                    .filter_map(|t| i32::try_from(t).ok())
+                    .filter_map(|answer| {
+                        let text = answer["rdata"].as_str()?;
+                        let ttl = u32::try_from(answer["ttl"].as_u64()?).ok()?;
+                        Some(DnsResourceRecord {
+                            // Only data and TTL feed the rule fields.
+                            name: String::new(),
+                            rtype: 0,
+                            class: 0,
+                            ttl,
+                            data: DnsRecordData::Text(text.to_owned()),
+                        })
+                    })
                     .collect();
-                for (field, complete) in [
-                    ("answer", values.len() == answers.len()),
-                    ("ttl", ttls.len() == answers.len()),
-                ] {
-                    if !complete {
-                        incomplete_fields.push(field.to_owned());
-                    }
+                if records.len() != answers.len() {
+                    incomplete_fields.extend(["answer".to_owned(), "ttl".to_owned()]);
                 }
-                set("answer", json!(values));
-                set("ttl", json!(ttls));
+                set("answers", json!(records));
             }
         }
         RawEventKind::Tls => {
@@ -341,6 +354,10 @@ pub(super) fn make(eve: &Value, flow: &Value) -> Result<Option<Record>> {
             }
         }
         _ => return Ok(None),
+    }
+    if kind == RawEventKind::Dns && eve["dns"]["answers"].is_array() {
+        missing.remove("answer");
+        missing.remove("ttl");
     }
     // Derived values depend on these raw fields. Preserve missingness separately
     // from giganto's unavoidable empty/zero representation.
@@ -603,7 +620,7 @@ mod tests {
             "queries":[{"rrname":"example.invalid", "rrtype":"AAAA"}],
             "answers":[
                 {"rdata":"2001:db8::1", "ttl":60},
-                {"rdata":"2001:db8::2", "ttl":120}
+                {"rdata":"MiXeD 한글 ", "ttl":4294967295_u64}
             ]
         }});
         let record = make(&event, &flow()).unwrap().unwrap();
@@ -611,7 +628,13 @@ mod tests {
             record.value.field("query").first(),
             Some(FieldValue::Bytes(bytes)) if bytes.as_ref() == b"example.invalid"
         ));
-        assert_eq!(record.value.field("answer").len(), 2);
+        assert_eq!(
+            record.value.field("answer"),
+            vec![
+                FieldValue::Bytes(b"2001:db8::1".as_slice().into()),
+                FieldValue::Bytes("MiXeD 한글 ".as_bytes().into()),
+            ]
+        );
         for (field, expected) in [("trans_id", 42), ("qtype", 28), ("rcode", 0)] {
             assert!(matches!(
                 record.value.field(field).first(),
@@ -621,7 +644,7 @@ mod tests {
         }
         assert!(matches!(
             record.value.field("ttl").as_slice(),
-            [FieldValue::Int(60), FieldValue::Int(120)]
+            [FieldValue::Int(60), FieldValue::Int(4294967295)]
         ));
         for field in ["query", "answer", "ttl"] {
             assert!(!record.missing.contains(field), "{field}");
@@ -632,25 +655,61 @@ mod tests {
     }
 
     #[test]
+    fn dns_empty_answer_text_and_zero_ttl_are_complete_values() {
+        let event = json!({"event_type":"dns", "dns":{
+            "answers":[
+                {"rdata":"", "ttl":0},
+                {"rdata":"same.invalid", "ttl":0},
+                {"rdata":"same.invalid", "ttl":4294967295_u64}
+            ]
+        }});
+        let record = make(&event, &flow()).unwrap().unwrap();
+        assert_eq!(
+            record.value.field("answer"),
+            vec![
+                FieldValue::Bytes(b"".as_slice().into()),
+                FieldValue::Bytes(b"same.invalid".as_slice().into()),
+                FieldValue::Bytes(b"same.invalid".as_slice().into()),
+            ]
+        );
+        assert_eq!(
+            record.value.field("ttl"),
+            vec![
+                FieldValue::Int(0),
+                FieldValue::Int(0),
+                FieldValue::Int(4294967295)
+            ]
+        );
+        for field in ["answer", "ttl"] {
+            assert!(!record.missing.contains(field), "{field}");
+        }
+    }
+
+    #[test]
     fn incomplete_dns_answer_arrays_remain_marked_as_input_limits() {
-        for (second, incomplete) in [
-            (json!({"ttl":4294967295_u64}), vec!["answer", "ttl"]),
-            (json!({}), vec!["answer", "ttl"]),
-            (
-                json!({"rdata":"other.invalid", "ttl":4294967295_u64}),
-                vec!["ttl"],
-            ),
-            (json!({"ttl":120}), vec!["answer"]),
+        for second in [
+            json!({"ttl":4294967295_u64}),
+            json!({}),
+            json!({"rdata":"other.invalid"}),
+            json!({"rdata":"other.invalid", "ttl":4294967296_u64}),
+            json!({"rdata":"other.invalid", "ttl":-1}),
+            json!({"rdata":"other.invalid", "ttl":1.5}),
+            json!({"rdata":123, "ttl":120}),
+            json!({"ttl":120}),
         ] {
             let event = json!({"event_type":"dns", "dns":{
                 "answers":[{"rdata":"example.invalid", "ttl":60}, second]
             }});
             let record = make(&event, &flow()).unwrap().unwrap();
             for field in ["answer", "ttl"] {
-                let missing = incomplete.contains(&field);
-                assert_eq!(record.value.field(field).len(), if missing { 1 } else { 2 });
-                assert_eq!(record.missing.contains(field), missing, "{field}");
+                assert_eq!(record.value.field(field).len(), 1, "{field}: {second}");
+                assert!(record.missing.contains(field), "{field}: {second}");
             }
+            assert_eq!(record.value.field("ttl"), vec![FieldValue::Int(60)]);
+            assert_eq!(
+                record.value.field("answer"),
+                vec![FieldValue::Bytes(b"example.invalid".as_slice().into())]
+            );
         }
         // A supplied empty answer set is complete, unlike an unavailable set.
         let record = make(&json!({"event_type":"dns", "dns":{"answers":[]}}), &flow())
@@ -658,6 +717,14 @@ mod tests {
             .unwrap();
         for field in ["answer", "ttl"] {
             assert!(!record.missing.contains(field), "{field}");
+            assert!(record.value.field(field).is_empty());
+        }
+        let unavailable = make(&json!({"event_type":"dns", "dns":{}}), &flow())
+            .unwrap()
+            .unwrap();
+        for field in ["answer", "ttl"] {
+            assert!(unavailable.missing.contains(field), "{field}");
+            assert!(unavailable.value.field(field).is_empty());
         }
     }
     #[test]

@@ -133,7 +133,11 @@ impl Event for Dns {
         }
         match name {
             "query" => text(&self.query),
-            "answer" => texts(&self.answer),
+            "answer" => self
+                .answer_texts()
+                .into_iter()
+                .map(|value| FieldValue::Bytes(Cow::Owned(value.into_bytes())))
+                .collect(),
             "trans_id" => int(self.trans_id),
             "rtt" => int(self.rtt),
             "qclass" => int(self.qclass),
@@ -143,7 +147,7 @@ impl Event for Dns {
             "tc_flag" => flag(self.tc_flag),
             "rd_flag" => flag(self.rd_flag),
             "ra_flag" => flag(self.ra_flag),
-            "ttl" => ints(&self.ttl),
+            "ttl" => ints(&self.answer_ttls()),
             _ => Vec::new(),
         }
     }

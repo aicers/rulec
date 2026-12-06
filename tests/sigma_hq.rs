@@ -12,7 +12,7 @@ use giganto_client::{
     RawEventKind,
     ingest::{
         endpoint::OsFamily,
-        network::{Conn, Dns, Http, Tls},
+        network::{Conn, Dns, DnsRecordData, DnsResourceRecord, Http, Tls},
     },
 };
 use jiff::civil::date;
@@ -927,6 +927,16 @@ fn conn() -> Conn {
     }
 }
 
+fn dns_record(data: DnsRecordData, ttl: u32) -> DnsResourceRecord {
+    DnsResourceRecord {
+        name: "example.com".to_string(),
+        rtype: 0,
+        class: 1,
+        ttl,
+        data,
+    }
+}
+
 fn dns() -> Dns {
     Dns {
         orig_addr: v4(10, 0, 0, 5),
@@ -941,7 +951,6 @@ fn dns() -> Dns {
         orig_l2_bytes: 80,
         resp_l2_bytes: 120,
         query: "evil.example.com".to_string(),
-        answer: vec!["192.0.2.1".to_string(), "192.0.2.2".to_string()],
         trans_id: 4660,
         rtt: 15,
         qclass: 1,
@@ -951,7 +960,15 @@ fn dns() -> Dns {
         tc_flag: false,
         rd_flag: true,
         ra_flag: false,
-        ttl: vec![300, -1],
+        ad_flag: false,
+        cd_flag: false,
+        answers: vec![
+            dns_record(DnsRecordData::Address(v4(192, 0, 2, 1)), 300),
+            dns_record(DnsRecordData::Address(v4(192, 0, 2, 2)), u32::MAX),
+        ],
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
     }
 }
 
