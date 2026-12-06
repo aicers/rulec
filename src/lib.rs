@@ -482,8 +482,10 @@
 //!
 //! ## Fields
 //!
-//! Each record answers every one of its columns by the column's name, and
-//! the derived fields below. [`catalog_fields`] lists them for each kind,
+//! Records expose the columns and derived fields below. `Dns` exposes
+//! `answer` and `ttl` derived from the answer section only; its structural
+//! columns `ad_flag`, `cd_flag`, `answers`, `authorities`, `additionals` and
+//! `edns` are not rule fields. [`catalog_fields`] lists them for each kind,
 //! [`field_status`] says whether a kind has a field, and [`unknown_fields`]
 //! names the fields a rule uses that its kind lacks. A name not in the
 //! catalog has no value.
@@ -492,7 +494,7 @@
 //! | --- | --- | --- |
 //! | all five | `orig_addr`, `orig_port`, `resp_addr`, `resp_port`, `proto`, `start_time`, `duration`, `orig_pkts`, `resp_pkts`, `orig_l2_bytes`, `resp_l2_bytes` | |
 //! | `conn` | `conn_state`, `service`, `orig_bytes`, `resp_bytes` | |
-//! | `dns` | `query`, `answer`, `trans_id`, `rtt`, `qclass`, `qtype`, `rcode`, `aa_flag`, `tc_flag`, `rd_flag`, `ra_flag`, `ttl` | |
+//! | `dns` | `query`, `trans_id`, `rtt`, `qclass`, `qtype`, `rcode`, `aa_flag`, `tc_flag`, `rd_flag`, `ra_flag` | `answer`: answer section only, from `Dns::answer_texts()`; `ttl`: answer section only, from `Dns::answer_ttls()` |
 //! | `http` | `method`, `host`, `uri`, `referer`, `version`, `user_agent`, `request_len`, `response_len`, `status_code`, `status_msg`, `username`, `password`, `cookie`, `content_encoding`, `content_type`, `cache_control`, `filenames`, `mime_types`, `body`, `state`, `request_header_names`, `accept`, `connection`, `accept_encoding`, `accept_language`, `pragma` | `uri.normalized`, `host.normalized`, `body.request`, `body.response`, `header_names.joined`, `header_block` |
 //! | `tls` | `server_name`, `alpn_protocol`, `ja3`, `version`, `client_cipher_suites`, `client_extensions`, `cipher`, `extensions`, `ja3s`, `serial`, `subject_country`, `subject_org_name`, `subject_common_name`, `validity_not_before`, `validity_not_after`, `subject_alt_name`, `issuer_country`, `issuer_org_name`, `issuer_org_unit_name`, `issuer_common_name`, `last_alert` | `subject.joined`, `issuer.joined` |
 //! | `ssh` | `client`, `server`, `cipher_alg`, `mac_alg`, `compression_alg`, `kex_alg`, `host_key_alg`, `hassh_algorithms`, `hassh`, `hassh_server_algorithms`, `hassh_server`, `client_shka`, `server_shka` | `client.proto`, `client.software`, `server.proto`, `server.software` |
@@ -503,18 +505,22 @@
 //! | --- | --- |
 //! | `String` | one byte value, its UTF-8 bytes; an empty string is one empty value, not no value |
 //! | `Vec<u8>` (`Http::body`) | one byte value, the bytes as they are; an empty body is one empty value |
-//! | integer (`u8`, `u16`, `i32`, `i64`, `u64`, `usize`) | one [`FieldValue::Int`]; a `u64` or `usize` past `i64::MAX` is one byte value, its decimal text |
+//! | integer (`u8`, `u16`, `u32`, `i64`, `u64`, `usize`) | one [`FieldValue::Int`]; a `u64` or `usize` past `i64::MAX` is one byte value, its decimal text |
 //! | `bool` | one byte value, `true` or `false` |
 //! | `IpAddr` | one [`FieldValue::Addr`] |
-//! | `Vec<String>`, `Vec<u16>`, `Vec<i32>` | one value per element, as above, in stored order; an empty list is no value |
+//! | `Vec<String>`, `Vec<u16>`, `Vec<u32>` | one value per element, as above, in stored order; an empty list is no value |
 //!
 //! So `status_code` 200 is `Int(200)`, which both `status_code|gte: 200`
-//! and `status_code: '200'` match, and a negative `ttl` is a negative
-//! integer.
+//! and `status_code: '200'` match. DNS `ttl` values come from a `u32` list,
+//! so they are nonnegative integers, including values above `i32::MAX`.
+//! DNS `answer` values are the UTF-8 bytes of `answer_texts()` strings, in
+//! order; `ttl` values follow `answer_ttls()` order. Empty answer sections
+//! give no values for either field.
 //!
 //! ## Derived fields
 //!
-//! Each is one byte value made by the public function named, from the
+//! DNS `answer` and `ttl` are the lists described above. Each other derived
+//! field is one byte value made by the public function named, from the
 //! record's columns, or no value where said:
 //!
 //! - `uri.normalized`: [`normalize_uri`] of `uri`, as Suricata 7.0.3 builds

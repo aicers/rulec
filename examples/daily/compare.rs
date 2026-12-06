@@ -1076,6 +1076,16 @@ mod tests {
             (
                 json!([{"rdata":"example.invalid", "ttl":4294967295_u64}]),
                 "ttl",
+                false,
+            ),
+            (
+                json!([{"rdata":"example.invalid", "ttl":4294967296_u64}]),
+                "answer",
+                true,
+            ),
+            (
+                json!([{"rdata":"example.invalid", "ttl":60}, {"ttl":120}]),
+                "ttl",
                 true,
             ),
             (

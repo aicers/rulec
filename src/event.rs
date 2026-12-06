@@ -10,7 +10,10 @@ use giganto_client::{RawEventKind, ingest::endpoint::OsFamily};
 /// column names of the `giganto-client` record and the derived field names
 /// the implementation defines (such as `uri.normalized`); the engine does
 /// not interpret them and compares them with a rule's field names as they
-/// are.
+/// are. DNS `answer` and `ttl` are answer-section-only projections from
+/// `Dns::answer_texts()` and `Dns::answer_ttls()`. DNS structural columns
+/// (`ad_flag`, `cd_flag`, `answers`, `authorities`, `additionals`, `edns`)
+/// are not rule fields.
 pub trait Event {
     /// Returns the kind of the raw event.
     fn kind(&self) -> RawEventKind;

@@ -21,7 +21,9 @@ use std::{
 };
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use giganto_client::ingest::network::{Conn, Dns, Http, Ssh, Tls};
+use giganto_client::ingest::network::{
+    Conn, Dns, DnsRecordData, DnsResourceRecord, Http, Ssh, Tls,
+};
 use rulec::{CompiledRules, Event, Rule, RuleBundle, compile};
 use serde::de::DeserializeOwned;
 
@@ -185,7 +187,6 @@ fn synthetic_dns(j: usize) -> Dns {
         orig_l2_bytes: 80,
         resp_l2_bytes: 120,
         query: varied(j, "www.") + ".example.com",
-        answer: vec![varied(j + 3, "a-"), "192.0.2.1".to_string()],
         trans_id: u16_of(j),
         rtt: 10,
         qclass: 1,
@@ -195,7 +196,21 @@ fn synthetic_dns(j: usize) -> Dns {
         tc_flag: false,
         rd_flag: true,
         ra_flag: true,
-        ttl: vec![300],
+        ad_flag: false,
+        cd_flag: false,
+        answers: [varied(j + 3, "a-"), "192.0.2.1".to_string()]
+            .into_iter()
+            .map(|text| DnsResourceRecord {
+                name: String::new(),
+                rtype: 0,
+                class: 1,
+                ttl: 300,
+                data: DnsRecordData::Text(text),
+            })
+            .collect(),
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
     }
 }
 

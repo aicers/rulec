@@ -28,7 +28,10 @@ macro_rules! connection_fields {
 /// The fields of a `Conn` record.
 const CONN: &[&str] = connection_fields!["conn_state", "service", "orig_bytes", "resp_bytes",];
 
-/// The fields of a `Dns` record.
+/// The DNS rule fields, including answer-section-only `answer` and `ttl`.
+///
+/// These two fields come from `Dns::answer_texts()` and `Dns::answer_ttls()`;
+/// the new DNS structural columns are not rule fields.
 const DNS: &[&str] = connection_fields![
     "query", "answer", "trans_id", "rtt", "qclass", "qtype", "rcode", "aa_flag", "tc_flag",
     "rd_flag", "ra_flag", "ttl",
@@ -447,7 +450,10 @@ const SYSMON_ERROR: &[&str] = &["agent_name", "agent_id", "id", "description"];
 /// catalog has no entry for the kind.
 ///
 /// The names are the record's column names, then its derived fields, in
-/// that order. The catalog covers the five network kinds, every Sysmon
+/// that order, except DNS retains `answer` and `ttl` in their catalog positions.
+/// These come only from `Dns::answer_texts()` and `Dns::answer_ttls()`;
+/// `ad_flag`, `cd_flag`, `answers`, `authorities`, `additionals` and `edns`
+/// are not rule fields. The catalog covers the five network kinds, every Sysmon
 /// kind, Windows event logs, journald, auditd, AMSI and ETW. Dynamic names are
 /// described by [`catalog_field_prefixes`]. Host columns exclude `endpoint`;
 /// ETW also excludes its `properties` container from the fixed columns.
