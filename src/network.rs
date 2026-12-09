@@ -1,7 +1,7 @@
 //! The [`Event`] trait for `giganto-client`'s network records: `Conn`,
 //! `Dns`, `Http`, `Tls` and `Ssh`.
 
-use std::{borrow::Cow, net::IpAddr};
+use std::borrow::Cow;
 
 use giganto_client::{
     RawEventKind,
@@ -18,65 +18,8 @@ use crate::{
     },
     event::{Event, FieldValue},
     normalize::{normalize_host, normalize_uri},
+    values::{addr, bytes, derived, flag, int, ints, text, texts, wide},
 };
-
-/// One string value.
-fn text(value: &str) -> Vec<FieldValue<'_>> {
-    vec![FieldValue::Bytes(Cow::Borrowed(value.as_bytes()))]
-}
-
-/// One byte value.
-fn bytes(value: &[u8]) -> Vec<FieldValue<'_>> {
-    vec![FieldValue::Bytes(Cow::Borrowed(value))]
-}
-
-/// One integer value of a type that fits in `i64`.
-fn int<'a>(value: impl Into<i64>) -> Vec<FieldValue<'a>> {
-    vec![FieldValue::Int(value.into())]
-}
-
-/// One integer value of a type that may not fit in `i64`: its decimal
-/// text if it does not.
-fn wide<'a, T>(value: T) -> Vec<FieldValue<'a>>
-where
-    T: Copy + TryInto<i64> + ToString,
-{
-    vec![match value.try_into() {
-        Ok(v) => FieldValue::Int(v),
-        Err(_) => FieldValue::Bytes(Cow::Owned(value.to_string().into_bytes())),
-    }]
-}
-
-/// One `true` or `false` value.
-fn flag<'a>(value: bool) -> Vec<FieldValue<'a>> {
-    let text: &'static [u8] = if value { b"true" } else { b"false" };
-    vec![FieldValue::Bytes(Cow::Borrowed(text))]
-}
-
-/// One address value.
-fn addr<'a>(value: IpAddr) -> Vec<FieldValue<'a>> {
-    vec![FieldValue::Addr(value)]
-}
-
-/// One value per string of a list, in order.
-fn texts(values: &[String]) -> Vec<FieldValue<'_>> {
-    values
-        .iter()
-        .map(|v| FieldValue::Bytes(Cow::Borrowed(v.as_bytes())))
-        .collect()
-}
-
-/// One value per integer of a list, in order.
-fn ints<'a, T: Copy + Into<i64>>(values: &[T]) -> Vec<FieldValue<'a>> {
-    values.iter().map(|&v| FieldValue::Int(v.into())).collect()
-}
-
-/// One derived value, or none.
-fn derived<'a>(value: Option<Vec<u8>>) -> Vec<FieldValue<'a>> {
-    value
-        .map(|v| vec![FieldValue::Bytes(Cow::Owned(v))])
-        .unwrap_or_default()
-}
 
 /// Returns the values of a connection field every network record has, or
 /// `None` if `$name` is not one.

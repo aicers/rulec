@@ -13,9 +13,11 @@
 //! ([`compile`]) and matches events ([`Matcher`]) through the [`Event`]
 //! trait, and defines what converters record ([`ConversionSummary`],
 //! [`SourceVersion`], [`content_digest`], [`Blocklist`]). It reads fields out
-//! of `giganto-client`'s network records, which implement [`Event`] (see
-//! [Network records](#network-records)), keeps the catalog of their fields
-//! ([`catalog_fields`], [`field_status`], [`unknown_fields`]), and provides
+//! of `giganto-client`'s network and host records, which implement [`Event`]
+//! (see [Network records](#network-records) and
+//! [Host records](#host-field-catalog-and-value-forms)), keeps the catalog of
+//! their fields ([`catalog_fields`], [`field_status`], [`unknown_fields`]),
+//! and provides
 //! the normalization functions converters apply to patterns and the records
 //! to values ([`normalize_uri`], [`normalize_host`], [`decode_body`],
 //! [`join_cert_name`], [`join_header_names`], [`header_block`],
@@ -172,31 +174,54 @@
 //! mapping data. Each list entry has `logsource`, `kind`, optional `os`,
 //! `fields` (explicit source-to-target names), `unmapped` (names that must
 //! not map), `other` (`none`, `snake_case_column`, or `{prefix: ...}`),
-//! optional `add` (an AND map; list values are OR), and optional `keywords`
-//! (the destination of keyword lists, with `contains`). `unmapped` wins over
-//! `fields`, then `other` applies. `snake_case_column` inserts `_` before an
-//! uppercase character following a lowercase character or digit, lowercases
-//! the result and accepts only fixed catalog columns, excluding normalized
-//! aliases of `unmapped` names too. The table excludes agent metadata and
-//! `logon_id_full`. `product`, `category`, and `service` match
-//! exactly, including absence; other logsource keys are ignored. Every matching
-//! entry produces one rule, in table order; each (`logsource`, `kind`) pair
-//! must be unique. Rules share source id and source attributes but use each
-//! entry's kind, OS, fields, added conditions, keywords and prefilter.
+//! optional `add` (an AND map; list values are OR), optional `keywords`
+//! (the destination of keyword lists, with `contains`), and optional
+//! `select_by` (a source field selecting the entry by Sysmon event ID, below).
+//! `unmapped` wins over `fields`, then `other` applies. `snake_case_column`
+//! inserts `_` before an uppercase character following a lowercase character
+//! or digit, lowercases the result and accepts only fixed catalog columns,
+//! excluding normalized aliases of `unmapped` names too. The table excludes
+//! agent metadata and `logon_id_full`. `product`, `category`, and `service`
+//! match exactly, including absence; other logsource keys are ignored. Every
+//! matching entry produces one rule, in table order, unless `select_by`
+//! leaves it out; each (`logsource`, `kind`) pair must be unique. Rules share
+//! source id and source attributes but use each entry's kind, OS, fields,
+//! added conditions, keywords and prefilter.
 //! `ps_script` produces both Windows event log (4104) and AMSI rules. AMSI maps
 //! `ScriptBlockText` to `content_text` and adds `app_family: powershell`, without
 //! filtering `content_state`, so truncated `rate_limited` text can match too.
 //! The data's header documents the schema, and tests validate targets and guards.
 //!
+//! `{product: windows, service: sysmon}` has one entry per Sysmon kind, each
+//! with `select_by: EventID`. Such an entry produces a rule only if a
+//! condition on `EventID`, in any search identifier and with any modifiers,
+//! compares a value (an integer or its decimal text) equal to the kind's
+//! Sysmon event ID (the derived `event_id`, see
+//! [Host records](#host-field-catalog-and-value-forms)). So `EventID: 16`
+//! produces a `sysmon_config_change` rule, and `EventID: [4, 16]` a
+//! `sysmon_service_state_change` and a `sysmon_config_change` rule. Values
+//! no Sysmon kind has, such as 27, produce no rule; a rule none of whose
+//! values selects a kind, including one without an `EventID` condition, is
+//! dropped as `no_input_kind`. Sysmon's own channel never arrives as a
+//! Windows event log, so no Windows event log entry maps `service: sysmon`.
+//! `{product: windows, category: sysmon_status}` produces
+//! `sysmon_service_state_change` and `sysmon_config_change` rules, and
+//! `category: sysmon_error` a `sysmon_error` rule. Every Sysmon entry maps
+//! `EventID` to `event_id` through `snake_case_column`, since `event_id` is
+//! a Sysmon catalog field. `{product: linux, service: sshd}` adds
+//! `fields.SYSLOG_IDENTIFIER: [sshd, sshd-session]`: from OpenSSH 9.8 the
+//! authentication lines are logged as `sshd-session`.
+//!
 //! The converter maps field names and `fieldref` targets, preserving values,
 //! modifiers and conditions. Unmapped field conditions retain their original
 //! key and become `!never ''`; unknown modifier names are checked before this
-//! replacement. Journald alone maps keyword lists to
-//! `fields.MESSAGE|contains: [values]`. The output `logsource` contains only
+//! replacement. Journald maps keyword lists to
+//! `fields.MESSAGE|contains: [values]`, and `sysmon_status` and
+//! `sysmon_error` map them to `event_title|contains: [values]`; other
+//! entries have no keyword field. The output `logsource` contains only
 //! `category: <kind>`. Network mappings use raw `uri` and `host`, without
-//! normalization. Host records are cataloged but do not implement [`Event`]
-//! yet; callers can supply their own implementation following the value
-//! forms below.
+//! normalization. Host records implement [`Event`] following the value
+//! forms below, so a converted rule matches the records as they are.
 //!
 //! An `add` condition is named `rulec_logsource`. All original identifiers
 //! are renamed with `s_`; condition names and patterns receive the same
@@ -567,12 +592,31 @@
 //!
 //! [`catalog_fields`] also covers every Sysmon kind from
 //! `giganto-client::ingest::sysmon` (the exact struct columns except
-//! `endpoint`, including `logon_id_full`), `endpoint_windows_event_log`,
-//! `endpoint_journald`, `endpoint_auditd`, `endpoint_amsi`, and `endpoint_etw`.
-//! AMSI exposes all `Amsi` columns except `endpoint`; ETW exposes all `Etw`
-//! columns except `endpoint` and `properties`. Other raw kinds remain
-//! uncataloged. These are catalog contracts; host record [`Event`]
-//! implementations are outside this version.
+//! `endpoint`, including `logon_id_full`, then the derived Sysmon fields
+//! below), `endpoint_windows_event_log`, `endpoint_journald`,
+//! `endpoint_auditd`, `endpoint_amsi`, and `endpoint_etw`. AMSI exposes all
+//! `Amsi` columns except `endpoint`; ETW exposes all `Etw` columns except
+//! `endpoint` and `properties`. Other raw kinds remain uncataloged.
+//!
+//! The 22 Sysmon records (`giganto_client::ingest::sysmon`) and
+//! `WindowsEventLog`, `Journald`, `Auditd` and `Amsi`
+//! (`giganto_client::ingest::log`) implement [`Event`] as they are, so a
+//! record is passed to [`Matcher::matches`] directly. [`Event::kind`] is the
+//! record's kind (`sysmon::FileCreate` is `file_create`, `WindowsEventLog`
+//! is `endpoint_windows_event_log`), and [`Event::os_family`] is the
+//! `os_family` of the record's `endpoint` header; a Sysmon record without a
+//! header has none, so a rule with an OS never matches it. `Etw` and host
+//! state records do not implement [`Event`]. A name not in the catalog,
+//! `endpoint` included, has no value.
+//!
+//! Sysmon kinds have two derived fields. `event_id` is the kind's Sysmon
+//! event ID, one [`FieldValue::Int`]: the kind's number less 30
+//! (`process_create`, 31, is 1; `sysmon_service_state_change`, 34, is 4;
+//! `sysmon_config_change`, 46, is 16; `process_tamper`, 55, is 25), except
+//! `sysmon_error` (285), which is 255. `event_title` is the Sysmon event
+//! title, one byte value, on three kinds only: `Sysmon service state
+//! changed` for `sysmon_service_state_change`, `Sysmon config state changed`
+//! for `sysmon_config_change`, and `Error report` for `sysmon_error`.
 //!
 //! Windows event log fixed columns are `channel`, `provider`, `event_id`,
 //! `version`, `level`, `task`, `opcode`, `keywords`, `record_id`, `computer`,
@@ -591,7 +635,11 @@
 //! empty string), integers one [`FieldValue::Int`] (a `u64` beyond `i64`
 //! gives decimal bytes), booleans `true`/`false` bytes, and addresses one
 //! [`FieldValue::Addr`]. Vectors give one such value per element in stored
-//! order; an empty vector or `Option::None` gives no values.
+//! order (Sysmon `hashes`, say); an empty vector or `Option::None` gives no
+//! values. `Amsi::content_bytes` gives one byte value, the bytes as they
+//! are. The one exception is the Windows event log's `user_data_xml`: it is
+//! a cataloged column, but never has a value, and its XML is not parsed, so
+//! no `event_data.` name reads anything inside it either.
 //!
 //! `event_data.X` gives each `EventData` value whose name is exactly `X`, in
 //! stored order; unnamed `EventData` contributes to no field. `fields.x`
@@ -616,6 +664,7 @@ mod detection;
 mod et_open;
 mod event;
 mod expr;
+mod host;
 pub mod indicator;
 mod matcher;
 mod network;
@@ -625,6 +674,7 @@ mod rule;
 mod sigma_hq;
 mod sigma_hq_mapping;
 mod summary;
+mod values;
 mod wildcard;
 mod yaml;
 

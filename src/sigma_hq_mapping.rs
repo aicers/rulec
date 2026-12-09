@@ -5,7 +5,9 @@ use std::sync::LazyLock;
 use giganto_client::RawEventKind;
 
 use crate::{
-    FieldStatus, catalog_fields, field_status,
+    FieldStatus,
+    catalog::sysmon_event_id,
+    catalog_fields, field_status,
     yaml::{self, Node},
 };
 
@@ -43,6 +45,9 @@ pub(super) struct Mapping {
     other: Other,
     pub(super) add: Option<Node>,
     pub(super) keywords: Option<String>,
+    /// The source field whose compared values select this entry by the
+    /// kind's Sysmon event ID, if the entry is selected that way.
+    select_by: Option<String>,
 }
 
 #[derive(Clone)]
@@ -57,6 +62,44 @@ impl Mapping {
         ["product", "category", "service"]
             .iter()
             .all(|key| get(&self.logsource, key) == get(logsource, key))
+    }
+
+    /// Returns whether the entry produces a rule for `detection`: always,
+    /// unless the entry has `select_by`, in which case only if a condition
+    /// on that source field, in any search identifier, compares a value
+    /// equal to the kind's Sysmon event ID.
+    pub(super) fn selects(&self, detection: &Node) -> bool {
+        let Some(source) = &self.select_by else {
+            return true;
+        };
+        let Some(event_id) = sysmon_event_id(self.kind).map(i64::from) else {
+            return false;
+        };
+        let Node::Map(entries) = detection else {
+            return false;
+        };
+        entries
+            .iter()
+            .filter(|(name, _)| name != "condition")
+            .flat_map(|(_, body)| match body {
+                Node::Seq(items) => items.as_slice(),
+                other => std::slice::from_ref(other),
+            })
+            .filter_map(|map| match map {
+                Node::Map(conditions) => Some(conditions),
+                _ => None,
+            })
+            .flatten()
+            .filter(|(key, _)| key.split('|').next() == Some(source.as_str()))
+            .flat_map(|(_, value)| match value {
+                Node::Seq(values) => values.as_slice(),
+                other => std::slice::from_ref(other),
+            })
+            .any(|value| match value {
+                Node::Int(i) => *i == event_id,
+                Node::Str(s) => s.parse::<i64>().is_ok_and(|i| i == event_id),
+                _ => false,
+            })
     }
 
     pub(super) fn field(&self, name: &str) -> Option<String> {
@@ -182,6 +225,12 @@ fn load() -> Result<Vec<Mapping>, String> {
         {
             return Err("invalid keyword field".into());
         }
+        let select_by = get(&entry, "select_by")
+            .map(|n| string(Some(n), "select_by"))
+            .transpose()?;
+        if select_by.is_some() && sysmon_event_id(kind).is_none() {
+            return Err(format!("{kind:?} has no Sysmon event ID to select by"));
+        }
         mappings.push(Mapping {
             logsource,
             kind,
@@ -194,6 +243,7 @@ fn load() -> Result<Vec<Mapping>, String> {
             other,
             add,
             keywords,
+            select_by,
         });
     }
     Ok(mappings)
@@ -206,7 +256,7 @@ mod tests {
     #[test]
     fn table_loads_and_has_unique_logsource_kind_pairs() {
         let mappings = load().unwrap();
-        assert_eq!(mappings.len(), 65);
+        assert_eq!(mappings.len(), 89);
         for (i, mapping) in mappings.iter().enumerate() {
             assert_eq!(crate::attrs::kind_name(mapping.kind), mapping.kind_name);
             assert!(
@@ -496,8 +546,6 @@ mod contract_tests {
             "product: windows\ncategory: registry_event",
             "product: windows\ncategory: wmi_event",
             "product: windows\ncategory: clipboard_capture",
-            "product: windows\ncategory: sysmon_status",
-            "product: windows\ncategory: sysmon_error",
             "product: windows\ncategory: file_executable_detected",
             "product: linux\ncategory: image_load",
             "product: windows\ncategory: process_creation\nservice: sysmon",
@@ -505,10 +553,165 @@ mod contract_tests {
             let node = yaml::load(logsource).unwrap();
             assert!(!MAPPINGS.iter().any(|m| m.matches(&node)), "{logsource}");
         }
+        for (category, kinds) in [
+            (
+                "sysmon_status",
+                &["sysmon_service_state_change", "sysmon_config_change"][..],
+            ),
+            ("sysmon_error", &["sysmon_error"][..]),
+        ] {
+            let node = yaml::load(&format!("product: windows\ncategory: {category}")).unwrap();
+            let mappings: Vec<_> = MAPPINGS.iter().filter(|m| m.matches(&node)).collect();
+            assert_eq!(
+                mappings
+                    .iter()
+                    .map(|m| m.kind_name.as_str())
+                    .collect::<Vec<_>>(),
+                kinds
+            );
+            entry(Some("windows"), Some(category), None, kinds[0]);
+            for mapping in mappings {
+                assert_eq!(mapping.os.as_deref(), Some("windows"));
+                assert!(matches!(mapping.other, Other::SnakeCaseColumn));
+                assert_eq!(mapping.keywords.as_deref(), Some("event_title"));
+                assert!(mapping.select_by.is_none());
+                assert!(mapping.fields.is_empty());
+                add(mapping, None);
+                assert_eq!(mapping.field("EventID").as_deref(), Some("event_id"));
+                for name in [
+                    "LogonId",
+                    "GrantedAccess",
+                    "CreationUtcTime",
+                    "PreviousCreationUtcTime",
+                    "AgentName",
+                    "AgentId",
+                    "LogonIdFull",
+                ] {
+                    assert_eq!(mapping.field(name), None);
+                }
+                let columns: &[(&str, &str)] = match mapping.kind {
+                    RawEventKind::SysmonServiceStateChange => &[
+                        ("State", "state"),
+                        ("Version", "version"),
+                        ("SchemaVersion", "schema_version"),
+                    ],
+                    RawEventKind::SysmonConfigChange => &[
+                        ("Configuration", "configuration"),
+                        ("ConfigurationFileHash", "configuration_file_hash"),
+                    ],
+                    _ => &[("ID", "id"), ("Description", "description")],
+                };
+                for (source, target) in columns {
+                    assert_eq!(mapping.field(source).as_deref(), Some(*target));
+                }
+                for name in ["State", "Configuration", "Description", "Image"] {
+                    if !columns.iter().any(|(source, _)| *source == name) {
+                        assert_eq!(mapping.field(name), None, "{name}");
+                    }
+                }
+            }
+        }
         // definition and other descriptive keys do not participate in matching.
         let node = yaml::load("product: windows\ncategory: process_creation\ndefinition: ignored")
             .unwrap();
         assert!(MAPPINGS.iter().any(|m| m.matches(&node)));
+    }
+
+    #[test]
+    fn sysmon_service_selects_one_kind_per_event_id() {
+        let logsource = yaml::load("product: windows\nservice: sysmon").unwrap();
+        let mappings: Vec<_> = MAPPINGS.iter().filter(|m| m.matches(&logsource)).collect();
+        assert_eq!(mappings.len(), 22);
+        let mut ids = BTreeSet::new();
+        for mapping in &mappings {
+            let id = sysmon_event_id(mapping.kind).unwrap();
+            assert!(ids.insert(id));
+            assert_eq!(mapping.os.as_deref(), Some("windows"));
+            assert!(matches!(mapping.other, Other::SnakeCaseColumn));
+            assert_eq!(mapping.select_by.as_deref(), Some("EventID"));
+            assert!(mapping.keywords.is_none());
+            add(mapping, None);
+            assert_eq!(mapping.field("EventID").as_deref(), Some("event_id"));
+            assert_eq!(
+                mapping.unmapped,
+                [
+                    "LogonId",
+                    "GrantedAccess",
+                    "CreationUtcTime",
+                    "PreviousCreationUtcTime",
+                    "AgentName",
+                    "AgentId",
+                    "LogonIdFull"
+                ]
+            );
+            // The same names map as in the kind's category entry, if any.
+            if let Some(category) = MAPPINGS.iter().find(|m| {
+                m.kind == mapping.kind
+                    && m.select_by.is_none()
+                    && get(&m.logsource, "product").and_then(text) == Some("windows")
+            }) {
+                assert_eq!(category.fields, mapping.fields);
+                for name in ["Image", "CommandLine", "Type", "TargetFilename", "State"] {
+                    assert_eq!(category.field(name), mapping.field(name), "{name}");
+                }
+            }
+        }
+        let selected = |detection: &str| -> Vec<&str> {
+            let node = yaml::load(detection).unwrap();
+            mappings
+                .iter()
+                .filter(|m| m.selects(&node))
+                .map(|m| m.kind_name.as_str())
+                .collect()
+        };
+        for (id, kind) in [
+            (4, "sysmon_service_state_change"),
+            (16, "sysmon_config_change"),
+            (25, "process_tamper"),
+            (255, "sysmon_error"),
+            (1, "process_create"),
+            (22, "dns_query"),
+        ] {
+            assert_eq!(
+                selected(&format!(
+                    "selection: {{EventID: {id}}}\ncondition: selection"
+                )),
+                [kind]
+            );
+            assert_eq!(
+                selected(&format!(
+                    "selection: {{EventID: '{id}'}}\ncondition: selection"
+                )),
+                [kind]
+            );
+        }
+        assert_eq!(
+            selected("selection: {EventID: [4, 16]}\ncondition: selection"),
+            ["sysmon_service_state_change", "sysmon_config_change"]
+        );
+        // Every search identifier counts, including a list of maps and one
+        // the condition does not use.
+        assert_eq!(
+            selected("a: [{EventID: 25}, {Image: x}]\nb: {EventID|gte: 255}\nc: [x]\ncondition: a"),
+            ["process_tamper", "sysmon_error"]
+        );
+        for detection in [
+            "selection: {EventID: 27}\ncondition: selection",
+            "selection: {EventID: [18, 19, 24, 27, 28, 29]}\ncondition: selection",
+            "selection: {Image: x}\ncondition: selection",
+            "selection: {EventIDs: 4, Event_ID: 16}\ncondition: selection",
+            "selection: ['Sysmon config state changed']\ncondition: selection",
+        ] {
+            assert!(selected(detection).is_empty(), "{detection}");
+        }
+        // Entries without select_by select every detection.
+        let node = yaml::load("selection: {Image: x}\ncondition: selection").unwrap();
+        assert!(
+            MAPPINGS
+                .iter()
+                .filter(|m| m.select_by.is_none())
+                .all(|m| m.selects(&node))
+        );
     }
 
     #[test]
@@ -547,7 +750,6 @@ mod contract_tests {
                 "terminalservices-localsessionmanager",
                 "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational",
             ),
-            ("sysmon", "Microsoft-Windows-Sysmon/Operational"),
         ];
         let expected = [
             ("EventID", "event_id"),
@@ -575,6 +777,13 @@ mod contract_tests {
                 Some("event_data.CommandLine")
             );
         }
+        // Sysmon's channel arrives only as Sysmon kinds.
+        let sysmon = yaml::load("product: windows\nservice: sysmon").unwrap();
+        assert!(
+            !MAPPINGS
+                .iter()
+                .any(|m| m.matches(&sysmon) && m.kind == RawEventKind::WindowsEventLog)
+        );
         for (category, event_id) in [
             ("ps_module", 4103),
             ("ps_script", 4104),
@@ -649,7 +858,10 @@ mod contract_tests {
             (Some("syslog"), None),
             (Some("auth"), Some("fields.SYSLOG_FACILITY: ['4', '10']")),
             (Some("cron"), Some("fields.SYSLOG_FACILITY: '9'")),
-            (Some("sshd"), Some("fields.SYSLOG_IDENTIFIER: sshd")),
+            (
+                Some("sshd"),
+                Some("fields.SYSLOG_IDENTIFIER: [sshd, sshd-session]"),
+            ),
             (Some("sudo"), Some("fields.SYSLOG_IDENTIFIER: sudo")),
             (Some("vsftpd"), Some("fields.SYSLOG_IDENTIFIER: vsftpd")),
             (
@@ -669,6 +881,9 @@ mod contract_tests {
         assert_eq!(mapping.field("a0").as_deref(), Some("fields.a0"));
         assert!(mapping.keywords.is_none());
         add(mapping, None);
-        assert_eq!(MAPPINGS.len(), 8 + 20 + 6 + 22 + 8 + 1);
+        // Network, Windows Sysmon categories, Sysmon status and error,
+        // Sysmon service, Linux Sysmon categories, Windows event logs and
+        // AMSI, journald, auditd.
+        assert_eq!(MAPPINGS.len(), 8 + 20 + 3 + 22 + 6 + 21 + 8 + 1);
     }
 }

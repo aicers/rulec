@@ -436,7 +436,7 @@ fn convert_rule(
     }
     let mappings: Vec<_> = mappings
         .iter()
-        .filter(|mapping| mapping.matches(logsource))
+        .filter(|mapping| mapping.matches(logsource) && mapping.selects(detection))
         .collect();
     if mappings.is_empty() {
         return Err(reason::NO_INPUT_KIND.into());
@@ -1008,16 +1008,25 @@ mod tests {
     #[test]
     fn every_mapping_converts_to_its_kind_os_and_added_expression() {
         for mapping in MAPPINGS.iter() {
-            let detection = Node::Map(vec![
-                (
-                    "selection".into(),
-                    Node::Map(vec![(
-                        "RulecUnknownField|contains".into(),
-                        Node::Str("value".into()),
-                    )]),
-                ),
-                ("condition".into(), Node::Str("not selection".into())),
-            ]);
+            let mut searches = vec![(
+                "selection".into(),
+                Node::Map(vec![(
+                    "RulecUnknownField|contains".into(),
+                    Node::Str("value".into()),
+                )]),
+            )];
+            // An entry selected by Sysmon event ID needs a condition on it;
+            // the condition below does not use this search.
+            if let Some(id) = crate::catalog::sysmon_event_id(mapping.kind)
+                .filter(|_| get(&mapping.logsource, "service").and_then(text) == Some("sysmon"))
+            {
+                searches.push((
+                    "_select".into(),
+                    Node::Map(vec![("EventID".into(), Node::Int(i64::from(id)))]),
+                ));
+            }
+            searches.push(("condition".into(), Node::Str("not selection".into())));
+            let detection = Node::Map(searches);
             let node = Node::Map(vec![
                 ("id".into(), Node::Str("synthetic".into())),
                 ("title".into(), Node::Str("synthetic".into())),

@@ -1,5 +1,5 @@
-//! The field catalog: names supplied by the network [`Event`](crate::Event)
-//! implementations and specified for future host implementations.
+//! The field catalog: names supplied by the network and host
+//! [`Event`](crate::Event) implementations.
 
 use giganto_client::RawEventKind;
 
@@ -146,6 +146,7 @@ const PROCESS_CREATE: &[&str] = &[
     "parent_command_line",
     "parent_user",
     "logon_id_full",
+    "event_id",
 ];
 
 const FILE_CREATION_TIME_CHANGED: &[&str] = &[
@@ -158,6 +159,7 @@ const FILE_CREATION_TIME_CHANGED: &[&str] = &[
     "creation_utc_time",
     "previous_creation_utc_time",
     "user",
+    "event_id",
 ];
 
 const NETWORK_CONNECTION: &[&str] = &[
@@ -179,6 +181,7 @@ const NETWORK_CONNECTION: &[&str] = &[
     "destination_hostname",
     "destination_port",
     "destination_port_name",
+    "event_id",
 ];
 
 const PROCESS_TERMINATED: &[&str] = &[
@@ -188,6 +191,7 @@ const PROCESS_TERMINATED: &[&str] = &[
     "process_id",
     "image",
     "user",
+    "event_id",
 ];
 
 const IMAGE_LOADED: &[&str] = &[
@@ -207,6 +211,7 @@ const IMAGE_LOADED: &[&str] = &[
     "signature",
     "signature_status",
     "user",
+    "event_id",
 ];
 
 const FILE_CREATE: &[&str] = &[
@@ -218,6 +223,7 @@ const FILE_CREATE: &[&str] = &[
     "target_filename",
     "creation_utc_time",
     "user",
+    "event_id",
 ];
 
 const REGISTRY_VALUE_SET: &[&str] = &[
@@ -230,6 +236,7 @@ const REGISTRY_VALUE_SET: &[&str] = &[
     "target_object",
     "details",
     "user",
+    "event_id",
 ];
 
 const REGISTRY_KEY_VALUE_RENAME: &[&str] = &[
@@ -242,6 +249,7 @@ const REGISTRY_KEY_VALUE_RENAME: &[&str] = &[
     "target_object",
     "new_name",
     "user",
+    "event_id",
 ];
 
 const FILE_CREATE_STREAM_HASH: &[&str] = &[
@@ -255,6 +263,7 @@ const FILE_CREATE_STREAM_HASH: &[&str] = &[
     "hash",
     "contents",
     "user",
+    "event_id",
 ];
 
 const PIPE_EVENT: &[&str] = &[
@@ -266,6 +275,7 @@ const PIPE_EVENT: &[&str] = &[
     "pipe_name",
     "image",
     "user",
+    "event_id",
 ];
 
 const DNS_EVENT: &[&str] = &[
@@ -278,6 +288,7 @@ const DNS_EVENT: &[&str] = &[
     "query_results",
     "image",
     "user",
+    "event_id",
 ];
 
 const FILE_DELETE: &[&str] = &[
@@ -291,6 +302,7 @@ const FILE_DELETE: &[&str] = &[
     "hashes",
     "is_executable",
     "archived",
+    "event_id",
 ];
 
 const PROCESS_TAMPERING: &[&str] = &[
@@ -301,6 +313,7 @@ const PROCESS_TAMPERING: &[&str] = &[
     "image",
     "tamper_type",
     "user",
+    "event_id",
 ];
 
 const FILE_DELETE_DETECTED: &[&str] = &[
@@ -313,6 +326,7 @@ const FILE_DELETE_DETECTED: &[&str] = &[
     "target_filename",
     "hashes",
     "is_executable",
+    "event_id",
 ];
 
 const DRIVER_LOAD: &[&str] = &[
@@ -323,6 +337,7 @@ const DRIVER_LOAD: &[&str] = &[
     "signed",
     "signature",
     "signature_status",
+    "event_id",
 ];
 
 const CREATE_REMOTE_THREAD: &[&str] = &[
@@ -340,6 +355,7 @@ const CREATE_REMOTE_THREAD: &[&str] = &[
     "start_function",
     "source_user",
     "target_user",
+    "event_id",
 ];
 
 const RAW_ACCESS_READ: &[&str] = &[
@@ -350,6 +366,7 @@ const RAW_ACCESS_READ: &[&str] = &[
     "image",
     "device",
     "user",
+    "event_id",
 ];
 
 const PROCESS_ACCESS: &[&str] = &[
@@ -366,6 +383,7 @@ const PROCESS_ACCESS: &[&str] = &[
     "call_trace",
     "source_user",
     "target_user",
+    "event_id",
 ];
 
 const REGISTRY_OBJECT_ADD_DEL: &[&str] = &[
@@ -377,6 +395,7 @@ const REGISTRY_OBJECT_ADD_DEL: &[&str] = &[
     "image",
     "target_object",
     "user",
+    "event_id",
 ];
 
 const WINDOWS_EVENT_LOG: &[&str] = &[
@@ -435,6 +454,8 @@ const SYSMON_SERVICE_STATE_CHANGE: &[&str] = &[
     "state",
     "version",
     "schema_version",
+    "event_id",
+    "event_title",
 ];
 
 const SYSMON_CONFIG_CHANGE: &[&str] = &[
@@ -442,9 +463,67 @@ const SYSMON_CONFIG_CHANGE: &[&str] = &[
     "agent_id",
     "configuration",
     "configuration_file_hash",
+    "event_id",
+    "event_title",
 ];
 
-const SYSMON_ERROR: &[&str] = &["agent_name", "agent_id", "id", "description"];
+const SYSMON_ERROR: &[&str] = &[
+    "agent_name",
+    "agent_id",
+    "id",
+    "description",
+    "event_id",
+    "event_title",
+];
+
+/// Returns the Sysmon event ID of a Sysmon `kind`, or `None` if the kind is
+/// not one of the 22 Sysmon kinds.
+///
+/// The ID is the kind's number less 30, except `SysmonError` (285), whose
+/// Sysmon event ID is 255.
+pub(crate) fn sysmon_event_id(kind: RawEventKind) -> Option<u8> {
+    const SYSMON_ERROR_EVENT_ID: u8 = 255;
+    const SYSMON_KIND_OFFSET: u32 = 30;
+
+    match kind {
+        RawEventKind::SysmonError => Some(SYSMON_ERROR_EVENT_ID),
+        RawEventKind::ProcessCreate
+        | RawEventKind::FileCreateTime
+        | RawEventKind::NetworkConnect
+        | RawEventKind::SysmonServiceStateChange
+        | RawEventKind::ProcessTerminate
+        | RawEventKind::DriverLoad
+        | RawEventKind::ImageLoad
+        | RawEventKind::CreateRemoteThread
+        | RawEventKind::RawAccessRead
+        | RawEventKind::ProcessAccess
+        | RawEventKind::FileCreate
+        | RawEventKind::RegistryObjectAddDel
+        | RawEventKind::RegistryValueSet
+        | RawEventKind::RegistryKeyRename
+        | RawEventKind::FileCreateStreamHash
+        | RawEventKind::SysmonConfigChange
+        | RawEventKind::PipeEvent
+        | RawEventKind::DnsQuery
+        | RawEventKind::FileDelete
+        | RawEventKind::ProcessTamper
+        | RawEventKind::FileDeleteDetected => u32::from(kind)
+            .checked_sub(SYSMON_KIND_OFFSET)
+            .and_then(|id| u8::try_from(id).ok()),
+        _ => None,
+    }
+}
+
+/// Returns the Sysmon event title of a Sysmon `kind` that has the derived
+/// `event_title` field, or `None` for any other kind.
+pub(crate) fn sysmon_event_title(kind: RawEventKind) -> Option<&'static str> {
+    match kind {
+        RawEventKind::SysmonServiceStateChange => Some("Sysmon service state changed"),
+        RawEventKind::SysmonConfigChange => Some("Sysmon config state changed"),
+        RawEventKind::SysmonError => Some("Error report"),
+        _ => None,
+    }
+}
 
 /// Returns the field names of `kind` in the catalog, or `None` if the
 /// catalog has no entry for the kind.
@@ -453,7 +532,9 @@ const SYSMON_ERROR: &[&str] = &["agent_name", "agent_id", "id", "description"];
 /// that order, except DNS retains `answer` and `ttl` in their catalog positions.
 /// These come only from `Dns::answer_texts()` and `Dns::answer_ttls()`;
 /// `ad_flag`, `cd_flag`, `answers`, `authorities`, `additionals` and `edns`
-/// are not rule fields. The catalog covers the five network kinds, every Sysmon
+/// are not rule fields. Every Sysmon kind's derived field is `event_id`; the
+/// service state, config change and error kinds also have `event_title`.
+/// The catalog covers the five network kinds, every Sysmon
 /// kind, Windows event logs, journald, auditd, AMSI and ETW. Dynamic names are
 /// described by [`catalog_field_prefixes`]. Host columns exclude `endpoint`;
 /// ETW also excludes its `properties` container from the fixed columns.
