@@ -1198,6 +1198,120 @@ fn service_sysmon_rules_go_to_the_kind_of_each_event_id() {
     assert!(c.summary.partially_dropped.is_empty());
 }
 
+#[test]
+fn service_sysmon_event_id_comparisons_select_every_matching_kind() {
+    let c = convert(&[
+        (
+            "svc_gte",
+            "{product: windows, service: sysmon}",
+            "  selection: {EventID|gte: 23}\n  condition: selection\n",
+        ),
+        (
+            "svc_lt_list",
+            "{product: windows, service: sysmon}",
+            "  selection: {EventID|lt: [2, 5]}\n  condition: selection\n",
+        ),
+        (
+            "svc_list",
+            "{product: windows, service: sysmon}",
+            "  selection: {EventID: [1, 22, 27]}\n  condition: selection\n",
+        ),
+        (
+            "svc_contains",
+            "{product: windows, service: sysmon}",
+            "  selection: {EventID|contains: '1'}\n  condition: selection\n",
+        ),
+        (
+            "svc_gte_all",
+            "{product: windows, service: sysmon}",
+            "  selection: {EventID: 16}\n  other: {EventID|gte|all: [1, 2]}\n  condition: selection\n",
+        ),
+        (
+            "svc_gt_255",
+            "{product: windows, service: sysmon}",
+            "  selection: {EventID|gt: 255}\n  condition: selection\n",
+        ),
+        (
+            "svc_between",
+            "{product: windows, service: sysmon}",
+            "  selection: {EventID|gt: 17, EventID|lt: 22}\n  condition: selection\n",
+        ),
+    ]);
+    let kinds = |id: &str| -> Vec<u32> {
+        let mut kinds: Vec<_> = kinds_of(&c, id).into_iter().map(u32::from).collect();
+        kinds.sort_unstable();
+        kinds
+    };
+    let expected = |list: &[RawEventKind]| -> Vec<u32> {
+        let mut kinds: Vec<_> = list.iter().copied().map(u32::from).collect();
+        kinds.sort_unstable();
+        kinds
+    };
+    // `gte` reaches every known ID from 23 up, not only 23.
+    assert_eq!(
+        kinds("svc_gte"),
+        expected(&[
+            RawEventKind::FileDelete,
+            RawEventKind::ProcessTamper,
+            RawEventKind::FileDeleteDetected,
+            RawEventKind::SysmonError,
+        ])
+    );
+    // A list of comparison values selects what any of them does.
+    assert_eq!(
+        kinds("svc_lt_list"),
+        expected(&[
+            RawEventKind::ProcessCreate,
+            RawEventKind::FileCreateTime,
+            RawEventKind::NetworkConnect,
+            RawEventKind::SysmonServiceStateChange,
+        ])
+    );
+    assert_eq!(
+        kinds("svc_list"),
+        expected(&[RawEventKind::ProcessCreate, RawEventKind::DnsQuery])
+    );
+    assert_eq!(c.rules.len(), 4 + 4 + 2);
+    // The converted rules keep the comparison: the kind's own records match.
+    let gte: Vec<_> = c
+        .rules
+        .iter()
+        .filter(|rule| rule.source_rule_id() == "svc_gte")
+        .cloned()
+        .collect();
+    let compiled = compile(gte).unwrap();
+    let mut matcher = compiled.matcher();
+    assert_eq!(matcher.matches(&file_delete(), &[]).unwrap().len(), 1);
+    assert_eq!(
+        matcher
+            .matches(&sysmon_error(ACCESS_DENIED), &[])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(matcher.matches(&dns_event(), &[]).unwrap().is_empty());
+    for (why, ids) in [
+        (
+            "unsupported_event_id_modifier:contains",
+            &["svc_contains.yml"][..],
+        ),
+        (
+            "unsupported_event_id_modifier:all",
+            &["svc_gte_all.yml"][..],
+        ),
+        (
+            reason::NO_INPUT_KIND,
+            &["svc_between.yml", "svc_gt_255.yml"][..],
+        ),
+    ] {
+        let mut dropped = c.summary.dropped.get(why).unwrap().clone();
+        dropped.sort_unstable();
+        assert_eq!(dropped, ids, "{why}");
+    }
+    assert_eq!(c.summary.dropped.len(), 3);
+    assert!(c.summary.partially_dropped.is_empty());
+}
+
 /// The SigmaHQ rules matched against the samples: (id, logsource,
 /// detection body).
 const RULES: &[(&str, &str, &str)] = &[

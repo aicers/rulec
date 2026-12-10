@@ -241,6 +241,7 @@ fn drop_priority(why: &str) -> usize {
         reason::MISSING_ATTRIBUTE,
         reason::CORRELATION_RULE,
         reason::NO_INPUT_KIND_MACOS,
+        reason::UNSUPPORTED_EVENT_ID_MODIFIER,
         reason::NO_INPUT_KIND,
         reason::UNSUPPORTED_MODIFIER,
         reason::PLACEHOLDER_VALUE_MISSING,

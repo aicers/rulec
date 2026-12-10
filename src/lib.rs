@@ -193,16 +193,23 @@
 //! The data's header documents the schema, and tests validate targets and guards.
 //!
 //! `{product: windows, service: sysmon}` has one entry per Sysmon kind, each
-//! with `select_by: EventID`. Such an entry produces a rule only if a
-//! condition on `EventID`, in any search identifier and with any modifiers,
-//! compares a value (an integer or its decimal text) equal to the kind's
-//! Sysmon event ID (the derived `event_id`, see
-//! [Host records](#host-field-catalog-and-value-forms)). So `EventID: 16`
-//! produces a `sysmon_config_change` rule, and `EventID: [4, 16]` a
-//! `sysmon_service_state_change` and a `sysmon_config_change` rule. Values
-//! no Sysmon kind has, such as 27, produce no rule; a rule none of whose
-//! values selects a kind, including one without an `EventID` condition, is
-//! dropped as `no_input_kind`. Sysmon's own channel never arrives as a
+//! with `select_by: EventID`. Such an entry produces a rule only if a map
+//! of conditions, in any search identifier, has conditions on `EventID` and
+//! all of them match the kind's Sysmon event ID (the derived `event_id`, see
+//! [Host records](#host-field-catalog-and-value-forms)): a plain value or
+//! list by equality, with an integer or its decimal text, and a condition
+//! with one of `gt`, `gte`, `lt` and `lte` numerically; a list matches if
+//! any of its values does. So `EventID: 16` produces a
+//! `sysmon_config_change` rule, `EventID: [4, 16]` a
+//! `sysmon_service_state_change` and a `sysmon_config_change` rule, and
+//! `EventID|gte: 25` rules for the kinds with IDs 25, 26 and 255, while
+//! `{EventID|gt: 3, EventID|lt: 6}` selects only IDs 4 and 5. Values no
+//! Sysmon kind has, such as 27, produce no rule; a rule none of whose
+//! conditions selects a kind, including one without an `EventID` condition,
+//! is dropped as `no_input_kind`. A rule with an `EventID` condition using
+//! any other modifier, alone or after a comparison, produces no rule and is
+//! dropped as `unsupported_event_id_modifier:<name>`, naming the first such
+//! modifier in source order. Sysmon's own channel never arrives as a
 //! Windows event log, so no Windows event log entry maps `service: sysmon`.
 //! `{product: windows, category: sysmon_status}` produces
 //! `sysmon_service_state_change` and `sysmon_config_change` rules, and
@@ -254,7 +261,9 @@
 //! 1. `blocklist` (only when an id can be read).
 //! 2. `format_error` or `missing_attribute` (missing Sigma `id` or `title`).
 //! 3. `correlation_rule`.
-//! 4. `no_input_kind_macos`, then `no_input_kind` for other unmapped logsources.
+//! 4. `no_input_kind_macos`, then `unsupported_event_id_modifier:<name>`
+//!    (only for `select_by` entries, above), then `no_input_kind` for other
+//!    unmapped logsources.
 //! 5. `unsupported_modifier:<name>` (one colon, no spaces; the first name
 //!    in source order).
 //! 6. `placeholder_value_missing` (only `%home_net%` has a value).

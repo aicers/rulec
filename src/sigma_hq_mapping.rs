@@ -7,7 +7,7 @@ use giganto_client::RawEventKind;
 use crate::{
     FieldStatus,
     catalog::sysmon_event_id,
-    catalog_fields, field_status,
+    catalog_fields, field_status, reason,
     yaml::{self, Node},
 };
 
@@ -65,20 +65,31 @@ impl Mapping {
     }
 
     /// Returns whether the entry produces a rule for `detection`: always,
-    /// unless the entry has `select_by`, in which case only if a condition
-    /// on that source field, in any search identifier, compares a value
-    /// equal to the kind's Sysmon event ID.
-    pub(super) fn selects(&self, detection: &Node) -> bool {
+    /// unless the entry has `select_by`, in which case only if a map of
+    /// conditions, in any search identifier, has conditions on that source
+    /// field and all of them match the kind's Sysmon event ID. A plain value
+    /// or list matches by equality (an integer or its decimal text), and
+    /// `gt`, `gte`, `lt` or `lte` compares numerically; a list matches if
+    /// any of its values does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the drop reason
+    /// `unsupported_event_id_modifier:<name>` if a condition on that field
+    /// uses any other modifier, naming the first such modifier in source
+    /// order. The reason depends on the detection alone, so every entry
+    /// with the same `select_by` returns the same one.
+    pub(super) fn selects(&self, detection: &Node) -> Result<bool, String> {
         let Some(source) = &self.select_by else {
-            return true;
+            return Ok(true);
         };
         let Some(event_id) = sysmon_event_id(self.kind).map(i64::from) else {
-            return false;
+            return Ok(false);
         };
         let Node::Map(entries) = detection else {
-            return false;
+            return Ok(false);
         };
-        entries
+        let maps = entries
             .iter()
             .filter(|(name, _)| name != "condition")
             .flat_map(|(_, body)| match body {
@@ -88,18 +99,36 @@ impl Mapping {
             .filter_map(|map| match map {
                 Node::Map(conditions) => Some(conditions),
                 _ => None,
-            })
-            .flatten()
-            .filter(|(key, _)| key.split('|').next() == Some(source.as_str()))
-            .flat_map(|(_, value)| match value {
-                Node::Seq(values) => values.as_slice(),
-                other => std::slice::from_ref(other),
-            })
-            .any(|value| match value {
-                Node::Int(i) => *i == event_id,
-                Node::Str(s) => s.parse::<i64>().is_ok_and(|i| i == event_id),
-                _ => false,
-            })
+            });
+        let mut selected = false;
+        for conditions in maps {
+            // The conditions of one map are an AND, so the map selects the
+            // ID only if each of its conditions on the field matches it.
+            let mut constrained = false;
+            let mut matched = true;
+            for (key, value) in conditions {
+                let mut parts = key.split('|');
+                if parts.next() != Some(source.as_str()) {
+                    continue;
+                }
+                let cmp = select_cmp(parts)?;
+                let values = match value {
+                    Node::Seq(values) => values.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                constrained = true;
+                matched &= values.iter().any(|value| {
+                    let operand = match value {
+                        Node::Int(i) => Some(*i),
+                        Node::Str(s) if cmp == SelectCmp::Eq => s.parse::<i64>().ok(),
+                        _ => None,
+                    };
+                    operand.is_some_and(|operand| cmp.holds(event_id, operand))
+                });
+            }
+            selected |= constrained && matched;
+        }
+        Ok(selected)
     }
 
     pub(super) fn field(&self, name: &str) -> Option<String> {
@@ -146,6 +175,48 @@ fn string(node: Option<&Node>, key: &str) -> Result<String, String> {
     node.and_then(text)
         .map(str::to_string)
         .ok_or_else(|| format!("missing string {key}"))
+}
+
+/// How a `select_by` condition compares the kind's Sysmon event ID with
+/// a value of the condition.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectCmp {
+    Eq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+impl SelectCmp {
+    fn holds(self, event_id: i64, value: i64) -> bool {
+        match self {
+            Self::Eq => event_id == value,
+            Self::Gt => event_id > value,
+            Self::Gte => event_id >= value,
+            Self::Lt => event_id < value,
+            Self::Lte => event_id <= value,
+        }
+    }
+}
+
+/// Reads the modifiers of a `select_by` condition: none, or exactly one
+/// numeric comparison. Any other modifier, or one following a comparison,
+/// is the first unsupported one and becomes the drop reason.
+fn select_cmp<'a>(mut modifiers: impl Iterator<Item = &'a str>) -> Result<SelectCmp, String> {
+    let unsupported = |name: &str| format!("{}:{name}", reason::UNSUPPORTED_EVENT_ID_MODIFIER);
+    let cmp = match modifiers.next() {
+        None => return Ok(SelectCmp::Eq),
+        Some("gt") => SelectCmp::Gt,
+        Some("gte") => SelectCmp::Gte,
+        Some("lt") => SelectCmp::Lt,
+        Some("lte") => SelectCmp::Lte,
+        Some(other) => return Err(unsupported(other)),
+    };
+    match modifiers.next() {
+        None => Ok(cmp),
+        Some(other) => Err(unsupported(other)),
+    }
 }
 
 fn load() -> Result<Vec<Mapping>, String> {
@@ -660,9 +731,19 @@ mod contract_tests {
             let node = yaml::load(detection).unwrap();
             mappings
                 .iter()
-                .filter(|m| m.selects(&node))
+                .filter(|m| m.selects(&node).unwrap())
                 .map(|m| m.kind_name.as_str())
                 .collect()
+        };
+        // An unsupported modifier is the same reason for every entry.
+        let rejected = |detection: &str| -> String {
+            let node = yaml::load(detection).unwrap();
+            let reasons: BTreeSet<_> = mappings
+                .iter()
+                .map(|m| m.selects(&node).unwrap_err())
+                .collect();
+            assert_eq!(reasons.len(), 1, "{detection}");
+            reasons.into_iter().next().unwrap()
         };
         for (id, kind) in [
             (4, "sysmon_service_state_change"),
@@ -695,7 +776,78 @@ mod contract_tests {
             selected("a: [{EventID: 25}, {Image: x}]\nb: {EventID|gte: 255}\nc: [x]\ncondition: a"),
             ["process_tamper", "sysmon_error"]
         );
+        // Comparisons select every known ID on their side, and a list of
+        // comparison values selects the IDs any of them does.
+        assert_eq!(
+            selected("selection: {EventID|gte: 22}\ncondition: selection"),
+            [
+                "dns_query",
+                "file_delete",
+                "process_tamper",
+                "file_delete_detected",
+                "sysmon_error"
+            ]
+        );
+        assert_eq!(
+            selected("selection: {EventID|gt: 23}\ncondition: selection"),
+            ["process_tamper", "file_delete_detected", "sysmon_error"]
+        );
+        assert_eq!(
+            selected("selection: {EventID|lt: 3}\ncondition: selection"),
+            ["process_create", "file_create_time"]
+        );
+        assert_eq!(
+            selected("selection: {EventID|lte: 2}\ncondition: selection"),
+            ["process_create", "file_create_time"]
+        );
+        assert_eq!(
+            selected("selection: {EventID|gte: [255, 26]}\ncondition: selection"),
+            ["file_delete_detected", "sysmon_error"]
+        );
+        assert_eq!(
+            selected("a: {EventID|lte: 1}\nb: {EventID: 16}\ncondition: a or b"),
+            ["process_create", "sysmon_config_change"]
+        );
+        // Conditions in one map are an AND; separate maps are an OR.
+        assert_eq!(
+            selected("selection: {EventID|gt: 3, EventID|lt: 6}\ncondition: selection"),
+            ["sysmon_service_state_change", "process_terminate"]
+        );
+        assert_eq!(
+            selected(
+                "selection: [{EventID|gte: 25, EventID: [1, 26]}, {EventID|lte: 1, Image: x}]\ncondition: selection"
+            ),
+            ["process_create", "file_delete_detected"]
+        );
+        for (detection, why) in [
+            (
+                "selection: {EventID|contains: '1'}\ncondition: selection",
+                "unsupported_event_id_modifier:contains",
+            ),
+            (
+                "selection: {EventID|gte|all: [1, 2]}\ncondition: selection",
+                "unsupported_event_id_modifier:all",
+            ),
+            (
+                "selection: {EventID|cased|gte: 1}\ncondition: selection",
+                "unsupported_event_id_modifier:cased",
+            ),
+            (
+                "a: {EventID: 4}\nb: {EventID|re: '^1$', EventID|neq: 2}\ncondition: a",
+                "unsupported_event_id_modifier:re",
+            ),
+            (
+                "selection: {EventID|exists: true}\ncondition: selection",
+                "unsupported_event_id_modifier:exists",
+            ),
+        ] {
+            assert_eq!(rejected(detection), why);
+        }
         for detection in [
+            "selection: {EventID|gt: 255}\ncondition: selection",
+            "selection: {EventID|lt: 1}\ncondition: selection",
+            "selection: {EventID|gte: '1'}\ncondition: selection",
+            "selection: {EventID|gt: 17, EventID|lt: 22}\ncondition: selection",
             "selection: {EventID: 27}\ncondition: selection",
             "selection: {EventID: [18, 19, 24, 27, 28, 29]}\ncondition: selection",
             "selection: {Image: x}\ncondition: selection",
@@ -710,7 +862,7 @@ mod contract_tests {
             MAPPINGS
                 .iter()
                 .filter(|m| m.select_by.is_none())
-                .all(|m| m.selects(&node))
+                .all(|m| m.selects(&node) == Ok(true))
         );
     }
 

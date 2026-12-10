@@ -434,10 +434,13 @@ fn convert_rule(
     if get(logsource, "product").and_then(text) == Some("macos") {
         return Err(reason::NO_INPUT_KIND_MACOS.into());
     }
-    let mappings: Vec<_> = mappings
-        .iter()
-        .filter(|mapping| mapping.matches(logsource) && mapping.selects(detection))
-        .collect();
+    let mut selected = Vec::new();
+    for mapping in mappings.iter().filter(|mapping| mapping.matches(logsource)) {
+        if mapping.selects(detection)? {
+            selected.push(mapping);
+        }
+    }
+    let mappings = selected;
     if mappings.is_empty() {
         return Err(reason::NO_INPUT_KIND.into());
     }

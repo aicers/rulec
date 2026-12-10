@@ -8,8 +8,10 @@
 # add: an optional AND map of target field conditions (lists are OR values).
 # keywords: an optional target field for keyword lists, with contains.
 # select_by: an optional source field of a Sysmon kind's entry; the entry
-# produces a rule only if a condition on that field, in any search
-# identifier, compares a value equal to the kind's Sysmon event ID.
+# produces a rule only if a map of conditions, in any search identifier, has
+# conditions on that field and all of them match the kind's Sysmon event ID:
+# plain values and lists by equality, gt/gte/lt/lte numerically. Any other
+# modifier on that field drops the rule as unsupported_event_id_modifier.
 # Every matching entry produces a rule, in table order. Each (logsource, kind)
 # pair must be unique. YAML aliases share data only.
 
