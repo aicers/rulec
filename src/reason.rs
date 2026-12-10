@@ -47,6 +47,11 @@ pub const DIRECTION_MISMATCH: &str = "direction_mismatch";
 
 /// A macOS logsource has no supported input kind yet.
 pub const NO_INPUT_KIND_MACOS: &str = "no_input_kind_macos";
+/// A condition on `EventID` in a `{product: windows, service: sysmon}`
+/// rule uses a modifier other than one of `gt`, `gte`, `lt` and `lte`, so
+/// the Sysmon kinds it selects are not known; the summary key is
+/// `unsupported_event_id_modifier:<name>`.
+pub const UNSUPPORTED_EVENT_ID_MODIFIER: &str = "unsupported_event_id_modifier";
 /// The source logsource has no mapping to an input kind.
 pub const NO_INPUT_KIND: &str = "no_input_kind";
 /// The logsource has no field for keyword searches.

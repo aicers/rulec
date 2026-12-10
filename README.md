@@ -39,7 +39,9 @@ The [agentic attack source](docs/agentic-attacks.md) converts Sigma and
 Suricata rules from the same GitHub source zip, and extracts its indicators
 with a caller-supplied UTC evaluation date.
 
-Not there yet: event-interface implementations for host records.
+Network records and host records (Sysmon, Windows event logs, journald,
+auditd and AMSI) implement the event interface, so the engine matches
+`giganto-client` records as they are.
 
 The separate [offline indicator API](docs/indicators.md) extracts, stores
 and matches IP networks, domains, URLs, JA3 and User-Agent indicators. It

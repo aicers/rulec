@@ -3,15 +3,26 @@
 use giganto_client::{RawEventKind, ingest::sysmon};
 use rulec::{FieldStatus, catalog_fields, field_status};
 
-fn check(kind: RawEventKind, record: impl serde::Serialize) {
+/// The derived field every Sysmon kind has.
+const SYSMON_DERIVED: &[&str] = &["event_id"];
+
+/// The derived fields of the Sysmon kinds that carry an event title.
+const SYSMON_TITLED_DERIVED: &[&str] = &["event_id", "event_title"];
+
+/// Checks that the catalog of `kind` is exactly the columns of `record`
+/// other than `endpoint` and `properties`, then `derived`, in that order.
+fn check(kind: RawEventKind, record: impl serde::Serialize, derived: &[&str]) {
     let value = serde_json::to_value(record).unwrap();
     let object = value.as_object().unwrap();
     let mut expected: Vec<_> = object
         .keys()
         .map(String::as_str)
         .filter(|name| !["endpoint", "properties"].contains(name))
+        .chain(derived.iter().copied())
         .collect();
-    let mut actual = catalog_fields(kind).unwrap().to_vec();
+    let catalog = catalog_fields(kind).unwrap();
+    assert!(catalog.ends_with(derived), "{kind:?}");
+    let mut actual = catalog.to_vec();
     expected.sort_unstable();
     actual.sort_unstable();
     assert_eq!(actual, expected, "{kind:?}");
@@ -56,6 +67,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             endpoint: Default::default(),
             logon_id_full: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::FileCreateTime,
@@ -71,6 +83,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             user: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::NetworkConnect,
@@ -95,6 +108,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             destination_port_name: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::ProcessTerminate,
@@ -107,6 +121,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             user: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::ImageLoad,
@@ -129,6 +144,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             user: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::FileCreate,
@@ -143,6 +159,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             user: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::RegistryValueSet,
@@ -158,6 +175,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             user: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::RegistryKeyRename,
@@ -173,6 +191,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             user: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::FileCreateStreamHash,
@@ -189,6 +208,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             user: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::PipeEvent,
@@ -203,6 +223,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             user: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::DnsQuery,
@@ -218,6 +239,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             user: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::FileDelete,
@@ -234,6 +256,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             archived: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::ProcessTamper,
@@ -247,6 +270,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             user: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::FileDeleteDetected,
@@ -262,6 +286,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             is_executable: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::DriverLoad,
@@ -275,6 +300,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             signature_status: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::CreateRemoteThread,
@@ -295,6 +321,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             target_user: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::RawAccessRead,
@@ -308,6 +335,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             user: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::ProcessAccess,
@@ -327,6 +355,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             target_user: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
     check(
         RawEventKind::RegistryObjectAddDel,
@@ -341,6 +370,7 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
             user: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_DERIVED,
     );
 }
 
@@ -392,6 +422,7 @@ fn new_host_catalogs_match_pinned_record_columns() {
             provider_dropped: Default::default(),
             endpoint: header(),
         },
+        &[],
     );
     check(
         RawEventKind::Etw,
@@ -411,6 +442,7 @@ fn new_host_catalogs_match_pinned_record_columns() {
             properties: Default::default(),
             endpoint: header(),
         },
+        &[],
     );
     check(
         RawEventKind::SysmonServiceStateChange,
@@ -422,6 +454,7 @@ fn new_host_catalogs_match_pinned_record_columns() {
             schema_version: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_TITLED_DERIVED,
     );
     check(
         RawEventKind::SysmonConfigChange,
@@ -432,6 +465,7 @@ fn new_host_catalogs_match_pinned_record_columns() {
             configuration_file_hash: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_TITLED_DERIVED,
     );
     check(
         RawEventKind::SysmonError,
@@ -442,6 +476,7 @@ fn new_host_catalogs_match_pinned_record_columns() {
             description: Default::default(),
             endpoint: Default::default(),
         },
+        SYSMON_TITLED_DERIVED,
     );
     assert_eq!(
         rulec::catalog_field_prefixes(RawEventKind::Etw),

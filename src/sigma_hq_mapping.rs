@@ -5,7 +5,9 @@ use std::sync::LazyLock;
 use giganto_client::RawEventKind;
 
 use crate::{
-    FieldStatus, catalog_fields, field_status,
+    FieldStatus,
+    catalog::sysmon_event_id,
+    catalog_fields, field_status, reason,
     yaml::{self, Node},
 };
 
@@ -43,6 +45,9 @@ pub(super) struct Mapping {
     other: Other,
     pub(super) add: Option<Node>,
     pub(super) keywords: Option<String>,
+    /// The source field whose compared values select this entry by the
+    /// kind's Sysmon event ID, if the entry is selected that way.
+    select_by: Option<String>,
 }
 
 #[derive(Clone)]
@@ -57,6 +62,73 @@ impl Mapping {
         ["product", "category", "service"]
             .iter()
             .all(|key| get(&self.logsource, key) == get(logsource, key))
+    }
+
+    /// Returns whether the entry produces a rule for `detection`: always,
+    /// unless the entry has `select_by`, in which case only if a map of
+    /// conditions, in any search identifier, has conditions on that source
+    /// field and all of them match the kind's Sysmon event ID. A plain value
+    /// or list matches by equality (an integer or its decimal text), and
+    /// `gt`, `gte`, `lt` or `lte` compares numerically; a list matches if
+    /// any of its values does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the drop reason
+    /// `unsupported_event_id_modifier:<name>` if a condition on that field
+    /// uses any other modifier, naming the first such modifier in source
+    /// order. The reason depends on the detection alone, so every entry
+    /// with the same `select_by` returns the same one.
+    pub(super) fn selects(&self, detection: &Node) -> Result<bool, String> {
+        let Some(source) = &self.select_by else {
+            return Ok(true);
+        };
+        let Some(event_id) = sysmon_event_id(self.kind).map(i64::from) else {
+            return Ok(false);
+        };
+        let Node::Map(entries) = detection else {
+            return Ok(false);
+        };
+        let maps = entries
+            .iter()
+            .filter(|(name, _)| name != "condition")
+            .flat_map(|(_, body)| match body {
+                Node::Seq(items) => items.as_slice(),
+                other => std::slice::from_ref(other),
+            })
+            .filter_map(|map| match map {
+                Node::Map(conditions) => Some(conditions),
+                _ => None,
+            });
+        let mut selected = false;
+        for conditions in maps {
+            // The conditions of one map are an AND, so the map selects the
+            // ID only if each of its conditions on the field matches it.
+            let mut constrained = false;
+            let mut matched = true;
+            for (key, value) in conditions {
+                let mut parts = key.split('|');
+                if parts.next() != Some(source.as_str()) {
+                    continue;
+                }
+                let cmp = select_cmp(parts)?;
+                let values = match value {
+                    Node::Seq(values) => values.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                constrained = true;
+                matched &= values.iter().any(|value| {
+                    let operand = match value {
+                        Node::Int(i) => Some(*i),
+                        Node::Str(s) if cmp == SelectCmp::Eq => s.parse::<i64>().ok(),
+                        _ => None,
+                    };
+                    operand.is_some_and(|operand| cmp.holds(event_id, operand))
+                });
+            }
+            selected |= constrained && matched;
+        }
+        Ok(selected)
     }
 
     pub(super) fn field(&self, name: &str) -> Option<String> {
@@ -103,6 +175,48 @@ fn string(node: Option<&Node>, key: &str) -> Result<String, String> {
     node.and_then(text)
         .map(str::to_string)
         .ok_or_else(|| format!("missing string {key}"))
+}
+
+/// How a `select_by` condition compares the kind's Sysmon event ID with
+/// a value of the condition.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectCmp {
+    Eq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+}
+
+impl SelectCmp {
+    fn holds(self, event_id: i64, value: i64) -> bool {
+        match self {
+            Self::Eq => event_id == value,
+            Self::Gt => event_id > value,
+            Self::Gte => event_id >= value,
+            Self::Lt => event_id < value,
+            Self::Lte => event_id <= value,
+        }
+    }
+}
+
+/// Reads the modifiers of a `select_by` condition: none, or exactly one
+/// numeric comparison. Any other modifier, or one following a comparison,
+/// is the first unsupported one and becomes the drop reason.
+fn select_cmp<'a>(mut modifiers: impl Iterator<Item = &'a str>) -> Result<SelectCmp, String> {
+    let unsupported = |name: &str| format!("{}:{name}", reason::UNSUPPORTED_EVENT_ID_MODIFIER);
+    let cmp = match modifiers.next() {
+        None => return Ok(SelectCmp::Eq),
+        Some("gt") => SelectCmp::Gt,
+        Some("gte") => SelectCmp::Gte,
+        Some("lt") => SelectCmp::Lt,
+        Some("lte") => SelectCmp::Lte,
+        Some(other) => return Err(unsupported(other)),
+    };
+    match modifiers.next() {
+        None => Ok(cmp),
+        Some(other) => Err(unsupported(other)),
+    }
 }
 
 fn load() -> Result<Vec<Mapping>, String> {
@@ -182,6 +296,12 @@ fn load() -> Result<Vec<Mapping>, String> {
         {
             return Err("invalid keyword field".into());
         }
+        let select_by = get(&entry, "select_by")
+            .map(|n| string(Some(n), "select_by"))
+            .transpose()?;
+        if select_by.is_some() && sysmon_event_id(kind).is_none() {
+            return Err(format!("{kind:?} has no Sysmon event ID to select by"));
+        }
         mappings.push(Mapping {
             logsource,
             kind,
@@ -194,6 +314,7 @@ fn load() -> Result<Vec<Mapping>, String> {
             other,
             add,
             keywords,
+            select_by,
         });
     }
     Ok(mappings)
@@ -206,7 +327,7 @@ mod tests {
     #[test]
     fn table_loads_and_has_unique_logsource_kind_pairs() {
         let mappings = load().unwrap();
-        assert_eq!(mappings.len(), 65);
+        assert_eq!(mappings.len(), 89);
         for (i, mapping) in mappings.iter().enumerate() {
             assert_eq!(crate::attrs::kind_name(mapping.kind), mapping.kind_name);
             assert!(
@@ -496,8 +617,6 @@ mod contract_tests {
             "product: windows\ncategory: registry_event",
             "product: windows\ncategory: wmi_event",
             "product: windows\ncategory: clipboard_capture",
-            "product: windows\ncategory: sysmon_status",
-            "product: windows\ncategory: sysmon_error",
             "product: windows\ncategory: file_executable_detected",
             "product: linux\ncategory: image_load",
             "product: windows\ncategory: process_creation\nservice: sysmon",
@@ -505,10 +624,246 @@ mod contract_tests {
             let node = yaml::load(logsource).unwrap();
             assert!(!MAPPINGS.iter().any(|m| m.matches(&node)), "{logsource}");
         }
+        for (category, kinds) in [
+            (
+                "sysmon_status",
+                &["sysmon_service_state_change", "sysmon_config_change"][..],
+            ),
+            ("sysmon_error", &["sysmon_error"][..]),
+        ] {
+            let node = yaml::load(&format!("product: windows\ncategory: {category}")).unwrap();
+            let mappings: Vec<_> = MAPPINGS.iter().filter(|m| m.matches(&node)).collect();
+            assert_eq!(
+                mappings
+                    .iter()
+                    .map(|m| m.kind_name.as_str())
+                    .collect::<Vec<_>>(),
+                kinds
+            );
+            entry(Some("windows"), Some(category), None, kinds[0]);
+            for mapping in mappings {
+                assert_eq!(mapping.os.as_deref(), Some("windows"));
+                assert!(matches!(mapping.other, Other::SnakeCaseColumn));
+                assert_eq!(mapping.keywords.as_deref(), Some("event_title"));
+                assert!(mapping.select_by.is_none());
+                assert!(mapping.fields.is_empty());
+                add(mapping, None);
+                assert_eq!(mapping.field("EventID").as_deref(), Some("event_id"));
+                for name in [
+                    "LogonId",
+                    "GrantedAccess",
+                    "CreationUtcTime",
+                    "PreviousCreationUtcTime",
+                    "AgentName",
+                    "AgentId",
+                    "LogonIdFull",
+                ] {
+                    assert_eq!(mapping.field(name), None);
+                }
+                let columns: &[(&str, &str)] = match mapping.kind {
+                    RawEventKind::SysmonServiceStateChange => &[
+                        ("State", "state"),
+                        ("Version", "version"),
+                        ("SchemaVersion", "schema_version"),
+                    ],
+                    RawEventKind::SysmonConfigChange => &[
+                        ("Configuration", "configuration"),
+                        ("ConfigurationFileHash", "configuration_file_hash"),
+                    ],
+                    _ => &[("ID", "id"), ("Description", "description")],
+                };
+                for (source, target) in columns {
+                    assert_eq!(mapping.field(source).as_deref(), Some(*target));
+                }
+                for name in ["State", "Configuration", "Description", "Image"] {
+                    if !columns.iter().any(|(source, _)| *source == name) {
+                        assert_eq!(mapping.field(name), None, "{name}");
+                    }
+                }
+            }
+        }
         // definition and other descriptive keys do not participate in matching.
         let node = yaml::load("product: windows\ncategory: process_creation\ndefinition: ignored")
             .unwrap();
         assert!(MAPPINGS.iter().any(|m| m.matches(&node)));
+    }
+
+    #[test]
+    fn sysmon_service_selects_one_kind_per_event_id() {
+        let logsource = yaml::load("product: windows\nservice: sysmon").unwrap();
+        let mappings: Vec<_> = MAPPINGS.iter().filter(|m| m.matches(&logsource)).collect();
+        assert_eq!(mappings.len(), 22);
+        let mut ids = BTreeSet::new();
+        for mapping in &mappings {
+            let id = sysmon_event_id(mapping.kind).unwrap();
+            assert!(ids.insert(id));
+            assert_eq!(mapping.os.as_deref(), Some("windows"));
+            assert!(matches!(mapping.other, Other::SnakeCaseColumn));
+            assert_eq!(mapping.select_by.as_deref(), Some("EventID"));
+            assert!(mapping.keywords.is_none());
+            add(mapping, None);
+            assert_eq!(mapping.field("EventID").as_deref(), Some("event_id"));
+            assert_eq!(
+                mapping.unmapped,
+                [
+                    "LogonId",
+                    "GrantedAccess",
+                    "CreationUtcTime",
+                    "PreviousCreationUtcTime",
+                    "AgentName",
+                    "AgentId",
+                    "LogonIdFull"
+                ]
+            );
+            // The same names map as in the kind's category entry, if any.
+            if let Some(category) = MAPPINGS.iter().find(|m| {
+                m.kind == mapping.kind
+                    && m.select_by.is_none()
+                    && get(&m.logsource, "product").and_then(text) == Some("windows")
+            }) {
+                assert_eq!(category.fields, mapping.fields);
+                for name in ["Image", "CommandLine", "Type", "TargetFilename", "State"] {
+                    assert_eq!(category.field(name), mapping.field(name), "{name}");
+                }
+            }
+        }
+        let selected = |detection: &str| -> Vec<&str> {
+            let node = yaml::load(detection).unwrap();
+            mappings
+                .iter()
+                .filter(|m| m.selects(&node).unwrap())
+                .map(|m| m.kind_name.as_str())
+                .collect()
+        };
+        // An unsupported modifier is the same reason for every entry.
+        let rejected = |detection: &str| -> String {
+            let node = yaml::load(detection).unwrap();
+            let reasons: BTreeSet<_> = mappings
+                .iter()
+                .map(|m| m.selects(&node).unwrap_err())
+                .collect();
+            assert_eq!(reasons.len(), 1, "{detection}");
+            reasons.into_iter().next().unwrap()
+        };
+        for (id, kind) in [
+            (4, "sysmon_service_state_change"),
+            (16, "sysmon_config_change"),
+            (25, "process_tamper"),
+            (255, "sysmon_error"),
+            (1, "process_create"),
+            (22, "dns_query"),
+        ] {
+            assert_eq!(
+                selected(&format!(
+                    "selection: {{EventID: {id}}}\ncondition: selection"
+                )),
+                [kind]
+            );
+            assert_eq!(
+                selected(&format!(
+                    "selection: {{EventID: '{id}'}}\ncondition: selection"
+                )),
+                [kind]
+            );
+        }
+        assert_eq!(
+            selected("selection: {EventID: [4, 16]}\ncondition: selection"),
+            ["sysmon_service_state_change", "sysmon_config_change"]
+        );
+        // Every search identifier counts, including a list of maps and one
+        // the condition does not use.
+        assert_eq!(
+            selected("a: [{EventID: 25}, {Image: x}]\nb: {EventID|gte: 255}\nc: [x]\ncondition: a"),
+            ["process_tamper", "sysmon_error"]
+        );
+        // Comparisons select every known ID on their side, and a list of
+        // comparison values selects the IDs any of them does.
+        assert_eq!(
+            selected("selection: {EventID|gte: 22}\ncondition: selection"),
+            [
+                "dns_query",
+                "file_delete",
+                "process_tamper",
+                "file_delete_detected",
+                "sysmon_error"
+            ]
+        );
+        assert_eq!(
+            selected("selection: {EventID|gt: 23}\ncondition: selection"),
+            ["process_tamper", "file_delete_detected", "sysmon_error"]
+        );
+        assert_eq!(
+            selected("selection: {EventID|lt: 3}\ncondition: selection"),
+            ["process_create", "file_create_time"]
+        );
+        assert_eq!(
+            selected("selection: {EventID|lte: 2}\ncondition: selection"),
+            ["process_create", "file_create_time"]
+        );
+        assert_eq!(
+            selected("selection: {EventID|gte: [255, 26]}\ncondition: selection"),
+            ["file_delete_detected", "sysmon_error"]
+        );
+        assert_eq!(
+            selected("a: {EventID|lte: 1}\nb: {EventID: 16}\ncondition: a or b"),
+            ["process_create", "sysmon_config_change"]
+        );
+        // Conditions in one map are an AND; separate maps are an OR.
+        assert_eq!(
+            selected("selection: {EventID|gt: 3, EventID|lt: 6}\ncondition: selection"),
+            ["sysmon_service_state_change", "process_terminate"]
+        );
+        assert_eq!(
+            selected(
+                "selection: [{EventID|gte: 25, EventID: [1, 26]}, {EventID|lte: 1, Image: x}]\ncondition: selection"
+            ),
+            ["process_create", "file_delete_detected"]
+        );
+        for (detection, why) in [
+            (
+                "selection: {EventID|contains: '1'}\ncondition: selection",
+                "unsupported_event_id_modifier:contains",
+            ),
+            (
+                "selection: {EventID|gte|all: [1, 2]}\ncondition: selection",
+                "unsupported_event_id_modifier:all",
+            ),
+            (
+                "selection: {EventID|cased|gte: 1}\ncondition: selection",
+                "unsupported_event_id_modifier:cased",
+            ),
+            (
+                "a: {EventID: 4}\nb: {EventID|re: '^1$', EventID|neq: 2}\ncondition: a",
+                "unsupported_event_id_modifier:re",
+            ),
+            (
+                "selection: {EventID|exists: true}\ncondition: selection",
+                "unsupported_event_id_modifier:exists",
+            ),
+        ] {
+            assert_eq!(rejected(detection), why);
+        }
+        for detection in [
+            "selection: {EventID|gt: 255}\ncondition: selection",
+            "selection: {EventID|lt: 1}\ncondition: selection",
+            "selection: {EventID|gte: '1'}\ncondition: selection",
+            "selection: {EventID|gt: 17, EventID|lt: 22}\ncondition: selection",
+            "selection: {EventID: 27}\ncondition: selection",
+            "selection: {EventID: [18, 19, 24, 27, 28, 29]}\ncondition: selection",
+            "selection: {Image: x}\ncondition: selection",
+            "selection: {EventIDs: 4, Event_ID: 16}\ncondition: selection",
+            "selection: ['Sysmon config state changed']\ncondition: selection",
+        ] {
+            assert!(selected(detection).is_empty(), "{detection}");
+        }
+        // Entries without select_by select every detection.
+        let node = yaml::load("selection: {Image: x}\ncondition: selection").unwrap();
+        assert!(
+            MAPPINGS
+                .iter()
+                .filter(|m| m.select_by.is_none())
+                .all(|m| m.selects(&node) == Ok(true))
+        );
     }
 
     #[test]
@@ -547,7 +902,6 @@ mod contract_tests {
                 "terminalservices-localsessionmanager",
                 "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational",
             ),
-            ("sysmon", "Microsoft-Windows-Sysmon/Operational"),
         ];
         let expected = [
             ("EventID", "event_id"),
@@ -575,6 +929,13 @@ mod contract_tests {
                 Some("event_data.CommandLine")
             );
         }
+        // Sysmon's channel arrives only as Sysmon kinds.
+        let sysmon = yaml::load("product: windows\nservice: sysmon").unwrap();
+        assert!(
+            !MAPPINGS
+                .iter()
+                .any(|m| m.matches(&sysmon) && m.kind == RawEventKind::WindowsEventLog)
+        );
         for (category, event_id) in [
             ("ps_module", 4103),
             ("ps_script", 4104),
@@ -649,7 +1010,10 @@ mod contract_tests {
             (Some("syslog"), None),
             (Some("auth"), Some("fields.SYSLOG_FACILITY: ['4', '10']")),
             (Some("cron"), Some("fields.SYSLOG_FACILITY: '9'")),
-            (Some("sshd"), Some("fields.SYSLOG_IDENTIFIER: sshd")),
+            (
+                Some("sshd"),
+                Some("fields.SYSLOG_IDENTIFIER: [sshd, sshd-session]"),
+            ),
             (Some("sudo"), Some("fields.SYSLOG_IDENTIFIER: sudo")),
             (Some("vsftpd"), Some("fields.SYSLOG_IDENTIFIER: vsftpd")),
             (
@@ -669,6 +1033,9 @@ mod contract_tests {
         assert_eq!(mapping.field("a0").as_deref(), Some("fields.a0"));
         assert!(mapping.keywords.is_none());
         add(mapping, None);
-        assert_eq!(MAPPINGS.len(), 8 + 20 + 6 + 22 + 8 + 1);
+        // Network, Windows Sysmon categories, Sysmon status and error,
+        // Sysmon service, Linux Sysmon categories, Windows event logs and
+        // AMSI, journald, auditd.
+        assert_eq!(MAPPINGS.len(), 8 + 20 + 3 + 22 + 6 + 21 + 8 + 1);
     }
 }

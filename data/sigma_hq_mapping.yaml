@@ -7,6 +7,11 @@
 # snake_case_column also excludes normalized aliases of unmapped names.
 # add: an optional AND map of target field conditions (lists are OR values).
 # keywords: an optional target field for keyword lists, with contains.
+# select_by: an optional source field of a Sysmon kind's entry; the entry
+# produces a rule only if a map of conditions, in any search identifier, has
+# conditions on that field and all of them match the kind's Sysmon event ID:
+# plain values and lists by equality, gt/gte/lt/lte numerically. Any other
+# modifier on that field drops the rule as unsupported_event_id_modifier.
 # Every matching entry produces a rule, in table order. Each (logsource, kind)
 # pair must be unique. YAML aliases share data only.
 
@@ -173,6 +178,182 @@
   unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
   other: "snake_case_column"
 
+- logsource: {"product": "windows", "category": "sysmon_status"}
+  kind: "sysmon_service_state_change"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  keywords: "event_title"
+
+- logsource: {"product": "windows", "category": "sysmon_status"}
+  kind: "sysmon_config_change"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  keywords: "event_title"
+
+- logsource: {"product": "windows", "category": "sysmon_error"}
+  kind: "sysmon_error"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  keywords: "event_title"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "process_create"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "file_create_time"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "network_connect"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "sysmon_service_state_change"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "process_terminate"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "driver_load"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "image_load"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "create_remote_thread"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "raw_access_read"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "process_access"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "file_create"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "registry_object_add_del"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "registry_value_set"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "registry_key_rename"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "file_create_stream_hash"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "sysmon_config_change"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "pipe_event"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "dns_query"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "file_delete"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "process_tamper"
+  os: "windows"
+  fields: {"Type": "tamper_type"}
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "file_delete_detected"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
+- logsource: {"product": "windows", "service": "sysmon"}
+  kind: "sysmon_error"
+  os: "windows"
+  unmapped: ["LogonId", "GrantedAccess", "CreationUtcTime", "PreviousCreationUtcTime", "AgentName", "AgentId", "LogonIdFull"]
+  other: "snake_case_column"
+  select_by: "EventID"
+
 - logsource: {"product": "linux", "category": "process_creation"}
   kind: "process_create"
   os: "linux"
@@ -329,14 +510,6 @@
   other: {"prefix": "event_data."}
   add: {"channel": "Microsoft-Windows-TerminalServices-LocalSessionManager/Operational"}
 
-- logsource: {"product": "windows", "service": "sysmon"}
-  kind: "endpoint_windows_event_log"
-  os: "windows"
-  fields: {"EventID": "event_id", "Channel": "channel", "Provider_Name": "provider", "Computer": "computer", "Level": "level", "Task": "task", "Opcode": "opcode", "Version": "version", "EventRecordID": "record_id"}
-  unmapped: ["Keywords"]
-  other: {"prefix": "event_data."}
-  add: {"channel": "Microsoft-Windows-Sysmon/Operational"}
-
 - logsource: {"product": "windows", "category": "ps_module"}
   kind: "endpoint_windows_event_log"
   os: "windows"
@@ -415,7 +588,7 @@
   kind: "endpoint_journald"
   os: "linux"
   other: "none"
-  add: {"fields.SYSLOG_IDENTIFIER": "sshd"}
+  add: {"fields.SYSLOG_IDENTIFIER": ["sshd", "sshd-session"]}
   keywords: "fields.MESSAGE"
 
 - logsource: {"product": "linux", "service": "sudo"}
