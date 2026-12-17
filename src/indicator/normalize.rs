@@ -264,6 +264,11 @@ pub(super) fn exact(kind: IndicatorKind, value: &str) -> Result<String, DiscardR
         {
             Ok(value.to_ascii_lowercase())
         }
+        IndicatorKind::Sha256
+            if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            Ok(value.to_ascii_lowercase())
+        }
         IndicatorKind::UserAgent => Ok(value.to_owned()),
         _ => Err(DiscardReason::KindMismatch),
     }

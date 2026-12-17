@@ -28,7 +28,7 @@
 //!
 //! # Offline indicators
 //!
-//! The separate [`indicator`] API extracts IP networks, domains, URLs, JA3
+//! The separate [`indicator`] API extracts IP networks, domains, URLs, JA3, SHA-256
 //! and User-Agent indicators, stores versioned bundles and matches normalized
 //! observations. It includes portable extraction definitions and embedded
 //! product policy without collecting feeds or making network requests.

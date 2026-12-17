@@ -596,3 +596,20 @@ fn malformed_csv_is_atomic_and_quoted_context_is_preserved() {
     assert!(rulec::indicator::builtin_definition("agentic_attack_indicators").is_none());
     let _: Date = date(2026, 12, 7);
 }
+
+#[test]
+fn sha256_rows_remain_unsupported_by_agentic_adapter() {
+    let hash = "ab".repeat(32);
+    let rows = csv(&[
+        &format!("file_hash,{hash},high,,,,,,,"),
+        &format!("sha256_hash,{hash},high,,,,,,,"),
+    ]);
+    let result = extract_agentic_attack_csv(rows.as_bytes(), date(2026, 12, 7), None).unwrap();
+    assert!(result.bundle.indicators().is_empty());
+    for kind in ["file_hash", "sha256_hash"] {
+        assert_eq!(
+            discard(&result, DiscardReason::UnsupportedKind(kind.to_owned())),
+            1
+        );
+    }
+}

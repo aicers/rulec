@@ -62,6 +62,8 @@ pub enum IndicatorKind {
     Ja3,
     /// An exact, case-sensitive User-Agent after trimming whitespace.
     UserAgent,
+    /// An exact lowercase 64-character hexadecimal SHA-256 digest.
+    Sha256,
 }
 
 impl IndicatorKind {
@@ -74,6 +76,7 @@ impl IndicatorKind {
             Self::Url => "Url",
             Self::Ja3 => "Ja3",
             Self::UserAgent => "UserAgent",
+            Self::Sha256 => "Sha256",
         }
     }
 }
