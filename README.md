@@ -44,8 +44,9 @@ auditd and AMSI) implement the event interface, so the engine matches
 `giganto-client` records as they are.
 
 The separate [offline indicator API](docs/indicators.md) extracts, stores
-and matches IP networks, domains, URLs, JA3 and User-Agent indicators. It
-includes eight saved feed definitions and embedded PSL/special-use policy.
+and matches IP networks, domains, URLs, JA3, SHA-256 and User-Agent
+indicators. It includes eight saved feed definitions and embedded
+PSL/special-use policy.
 
 ## Daily source checks
 

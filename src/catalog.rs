@@ -658,6 +658,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn endpoint_verdict_is_not_cataloged() {
+        let kind = RawEventKind::EndpointVerdict;
+        assert_eq!(catalog_fields(kind), None);
+        assert!(catalog_field_prefixes(kind).is_empty());
+        assert_eq!(sysmon_event_id(kind), None);
+        assert_eq!(sysmon_event_title(kind), None);
+    }
+
+    #[test]
     fn names_are_unique() {
         for kind in [
             RawEventKind::Conn,

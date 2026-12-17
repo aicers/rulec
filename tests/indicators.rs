@@ -1245,3 +1245,182 @@ fn feed_csv_comments_do_not_change_quote_spacing_state() {
     .unwrap();
     assert_eq!(values(&result), ["one.example.com/", "two.example.com/a,b"]);
 }
+
+const SHA256_MIXED: &str = "0123456789aBcDeF0123456789aBcDeF0123456789aBcDeF0123456789aBcDeF";
+
+#[test]
+fn sha256_records_normalize_deduplicate_and_preserve_metadata() {
+    assert_eq!(SHA256_MIXED.len(), 64);
+    assert_eq!(Kind::Sha256.name(), "Sha256");
+    assert_eq!(serde_json::to_string(&Kind::Sha256).unwrap(), "\"Sha256\"");
+    // Adding a kind must preserve every existing variant's order and serde name.
+    let kinds = [
+        Kind::IpNetwork,
+        Kind::Domain,
+        Kind::Url,
+        Kind::Ja3,
+        Kind::UserAgent,
+        Kind::Sha256,
+    ];
+    for pair in kinds.windows(2) {
+        assert!(pair.first().unwrap() < pair.last().unwrap());
+    }
+    for kind in kinds {
+        assert_eq!(
+            serde_json::to_string(&kind).unwrap(),
+            format!("\"{}\"", kind.name())
+        );
+    }
+    let normalized = SHA256_MIXED.to_ascii_lowercase();
+    let mut winner = record(
+        Kind::Sha256,
+        &format!(" \t{SHA256_MIXED}\n"),
+        Some(90),
+        Some("report"),
+    );
+    winner.actor = Some("actor".to_owned());
+    let result = from_records(
+        b"source",
+        [
+            record(Kind::Sha256, &normalized, Some(10), Some("old")),
+            winner.clone(),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(values(&result), [normalized.as_str()]);
+    assert_eq!(count(&result, DiscardReason::Duplicate), 1);
+    let stored = result.bundle.indicators().first().unwrap();
+    assert_eq!(stored.score, winner.score);
+    assert_eq!(stored.reference, winner.reference);
+    assert_eq!(stored.actor, winner.actor);
+    assert_eq!(
+        IndicatorBundle::from_bytes(&result.bundle.to_bytes().unwrap()).unwrap(),
+        result.bundle
+    );
+    let matcher = result.bundle.matcher();
+    assert_eq!(
+        matcher.match_sha256(&format!(" \t{}\n", SHA256_MIXED.to_ascii_uppercase())),
+        Some(stored)
+    );
+    assert_eq!(matcher.match_sha256(&"f".repeat(64)), None);
+    for invalid in [
+        "a".repeat(63),
+        "a".repeat(65),
+        format!("{}g", "a".repeat(63)),
+        format!("0x{normalized}"),
+        format!("SHA256={normalized}"),
+        format!("{} {}", "a".repeat(31), "b".repeat(32)),
+        "é".repeat(32),
+    ] {
+        let rejected = records(&[(Kind::Sha256, &invalid)]);
+        assert!(rejected.bundle.indicators().is_empty(), "{invalid}");
+        assert_eq!(
+            count(&rejected, DiscardReason::KindMismatch),
+            1,
+            "{invalid}"
+        );
+        assert_eq!(matcher.match_sha256(&invalid), None);
+        // Generic feed extraction must classify malformed hashes just like adapters.
+        let input = format!("{invalid}\n{SHA256_MIXED}\n");
+        let extracted = extract(input.as_bytes(), &plain(Kind::Sha256), None).unwrap();
+        assert_eq!(values(&extracted), [normalized.as_str()]);
+        assert_eq!(count(&extracted, DiscardReason::KindMismatch), 1);
+    }
+    let other = records(&[(Kind::UserAgent, &normalized)]);
+    assert_eq!(other.bundle.matcher().match_sha256(&normalized), None);
+    for value in ["0".repeat(64), "f".repeat(64)] {
+        assert_eq!(values(&records(&[(Kind::Sha256, &value)])), [value]);
+    }
+}
+
+#[test]
+fn sha256_generic_lines_compression_and_mapping() {
+    let normalized = SHA256_MIXED.to_ascii_lowercase();
+    let input = format!("# hashes\n\n \t{SHA256_MIXED} \n{normalized}\n");
+    for compression in [Compression::None, Compression::Gzip, Compression::Zip] {
+        let mut definition = plain(Kind::Sha256);
+        definition.compression = compression;
+        definition.validate_registration().unwrap();
+        let saved = Definition::from_json(&definition.to_json().unwrap()).unwrap();
+        assert_eq!(saved, definition);
+        assert_eq!(saved.schema_version, 1);
+        let bytes = match compression {
+            Compression::None => input.as_bytes().to_vec(),
+            Compression::Gzip => gzip(input.as_bytes()),
+            Compression::Zip => zip(&[("hashes.txt", input.as_bytes())]),
+        };
+        let result = extract(&bytes, &saved, None).unwrap();
+        assert_eq!(values(&result), [normalized.as_str()]);
+        assert_eq!(count(&result, DiscardReason::Duplicate), 1);
+        assert_eq!(result.summary.accepted, [(Kind::Sha256, 1)].into());
+    }
+    let mut definition = plain(Kind::Sha256);
+    definition.format = Format::Csv {
+        delimiter: b',',
+        header: Header::FirstRow,
+        value: Column::Name("hash".to_owned()),
+        skip_initial_space: false,
+    };
+    definition.kind = KindSelection::Mapping {
+        column: Column::Name("type".to_owned()),
+        values: [("sha256".to_owned(), Kind::Sha256)].into(),
+    };
+    definition.validate_registration().unwrap();
+    let saved = Definition::from_json(&definition.to_json().unwrap()).unwrap();
+    assert_eq!(saved, definition);
+    assert_eq!(
+        values(
+            &extract(
+                format!("type,hash\nsha256,{SHA256_MIXED}\n").as_bytes(),
+                &saved,
+                None
+            )
+            .unwrap()
+        ),
+        [normalized]
+    );
+}
+
+#[test]
+fn sha256_samples_follow_english_kind_order() {
+    let result = records(&[
+        (Kind::UserAgent, "a"),
+        (Kind::Sha256, SHA256_MIXED),
+        (Kind::Url, "http://a"),
+        (Kind::Ja3, "00000000000000000000000000000000"),
+        (Kind::IpNetwork, "8.8.8.8"),
+        (Kind::Domain, "evil.com"),
+    ]);
+    assert_eq!(
+        result
+            .summary
+            .samples
+            .iter()
+            .map(|sample| sample.kind.name())
+            .collect::<Vec<_>>(),
+        ["Domain", "IpNetwork", "Ja3", "Sha256", "Url", "UserAgent"]
+    );
+}
+
+#[test]
+fn sha256_product_limit_applies_to_records_and_lines() {
+    use rulec::indicator::MAX_INDICATORS;
+
+    let result = from_records(
+        b"source",
+        (0..=MAX_INDICATORS)
+            .map(|index| record(Kind::Sha256, &format!("{index:064x}"), None, None)),
+        None,
+    );
+    assert!(matches!(result, Err(IndicatorError::IndicatorLimit)));
+    let mut input = String::new();
+    for index in 0..=MAX_INDICATORS {
+        use std::fmt::Write;
+        writeln!(input, "{index:064x}").unwrap();
+    }
+    assert!(matches!(
+        extract(input.as_bytes(), &plain(Kind::Sha256), None),
+        Err(IndicatorError::IndicatorLimit)
+    ));
+}

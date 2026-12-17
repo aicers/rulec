@@ -25,7 +25,7 @@ assert_eq!(matches[0].value, "evil.example.com");
 Source adapters use `from_records(original_bytes, records, previous)`.
 Each `Record` supplies a kind, value, optional signed integer score and
 optional source reference, plus optional `framework`, `actor`, `source`,
-`source_url` and `review_by` strings. All five kinds, including `UserAgent`,
+`source_url` and `review_by` strings. All six kinds, including `UserAgent`,
 use the same normalization, product policy, deduplication and indicator
 limit.
 Any score outranks no score; the largest wins; ties keep the first row.
@@ -47,10 +47,10 @@ The source hash covers unchanged bytes, including compression wrappers.
 
 `IndicatorMatcher` borrows its bundle. IP matching uses a hash table per
 occupied prefix length, domain matching walks dot-separated parents, and
-URL/JA3/User-Agent matching uses exact hash lookups. Matching returns the
-list indicators and their scores, references and optional context; it never
-substitutes an
-observed host, address or subdomain for the stored key. Overlapping CIDRs
+URL/JA3/SHA-256/User-Agent matching uses exact hash lookups. Matching
+returns the list indicators and their scores, references and optional
+context; it never substitutes an observed host, address or subdomain for
+the stored key. Overlapping CIDRs
 return all matches in ascending prefix order; domains return all parents,
 most specific first. Invalid observations yield no matches.
 
@@ -132,8 +132,8 @@ Missing required filter/type fields and missing selected CSV headers are
 input errors. Filters run before kind and value checks.
 
 Call `validate_registration()` before storing a generic user registration.
-It permits IP/CIDR, Domain, URL and JA3, and rejects User-Agent both as a
-fixed kind and anywhere in a mapping. Source-reference extraction,
+It permits IP/CIDR, Domain, URL, JA3 and `Sha256`, and rejects User-Agent
+both as a fixed kind and anywhere in a mapping. Source-reference extraction,
 comment headers, quote spacing and final metadata checks are built-in
 settings and are rejected at that boundary. `validate()`, `to_json()`,
 `from_json()` and `extract()` accept complete source recipes; the source
@@ -195,6 +195,21 @@ fragments, and normalize path/query in the same way. For example,
 A URL inside a query-only target, such as `?next=https://other.example/a`,
 stays in the query and does not override Host.
 `match_http_domain(host)` removes any valid port before domain matching.
+
+`Sha256` trims surrounding whitespace and accepts exactly 64 ASCII hex
+digits (`0-9`, `a-f`, `A-F`), storing lowercase. Other lengths, non-hex
+characters, prefixes such as `0x` or `SHA256=`, and internal whitespace
+are `KindMismatch`. No `TooBroad`, `ForbiddenIndicator` or `ForbiddenDomain`
+filtering applies. Deduplication, metadata selection and the unique-indicator
+limit apply as for every other kind. Schema version 1 includes `Sha256`.
+Plain lists with one hash per line support no compression, gzip and zip;
+blank lines and `#` comments follow the usual line-list rules.
+
+`match_sha256(observed)` applies the same normalization and returns the
+exact stored SHA-256 indicator with its score and reference. Invalid or
+absent hashes return `None`; matching never crosses indicator kinds.
+Callers extract the `SHA256=` entry from Sysmon `Hashes` before calling it.
+
 `match_ja3` accepts only 32 hex digits and lowercases them;
 `match_user_agent` only trims whitespace and preserves case.
 Existing rule `normalize_host` and `normalize_uri` semantics are unchanged.

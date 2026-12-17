@@ -9,7 +9,8 @@ use crate::Cidr;
 /// A reusable lookup index borrowing its bundle's normalized indicators.
 ///
 /// IP tables are indexed by prefix length; domains walk parents at dot
-/// boundaries; URL, JA3 and User-Agent use exact-match hash sets with metadata.
+/// boundaries; URL, JA3, SHA-256 and User-Agent use exact-match hash sets
+/// with metadata.
 /// Invalid observations return an empty result. Every result borrows the
 /// matching *list indicator*, including its original score and reference.
 #[derive(Debug)]
@@ -19,6 +20,7 @@ pub struct IndicatorMatcher<'a> {
     domains: HashMap<&'a str, &'a Indicator>,
     urls: HashMap<&'a str, &'a Indicator>,
     ja3: HashMap<&'a str, &'a Indicator>,
+    sha256: HashMap<&'a str, &'a Indicator>,
     agents: HashMap<&'a str, &'a Indicator>,
 }
 
@@ -30,6 +32,7 @@ impl<'a> IndicatorMatcher<'a> {
             domains: HashMap::new(),
             urls: HashMap::new(),
             ja3: HashMap::new(),
+            sha256: HashMap::new(),
             agents: HashMap::new(),
         };
         for indicator in bundle.indicators() {
@@ -55,6 +58,9 @@ impl<'a> IndicatorMatcher<'a> {
                 }
                 IndicatorKind::Ja3 => {
                     matcher.ja3.insert(&indicator.value, indicator);
+                }
+                IndicatorKind::Sha256 => {
+                    matcher.sha256.insert(&indicator.value, indicator);
                 }
                 IndicatorKind::UserAgent => {
                     matcher.agents.insert(&indicator.value, indicator);
@@ -131,6 +137,21 @@ impl<'a> IndicatorMatcher<'a> {
         self.ja3
             .get(
                 normalize::exact(IndicatorKind::Ja3, observed)
+                    .ok()?
+                    .as_str(),
+            )
+            .copied()
+    }
+
+    /// Normalizes an observed SHA-256 digest and returns its exact list indicator.
+    ///
+    /// Trims surrounding whitespace and lowercases exactly 64 ASCII hex digits.
+    /// Invalid observations, including hash prefixes, return `None`.
+    #[must_use]
+    pub fn match_sha256(&self, observed: &str) -> Option<&'a Indicator> {
+        self.sha256
+            .get(
+                normalize::exact(IndicatorKind::Sha256, observed)
                     .ok()?
                     .as_str(),
             )
