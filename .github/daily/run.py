@@ -338,6 +338,9 @@ def finish(output, previous=None, baseline_error=None):
         if report["source"] == "agentic_attack_detections":
             provenance = {"원천 판": summary.get("source_version"), "커밋": report.get("source_commit"), "rulec 판": summary.get("rulec_version"), "기준 UTC 날짜": report.get("evaluation_date"), "지표에 없는 주소 규칙": summary.get("address_rules_not_in_indicators", 0), "지표 요약": report.get("indicator_summary"), "지표 오류": report.get("indicator_error")}
             lines += ["", "```json", json.dumps(provenance, ensure_ascii=False, indent=2), "```", ""]
+    for report in reports:
+        if report.get("endpoint_summary") is not None:
+            lines += ["", f'### {report["source"]} 단말 요약', "", "```json", json.dumps(report["endpoint_summary"], ensure_ascii=False, indent=2), "```", ""]
     # Include actual deltas and explicit per-source comparison failures in the visible report.
     lines += ["", "```json", json.dumps(changes, ensure_ascii=False, indent=2), "```", ""]
     lines += ["", changes.get("message", changes.get("error", "직전 성공한 예약 실행과 비교했습니다.")), "", f'Suricata: {differential.get("suricata_version", "미실행")}', f'차분 상태: {differential["status"]} {differential.get("reason") or ""}', "", "분류: " + json.dumps(differential.get("counts", {}), ensure_ascii=False), ""]

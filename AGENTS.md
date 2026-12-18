@@ -714,22 +714,25 @@ Where the crate handles key material or secrets:
 
     ```sh
     cargo clippy --all-targets -- -D warnings
+    cargo clippy --all-targets --features endpoint -- -D warnings
     ```
 
   - `Rust test`:
 
     ```sh
     cargo test
+    cargo test --features endpoint
     ```
 
   - `Rust doc`:
 
     ```sh
-    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features endpoint
     ```
 
-  The crate has no features of its own, so `--all-targets` alone covers
-  every configuration clippy has to lint.
+  The optional `endpoint` feature is checked alongside the default
+  configuration by clippy, test, and doc.
 - Every Rust job but `Rust format` compiles vectorscan from source, which
   needs CMake and Boost's headers; CI installs `libboost-dev` first.
   `README.md` says how to install both locally.

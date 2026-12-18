@@ -1611,3 +1611,388 @@ fn converted_sigma_hq_rules_match_host_records() {
         .collect();
     assert_eq!(covered, all);
 }
+
+#[cfg(feature = "endpoint")]
+#[test]
+fn endpoint_differential_on_every_host_kind() {
+    use std::collections::BTreeMap;
+
+    use senta_protocol::{
+        rule_pack::EndpointRulePack,
+        rules::Engine,
+        telemetry::fields::{Data, FieldValue as EndpointValue},
+    };
+    struct View {
+        kind: u16,
+        os: senta_protocol::host::OsFamily,
+        fields: BTreeMap<String, Vec<EndpointValue>>,
+    }
+    impl senta_protocol::telemetry::fields::Event for View {
+        fn kind(&self) -> u16 {
+            self.kind
+        }
+        fn os(&self) -> &senta_protocol::host::OsFamily {
+            &self.os
+        }
+        fn values(&self, n: &str) -> &[EndpointValue] {
+            self.fields.get(n).map_or(&[], Vec::as_slice)
+        }
+        fn field_names(&self) -> Vec<&str> {
+            self.fields.keys().map(String::as_str).collect()
+        }
+    }
+    let version = rulec::SourceVersion {
+        version: "test".into(),
+        release_name: None,
+        order_key: rulec::OrderKey {
+            date: "2026-12-18".parse().unwrap(),
+            number: None,
+        },
+        content_digest: "test".into(),
+    };
+    let ids: BTreeMap<_, _> = sysmon_samples()
+        .into_iter()
+        .map(|(_, k, id)| (u32::from(k), u16::try_from(id).unwrap()))
+        .collect();
+    for (event, kind) in host_samples() {
+        let os = if event.os_family() == Some(&OsFamily::Linux) {
+            "linux"
+        } else {
+            "windows"
+        };
+        let columns = if kind == RawEventKind::Journald {
+            &["fields.SYSLOG_IDENTIFIER"][..]
+        } else {
+            catalog_fields(kind).unwrap()
+        };
+        let field = columns.iter().find(|f| !event.field(f).is_empty()).unwrap();
+        let fields = columns
+            .iter()
+            .map(|f| {
+                (
+                    f.to_string(),
+                    event
+                        .field(f)
+                        .iter()
+                        .map(|v| {
+                            let b = v.as_bytes().into_owned();
+                            EndpointValue {
+                                original_len: b.len(),
+                                data: Data::Bytes(b),
+                            }
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        let number = ids.get(&u32::from(kind)).copied().unwrap_or(match kind {
+            RawEventKind::WindowsEventLog => 1000,
+            RawEventKind::Amsi => 1001,
+            RawEventKind::Journald => 1100,
+            RawEventKind::Auditd => 1101,
+            _ => 0,
+        });
+        let view = View {
+            kind: number,
+            os: if os == "linux" {
+                senta_protocol::host::OsFamily::Linux
+            } else {
+                senta_protocol::host::OsFamily::Windows
+            },
+            fields,
+        };
+        let kind_name = match kind {
+            RawEventKind::WindowsEventLog => "endpoint_windows_event_log".into(),
+            RawEventKind::Amsi => "endpoint_amsi".into(),
+            RawEventKind::Journald => "endpoint_journald".into(),
+            RawEventKind::Auditd => "endpoint_auditd".into(),
+            _ => {
+                let mut name = String::new();
+                for c in format!("{kind:?}").chars() {
+                    if c.is_ascii_uppercase() && !name.is_empty() {
+                        name.push('_');
+                    }
+                    name.push(c.to_ascii_lowercase());
+                }
+                name
+            }
+        };
+        for exists in [true, false] {
+            let rule=rulec::Rule::from_yaml(&format!("source: sigma_hq\nsource_rule_id: test\nmodel: SigmaSignature\ntitle: test\nseverity: high\nos: {os}\nlogsource:\n  category: {kind_name}\ndetection:\n  s:\n    {field}|exists: {exists}\n  condition: s\n")).unwrap();
+            let (rs, s) = rulec::endpoint::convert(
+                rulec::Source::SigmaHq,
+                &version,
+                std::slice::from_ref(&rule),
+            )
+            .unwrap();
+            assert_eq!(rs.len(), 1, "{kind:?}: {s:?}");
+            assert_eq!(rs[0].kind, number);
+            let engine = Engine::compile(EndpointRulePack {
+                format: 1,
+                sources: vec![],
+                rules: rs,
+            })
+            .unwrap();
+            let compiled = compile([rule]).unwrap();
+            let mut matcher = compiled.matcher();
+            let hog = matcher.matches(event.as_ref(), &[]).unwrap();
+            let endpoint = engine.evaluate(&view, None).unwrap();
+            assert_eq!(hog.len(), usize::from(exists));
+            assert_eq!(hog.len(), endpoint.len(), "{kind:?}");
+            for h in hog {
+                for f in h.fields() {
+                    assert!(endpoint[0].matched_fields.iter().any(|ef| ef == f));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "endpoint")]
+#[test]
+fn endpoint_converted_sigma_fields_on_host_records() {
+    use std::collections::BTreeMap;
+
+    use senta_protocol::{
+        rule_pack::EndpointRulePack,
+        rules::Engine,
+        telemetry::fields::{Data, FieldValue as EndpointValue},
+    };
+
+    struct View {
+        kind: u16,
+        fields: BTreeMap<String, Vec<EndpointValue>>,
+    }
+    impl senta_protocol::telemetry::fields::Event for View {
+        fn kind(&self) -> u16 {
+            self.kind
+        }
+        fn os(&self) -> &senta_protocol::host::OsFamily {
+            &senta_protocol::host::OsFamily::Windows
+        }
+        fn values(&self, field: &str) -> &[EndpointValue] {
+            self.fields.get(field).map_or(&[], Vec::as_slice)
+        }
+        fn field_names(&self) -> Vec<&str> {
+            self.fields.keys().map(String::as_str).collect()
+        }
+    }
+    let mut wrong_image = process_create();
+    wrong_image.image = s("C:\\Windows\\notepad.exe");
+    let mut wrong_command = process_create();
+    wrong_command.command_line = s("cmd.exe /c echo hello");
+    let mut wrong_id = powershell_4104();
+    wrong_id.event_id = Some(4103);
+    type Case = (
+        &'static str,
+        &'static str,
+        u16,
+        Box<dyn Event>,
+        Box<dyn Event>,
+    );
+    let mut cases: Vec<Case> = vec![
+        (
+            "{product: windows, category: process_creation}",
+            "{Image|endswith: '\\cmd.exe'}",
+            1,
+            Box::new(process_create()),
+            Box::new(wrong_image),
+        ),
+        (
+            "{product: windows, category: process_creation}",
+            "{CommandLine|contains: 'whoami'}",
+            1,
+            Box::new(process_create()),
+            Box::new(wrong_command),
+        ),
+        (
+            "{product: windows, service: powershell}",
+            "{EventID: 4104}",
+            1000,
+            Box::new(powershell_4104()),
+            Box::new(wrong_id),
+        ),
+    ];
+
+    // Exercise modifier expansion and PCRE translation through the same Sigma
+    // mapping and Giganto field adapter used by production host events.
+    for (selection, yes, no) in [
+        ("{Image|cased: 'evil.exe'}", "evil.exe", "EVIL.EXE"),
+        ("{Image|re|i: 'evil'}", "EVIL", "good"),
+        ("{Image|contains|all: ['ev', 'il']}", "evil", "ev"),
+        ("{Image|base64|contains: 'evil'}", "ZXZpbA==", "evil"),
+        ("{Image|base64offset|contains: 'evil'}", "ZXZpb", "evil"),
+        ("{Image|utf16le|contains: 'ab'}", "a\0b\0", "ab"),
+        ("{Image|utf16be|contains: 'ab'}", "\0a\0b", "ab"),
+        ("{Image|wide|contains: 'ab'}", "a\0b\0", "ab"),
+        // UTF-16's BOM is not UTF-8; Base64 makes the expanded bytes packable.
+        ("{Image|utf16|base64|contains: 'ab'}", "//5hAGIA", "YWI="),
+        ("{Image|windash: '-x'}", "/x", "+x"),
+        ("{Image|len: 4}", "evil", "evils"),
+        ("{Image|len|gt: 3}", "evil", "ev"),
+        ("{Image|len|gte: 4}", "evil", "ev"),
+        ("{Image|len|lt: 4}", "ev", "evil"),
+        ("{Image|len|lte: 3}", "ev", "evil"),
+        ("{Image|fieldref: ParentImage}", "evil", "good"),
+        ("{Image|neq: 'good'}", "evil", "good"),
+        (r"{Image: !bytes 'a\x00b'}", "a\0b", "ab"),
+        ("{Image: 42}", "+00042", "42x"),
+        ("{Image|gt: 3}", "4", "bad"),
+        ("{Image|gte: 3}", "3", "2"),
+        ("{Image|lt: 3}", "2", "3"),
+        ("{Image|lte: 3}", "3", "4"),
+        ("{Image: 'a*b'}", "a\nb", "ac"),
+        ("{Image|re: 'foo$'}", "abcfoo\n", "foo\nx"),
+        (r"{Image|re: 'foo\Z'}", "abcfoo\n", "foo\nx"),
+        (r"{Image|re: 'foo\z'}", "abcfoo", "foo\n"),
+        (r"{Image|re: '\Q[x].\E'}", "[x].", "x"),
+        (r"{Image|re: '\014'}", "\x0c", "b"),
+        (r"{Image|re: '\141'}", "a", "b"),
+        (r"{Image|re: '\o{141}'}", "a", "b"),
+        ("{Image|re|m: '^foo$'}", "x\nfoo\nx", "xfoo"),
+        ("{Image|re|s: 'a.b'}", "a\nb", "ab"),
+        ("{Image|re: 'a.b'}", "acb", "a\nb"),
+        (r"{Image|re: '\bevil\b'}", " evil ", "devil"),
+        (r"{Image|re: '\Bevil\B'}", "devils", "evil"),
+        (r"{Image|re: '[a-c]\d\s\w.'}", "b2 x!", "d2 x!"),
+    ] {
+        let record = |image: &str| {
+            let mut event = process_create();
+            event.image = s(image);
+            event.parent_image = s("evil");
+            Box::new(event) as Box<dyn Event>
+        };
+        cases.push((
+            "{product: windows, category: process_creation}",
+            selection,
+            1,
+            record(yes),
+            record(no),
+        ));
+    }
+    let mut missing_id = powershell_4104();
+    missing_id.event_id = None;
+    cases.push((
+        "{product: windows, service: powershell}",
+        "{EventID: null}",
+        1000,
+        Box::new(missing_id.clone()),
+        Box::new(powershell_4104()),
+    ));
+    cases.push((
+        "{product: windows, service: powershell}",
+        "{EventID|exists: true}",
+        1000,
+        Box::new(powershell_4104()),
+        Box::new(missing_id),
+    ));
+    for (logsource, selection, kind, yes, no) in cases {
+        let archive = release(&[(
+            "rules/test.yml".into(),
+            format!(
+                "id: test\ntitle: test\nlevel: high\nlogsource: {logsource}\ndetection:\n  selection: {selection}\n  condition: selection\n"
+            ),
+        )]);
+        let conversion = convert_sigma_hq(&archive, None, &Blocklist::default()).unwrap();
+        assert_eq!(conversion.rules.len(), 1, "{selection}");
+        let (rules, summary) = rulec::endpoint::convert(
+            rulec::Source::SigmaHq,
+            &conversion.summary.source_version,
+            &conversion.rules,
+        )
+        .unwrap();
+        assert_eq!(rules.len(), 1, "{summary:?}");
+        let pack = EndpointRulePack {
+            format: 1,
+            sources: vec![],
+            rules,
+        };
+        pack.validate().unwrap();
+        let engine = Engine::compile(pack).unwrap();
+        let compiled = compile(conversion.rules).unwrap();
+        let mut matcher = compiled.matcher();
+        for (event, expected) in [(yes, true), (no, false)] {
+            let fields = catalog_fields(event.kind())
+                .unwrap()
+                .iter()
+                .map(|field| {
+                    (
+                        field.to_string(),
+                        event
+                            .field(field)
+                            .iter()
+                            .map(|v| {
+                                let bytes = v.as_bytes().into_owned();
+                                EndpointValue {
+                                    original_len: bytes.len(),
+                                    data: Data::Bytes(bytes),
+                                }
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            let endpoint = engine.evaluate(&View { kind, fields }, None).unwrap();
+            let hog = matcher.matches(event.as_ref(), &[]).unwrap();
+            assert_eq!(!hog.is_empty(), expected, "{selection}");
+            assert_eq!(hog.len(), endpoint.len(), "{selection}");
+            for hit in hog {
+                let matched = endpoint.first().unwrap();
+                assert!(
+                    hit.fields()
+                        .iter()
+                        .all(|f| matched.matched_fields.iter().any(|ef| ef == f)),
+                    "{selection}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "endpoint")]
+#[test]
+fn endpoint_ps_script_preserves_headers_for_both_kinds() {
+    let archive = release(&[("rules/script.yml".into(), "id: script\ntitle: script title\nlevel: critical\nauthor: example\nlicense: MIT\ntags: [attack.execution, attack.t1059]\nlogsource: {product: windows, category: ps_script}\ndetection:\n  selection: {ScriptBlockText|contains: 'evil'}\n  condition: selection\n".into())]);
+    let conversion = convert_sigma_hq(&archive, None, &Blocklist::default()).unwrap();
+    assert_eq!(conversion.rules.len(), 2);
+    let (rules, summary) = rulec::endpoint::convert(
+        rulec::Source::SigmaHq,
+        &conversion.summary.source_version,
+        &conversion.rules,
+    )
+    .unwrap();
+    assert_eq!(
+        rules.iter().map(|r| r.kind).collect::<Vec<_>>(),
+        [1000, 1001]
+    );
+    assert_eq!(summary.retained.values().sum::<usize>(), 2);
+    for rule in rules {
+        let original = conversion
+            .rules
+            .iter()
+            .find(|r| r.source_rule_id() == rule.header.source_rule_id)
+            .unwrap();
+        assert_eq!(rule.header.source_rule_id, "script");
+        assert_eq!(rule.header.source, "sigma_hq");
+        assert_eq!(
+            rule.header.source_version,
+            conversion.summary.source_version.version
+        );
+        assert_eq!(rule.header.title, original.title());
+        assert_eq!(rule.header.author.as_deref(), original.author());
+        assert_eq!(rule.header.license.as_deref(), original.license());
+        assert_eq!(rule.header.techniques, original.techniques());
+        assert_eq!(rule.header.tactics, original.tactics());
+        assert_eq!(
+            rule.header.severity,
+            senta_protocol::telemetry::verdict::Severity::Critical
+        );
+        let pack = senta_protocol::rule_pack::EndpointRulePack {
+            format: 1,
+            sources: vec![],
+            rules: vec![rule],
+        };
+        pack.validate().unwrap();
+        senta_protocol::rules::Engine::compile(pack).unwrap();
+    }
+}

@@ -139,3 +139,8 @@ terms or conditions.
 [apache-license]: http://www.apache.org/licenses/LICENSE-2.0
 [homebrew]: https://brew.sh
 [vectorscan-rs]: https://crates.io/crates/vectorscan-rs
+
+## Endpoint feature
+
+Enable `endpoint` to translate converted SigmaHQ rules into senta-protocol
+endpoint rules and rejection summaries. See [the endpoint target](docs/endpoint.md).

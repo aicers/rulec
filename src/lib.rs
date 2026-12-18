@@ -656,6 +656,14 @@
 //! `Bytes` unchanged; auditd uses record order and stored order within each
 //! record. `record_type` gives one value per auditd record, in record order.
 //!
+//! # Endpoint target
+//!
+//! The optional `endpoint` feature translates the same converted SigmaHQ rules
+//! used by Hog into senta-protocol endpoint rules and serializable rejection
+//! summaries. See the [endpoint target documentation](https://github.com/aicers/rulec/blob/main/docs/endpoint.md)
+//! for input/output, kind numbers, semantics, rejection priority, the PCRE mapping
+//! table and right-context assertions. It performs no network access.
+//!
 //! [sigma]: https://github.com/SigmaHQ/sigma-specification/tree/v2.1.0
 
 mod agentic_attack;
@@ -670,6 +678,9 @@ mod condition;
 mod convert;
 mod derived;
 mod detection;
+#[cfg(feature = "endpoint")]
+#[doc = include_str!("../docs/endpoint.md")]
+pub mod endpoint;
 mod et_open;
 mod event;
 mod expr;

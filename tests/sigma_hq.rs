@@ -1668,3 +1668,35 @@ fn duplicate_sigma_ids_are_accounted_for_by_source_file() {
         }
     }
 }
+
+#[cfg(feature = "endpoint")]
+#[test]
+fn endpoint_powershell_script_preserves_two_kinds_and_metadata() {
+    let text = format!(
+        "{}level: high\nauthor: Example\nlicense: Apache-2.0\ntags: [attack.t1059.001, attack.execution]\n",
+        simple(
+            "ps",
+            "{product: windows, category: ps_script}",
+            "{ScriptBlockText|contains: evil}",
+            "selection"
+        )
+    );
+    let c = convert_one(&text);
+    assert_eq!(c.rules.len(), 2);
+    let (rules, summary) =
+        rulec::endpoint::convert(Source::SigmaHq, &c.summary.source_version, &c.rules).unwrap();
+    assert_eq!(
+        rules.iter().map(|r| r.kind).collect::<Vec<_>>(),
+        [1000, 1001]
+    );
+    for r in rules {
+        assert_eq!(r.header.source_rule_id, "ps");
+        assert_eq!(r.header.source_version, c.summary.source_version.version);
+        assert_eq!(r.header.author.as_deref(), Some("Example"));
+        assert_eq!(r.header.license.as_deref(), Some("DRL-1.1"));
+        assert_eq!(r.header.techniques, ["T1059.001"]);
+        assert_eq!(r.header.tactics, ["TA0002"]);
+    }
+    assert_eq!(summary.retained.values().sum::<usize>(), 2);
+    assert!(summary.dropped.is_empty());
+}
