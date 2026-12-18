@@ -258,13 +258,21 @@ fn translate(
     if let Some(error) = error {
         return Err(error);
     }
+    let mut condition_count = 0;
+    let mut oversized_value = false;
+    let mut oversized_regex = false;
+    for predicate in selections.values().flatten().flatten() {
+        condition_count += 1;
+        for value in &predicate.values {
+            if let Value::Text(text) = value {
+                oversized_value |= text.len() > MAX_VALUE_BYTES;
+                oversized_regex |= predicate.op == Op::Regex && text.len() > MAX_REGEX_BYTES;
+            }
+        }
+    }
     // Explicit construct and regex errors retain priority over size limits, but
     // oversized translated values are rejected before Hog's database check.
-    if selections.values().flatten().flatten().any(|p| {
-        p.values
-            .iter()
-            .any(|v| matches!(v, Value::Text(text) if text.len() > MAX_VALUE_BYTES))
-    }) {
+    if oversized_value {
         return Err(Reason::TooLarge);
     }
     // Use Hog's complete per-rule pattern database, including wildcard patterns.
@@ -273,12 +281,8 @@ fn translate(
     {
         return Err(Reason::Regex);
     }
-    if selections.values().flatten().flatten().any(|p| {
-        p.op == Op::Regex
-            && p.values
-                .iter()
-                .any(|v| matches!(v, Value::Text(text) if text.len() > MAX_REGEX_BYTES))
-    }) || selections.values().flatten().map(Vec::len).sum::<usize>() > MAX_CONDITIONS
+    if oversized_regex
+        || condition_count > MAX_CONDITIONS
         || expression_depth(&condition) > MAX_EXPRESSION_DEPTH
     {
         return Err(Reason::TooLarge);
