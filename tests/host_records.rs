@@ -1747,3 +1747,179 @@ fn endpoint_differential_on_every_host_kind() {
         }
     }
 }
+
+#[cfg(feature = "endpoint")]
+#[test]
+fn endpoint_converted_sigma_fields_on_host_records() {
+    use std::collections::BTreeMap;
+
+    use senta_protocol::{
+        rule_pack::EndpointRulePack,
+        rules::Engine,
+        telemetry::fields::{Data, FieldValue as EndpointValue},
+    };
+
+    struct View {
+        kind: u16,
+        fields: BTreeMap<String, Vec<EndpointValue>>,
+    }
+    impl senta_protocol::telemetry::fields::Event for View {
+        fn kind(&self) -> u16 {
+            self.kind
+        }
+        fn os(&self) -> &senta_protocol::host::OsFamily {
+            &senta_protocol::host::OsFamily::Windows
+        }
+        fn values(&self, field: &str) -> &[EndpointValue] {
+            self.fields.get(field).map_or(&[], Vec::as_slice)
+        }
+        fn field_names(&self) -> Vec<&str> {
+            self.fields.keys().map(String::as_str).collect()
+        }
+    }
+    let mut wrong_image = process_create();
+    wrong_image.image = s("C:\\Windows\\notepad.exe");
+    let mut wrong_command = process_create();
+    wrong_command.command_line = s("cmd.exe /c echo hello");
+    let mut wrong_id = powershell_4104();
+    wrong_id.event_id = Some(4103);
+    type Case = (
+        &'static str,
+        &'static str,
+        u16,
+        Box<dyn Event>,
+        Box<dyn Event>,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "{product: windows, category: process_creation}",
+            "{Image|endswith: '\\cmd.exe'}",
+            1,
+            Box::new(process_create()),
+            Box::new(wrong_image),
+        ),
+        (
+            "{product: windows, category: process_creation}",
+            "{CommandLine|contains: 'whoami'}",
+            1,
+            Box::new(process_create()),
+            Box::new(wrong_command),
+        ),
+        (
+            "{product: windows, service: powershell}",
+            "{EventID: 4104}",
+            1000,
+            Box::new(powershell_4104()),
+            Box::new(wrong_id),
+        ),
+    ];
+    for (logsource, selection, kind, yes, no) in cases {
+        let archive = release(&[(
+            "rules/test.yml".into(),
+            format!(
+                "id: test\ntitle: test\nlevel: high\nlogsource: {logsource}\ndetection:\n  selection: {selection}\n  condition: selection\n"
+            ),
+        )]);
+        let conversion = convert_sigma_hq(&archive, None, &Blocklist::default()).unwrap();
+        assert_eq!(conversion.rules.len(), 1, "{selection}");
+        let (rules, summary) = rulec::endpoint::convert(
+            rulec::Source::SigmaHq,
+            &conversion.summary.source_version,
+            &conversion.rules,
+        )
+        .unwrap();
+        assert_eq!(rules.len(), 1, "{summary:?}");
+        let pack = EndpointRulePack {
+            format: 1,
+            sources: vec![],
+            rules,
+        };
+        pack.validate().unwrap();
+        let engine = Engine::compile(pack).unwrap();
+        let compiled = compile(conversion.rules).unwrap();
+        let mut matcher = compiled.matcher();
+        for (event, expected) in [(yes, true), (no, false)] {
+            let fields = catalog_fields(event.kind())
+                .unwrap()
+                .iter()
+                .map(|field| {
+                    (
+                        field.to_string(),
+                        event
+                            .field(field)
+                            .iter()
+                            .map(|v| {
+                                let bytes = v.as_bytes().into_owned();
+                                EndpointValue {
+                                    original_len: bytes.len(),
+                                    data: Data::Bytes(bytes),
+                                }
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            let endpoint = engine.evaluate(&View { kind, fields }, None).unwrap();
+            let hog = matcher.matches(event.as_ref(), &[]).unwrap();
+            assert_eq!(!hog.is_empty(), expected, "{selection}");
+            assert_eq!(hog.len(), endpoint.len(), "{selection}");
+            for hit in hog {
+                let matched = endpoint.first().unwrap();
+                assert!(
+                    hit.fields()
+                        .iter()
+                        .all(|f| matched.matched_fields.iter().any(|ef| ef == f)),
+                    "{selection}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "endpoint")]
+#[test]
+fn endpoint_ps_script_preserves_headers_for_both_kinds() {
+    let archive = release(&[("rules/script.yml".into(), "id: script\ntitle: script title\nlevel: critical\nauthor: example\nlicense: MIT\ntags: [attack.execution, attack.t1059]\nlogsource: {product: windows, category: ps_script}\ndetection:\n  selection: {ScriptBlockText|contains: 'evil'}\n  condition: selection\n".into())]);
+    let conversion = convert_sigma_hq(&archive, None, &Blocklist::default()).unwrap();
+    assert_eq!(conversion.rules.len(), 2);
+    let (rules, summary) = rulec::endpoint::convert(
+        rulec::Source::SigmaHq,
+        &conversion.summary.source_version,
+        &conversion.rules,
+    )
+    .unwrap();
+    assert_eq!(
+        rules.iter().map(|r| r.kind).collect::<Vec<_>>(),
+        [1000, 1001]
+    );
+    assert_eq!(summary.retained.values().sum::<usize>(), 2);
+    for rule in rules {
+        let original = conversion
+            .rules
+            .iter()
+            .find(|r| r.source_rule_id() == rule.header.source_rule_id)
+            .unwrap();
+        assert_eq!(rule.header.source_rule_id, "script");
+        assert_eq!(rule.header.source, "sigma_hq");
+        assert_eq!(
+            rule.header.source_version,
+            conversion.summary.source_version.version
+        );
+        assert_eq!(rule.header.title, original.title());
+        assert_eq!(rule.header.author.as_deref(), original.author());
+        assert_eq!(rule.header.license.as_deref(), original.license());
+        assert_eq!(rule.header.techniques, original.techniques());
+        assert_eq!(rule.header.tactics, original.tactics());
+        assert_eq!(
+            rule.header.severity,
+            senta_protocol::telemetry::verdict::Severity::Critical
+        );
+        let pack = senta_protocol::rule_pack::EndpointRulePack {
+            format: 1,
+            sources: vec![],
+            rules: vec![rule],
+        };
+        pack.validate().unwrap();
+        senta_protocol::rules::Engine::compile(pack).unwrap();
+    }
+}

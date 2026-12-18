@@ -451,3 +451,56 @@ fn boolean_conditions_and_repeated_field_values() {
         }
     }
 }
+
+#[test]
+fn regex_size_boundary() {
+    use senta_protocol::rule_pack::MAX_REGEX_BYTES;
+
+    // PCRE translation wraps the pattern in (?:...), adding four bytes.
+    for size in [MAX_REGEX_BYTES, MAX_REGEX_BYTES + 1] {
+        let r = rule(&format!("    image|re: '{}'", "a".repeat(size - 4)));
+        let (rules, summary) = convert(Source::SigmaHq, &version(), &[r]).unwrap();
+        if size == MAX_REGEX_BYTES {
+            assert_eq!(rules.len(), 1, "{summary:?}");
+            let pack = EndpointRulePack {
+                format: 1,
+                sources: vec![],
+                rules,
+            };
+            pack.validate().unwrap();
+            Engine::compile(pack).unwrap();
+        } else {
+            assert!(rules.is_empty());
+            assert_eq!(
+                summary.dropped.get(&Reason::TooLarge).map(Vec::len),
+                Some(1)
+            );
+        }
+    }
+}
+
+#[test]
+fn question_mark_cases_are_conservatively_rejected() {
+    for (pattern, bytes, expected) in [
+        ("??", &b"\xe3\x81"[..], true),
+        ("?", &b"\xc3\xa9"[..], true),
+        ("??", &b"\xc3\xa9"[..], false),
+    ] {
+        let r = rule(&format!("    image: '{pattern}'"));
+        let compiled = rulec::compile([r.clone()]).unwrap();
+        let mut matcher = compiled.matcher();
+        let sample = Sample {
+            fields: BTreeMap::from([(
+                "image".into(),
+                vec![FieldValue {
+                    original_len: bytes.len(),
+                    data: Data::Bytes(bytes.to_vec()),
+                }],
+            )]),
+        };
+        assert_eq!(!matcher.matches(&sample, &[]).unwrap().is_empty(), expected);
+        let (rules, summary) = convert(Source::SigmaHq, &version(), &[r]).unwrap();
+        assert!(rules.is_empty());
+        assert_eq!(summary.dropped.get(&Reason::Regex).map(Vec::len), Some(1));
+    }
+}
