@@ -1949,6 +1949,339 @@ fn endpoint_converted_sigma_fields_on_host_records() {
     }
 }
 
+/// A senta-protocol view of a host record: the record's catalog fields as
+/// the bytes the Hog matcher reads, and the OS family of its header.
+#[cfg(feature = "endpoint")]
+struct EndpointView {
+    kind: u16,
+    os: senta_protocol::host::OsFamily,
+    fields: std::collections::BTreeMap<String, Vec<senta_protocol::telemetry::fields::FieldValue>>,
+}
+
+#[cfg(feature = "endpoint")]
+impl EndpointView {
+    fn new(event: &dyn Event, kind: u16) -> Self {
+        use senta_protocol::telemetry::fields::{Data, FieldValue as EndpointValue};
+
+        let os = match event.os_family() {
+            Some(OsFamily::Linux) => senta_protocol::host::OsFamily::Linux,
+            Some(OsFamily::Windows) => senta_protocol::host::OsFamily::Windows,
+            other => panic!("host record without a Windows or Linux header: {other:?}"),
+        };
+        let fields = catalog_fields(event.kind())
+            .unwrap()
+            .iter()
+            .map(|field| {
+                (
+                    field.to_string(),
+                    event
+                        .field(field)
+                        .iter()
+                        .map(|v| {
+                            let bytes = v.as_bytes().into_owned();
+                            EndpointValue {
+                                original_len: bytes.len(),
+                                data: Data::Bytes(bytes),
+                            }
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        Self { kind, os, fields }
+    }
+}
+
+#[cfg(feature = "endpoint")]
+impl senta_protocol::telemetry::fields::Event for EndpointView {
+    fn kind(&self) -> u16 {
+        self.kind
+    }
+    fn os(&self) -> &senta_protocol::host::OsFamily {
+        &self.os
+    }
+    fn values(&self, field: &str) -> &[senta_protocol::telemetry::fields::FieldValue] {
+        self.fields.get(field).map_or(&[], Vec::as_slice)
+    }
+    fn field_names(&self) -> Vec<&str> {
+        self.fields.keys().map(String::as_str).collect()
+    }
+}
+
+/// Converts one SigmaHQ rule given as its logsource and detection body.
+#[cfg(feature = "endpoint")]
+fn endpoint_sigma_rule(logsource: &str, detection: &str) -> Conversion {
+    let archive = release(&[(
+        "rules/test.yml".into(),
+        format!(
+            "id: test\ntitle: test\nlevel: high\nlogsource: {logsource}\ndetection:\n{detection}"
+        ),
+    )]);
+    let conversion = convert_sigma_hq(&archive, None, &Blocklist::default()).unwrap();
+    assert_eq!(conversion.rules.len(), 1, "{detection}");
+    conversion
+}
+
+/// Converts a SigmaHQ rule for the endpoint, requires it retained, and
+/// evaluates every record with both the Hog matcher and the evaluator.
+/// Returns the converted rule's predicates.
+#[cfg(feature = "endpoint")]
+fn endpoint_differential(
+    logsource: &str,
+    detection: &str,
+    kind: u16,
+    records: &[(&dyn Event, bool)],
+) -> Vec<senta_protocol::rule_pack::Predicate> {
+    use senta_protocol::{rule_pack::EndpointRulePack, rules::Engine};
+
+    // A case proves nothing unless both outcomes occur on host records.
+    assert!(records.iter().any(|(_, want)| *want), "{detection}");
+    assert!(records.iter().any(|(_, want)| !*want), "{detection}");
+    let conversion = endpoint_sigma_rule(logsource, detection);
+    let (rules, summary) = rulec::endpoint::convert(
+        rulec::Source::SigmaHq,
+        &conversion.summary.source_version,
+        &conversion.rules,
+    )
+    .unwrap();
+    assert_eq!(rules.len(), 1, "{detection}: {summary:?}");
+    assert_eq!(rules[0].kind, kind, "{detection}");
+    let predicates = rules[0]
+        .detection
+        .selections
+        .values()
+        .flatten()
+        .flatten()
+        .cloned()
+        .collect();
+    let pack = EndpointRulePack {
+        format: 1,
+        sources: vec![],
+        rules,
+    };
+    pack.validate().unwrap();
+    let engine = Engine::compile(pack).unwrap();
+    let compiled = compile(conversion.rules).unwrap();
+    assert!(compiled.stats().excluded().is_empty(), "{detection}");
+    let mut matcher = compiled.matcher();
+    for (index, (event, want)) in records.iter().enumerate() {
+        let view = EndpointView::new(*event, kind);
+        let hog = matcher.matches(*event, &[]).unwrap();
+        let endpoint = engine.evaluate(&view, None).unwrap();
+        assert_eq!(!hog.is_empty(), *want, "Hog {detection} record {index}");
+        assert_eq!(
+            !endpoint.is_empty(),
+            *want,
+            "endpoint {detection} record {index}"
+        );
+        assert_eq!(hog.len(), endpoint.len(), "{detection}");
+        for hit in hog {
+            let matched = endpoint.first().unwrap();
+            for field in hit.fields() {
+                assert!(
+                    matched.matched_fields.iter().any(|f| f == field),
+                    "{detection}: {field} not among {:?}",
+                    matched.matched_fields
+                );
+            }
+        }
+    }
+    predicates
+}
+
+#[cfg(feature = "endpoint")]
+#[test]
+fn endpoint_case_wildcard_cidr_and_never_on_host_records() {
+    use senta_protocol::rule_pack::{Case, Op, Value};
+
+    const PROCESS: &str = "{product: windows, category: process_creation}";
+    const CONNECTION: &str = "{product: linux, category: network_connection}";
+    let image = |image: &str| {
+        let mut event = process_create();
+        event.image = s(image);
+        event
+    };
+    let destination = |ip: &str| {
+        let mut event = network_connection();
+        event.destination_ip = ip.parse().unwrap();
+        event.destination_is_ipv6 = event.destination_ip.is_ipv6();
+        event
+    };
+    let source = |ip: &str| {
+        let mut event = network_connection();
+        event.source_ip = ip.parse().unwrap();
+        event.source_is_ipv6 = event.source_ip.is_ipv6();
+        event
+    };
+    let selection = |body: &str| format!("  selection: {body}\n  condition: selection\n");
+    let only = |mut predicates: Vec<senta_protocol::rule_pack::Predicate>| {
+        assert_eq!(predicates.len(), 1, "{predicates:?}");
+        predicates.pop().unwrap()
+    };
+
+    // Default ASCII-only case-insensitivity, and the literal operations.
+    for (body, op, yes, no) in [
+        (
+            r"{Image: 'c:\windows\system32\CMD.EXE'}",
+            Op::Equals,
+            r"C:\Windows\System32\cmd.exe",
+            r"C:\Windows\System32\cmd.exe.bak",
+        ),
+        ("{Image: 'evil.exe'}", Op::Equals, "EvIl.ExE", "evil.exe "),
+        (
+            "{Image|contains: 'evil'}",
+            Op::Contains,
+            r"C:\Temp\EVIL.exe",
+            r"C:\Temp\evi.exe",
+        ),
+        (
+            "{Image|contains: 'Temp\\EVIL'}",
+            Op::Contains,
+            r"C:\tEMP\evil.exe",
+            r"C:\Temp\x\evil.exe",
+        ),
+        (
+            r"{Image|startswith: 'c:\users'}",
+            Op::Startswith,
+            r"C:\Users\alice\evil.exe",
+            r"D:\C:\Users\alice\evil.exe",
+        ),
+        (
+            "{Image|startswith: 'EVIL'}",
+            Op::Startswith,
+            "evil\n.exe",
+            "\nevil.exe",
+        ),
+        // A non-ASCII letter matches only itself: its other case differs.
+        ("{Image: 'é.exe'}", Op::Equals, "é.exe", "É.exe"),
+        ("{Image: 'É.EXE'}", Op::Equals, "É.exe", "é.exe"),
+        (
+            "{Image|contains: 'café'}",
+            Op::Contains,
+            r"C:\CAFé\x",
+            r"C:\CAFÉ\x",
+        ),
+        ("{Image|startswith: 'é'}", Op::Startswith, "é.exe", "É.exe"),
+    ] {
+        let detection = selection(body);
+        let records: [(&dyn Event, bool); 2] = [(&image(yes), true), (&image(no), false)];
+        let predicate = only(endpoint_differential(PROCESS, &detection, 1, &records));
+        assert_eq!(predicate.op, op, "{body}");
+        assert_eq!(predicate.case, Case::Insensitive, "{body}");
+    }
+    // The unmodified fixture matches a rule differing only in letter case.
+    let mut other = process_create();
+    other.command_line = s("cmd.exe /c echo hello");
+    endpoint_differential(
+        PROCESS,
+        &selection("{CommandLine|contains: 'WHOAMI /ALL'}"),
+        1,
+        &[(&process_create(), true), (&other, false)],
+    );
+
+    // Open-ended and multi-`*` wildcards, where `*` crosses newlines.
+    for (value, op, right_context, yes, no) in [
+        ("evil*", Op::Startswith, None, "EVIL\n\n.exe", "x\nevil"),
+        ("*evil*", Op::Contains, None, "a\nEvil\nb", "evi\nl"),
+        ("*evil", Op::Endswith, None, "a\nb\nevIL", "evil\n"),
+        (
+            "*ev*il*",
+            Op::Regex,
+            Some(false),
+            "x\nEV\n\nil\ny",
+            "il\nev",
+        ),
+        ("ev*il*", Op::Regex, Some(false), "ev\nIL\n", "\nev\nil"),
+        ("*ev*il", Op::Regex, Some(true), "\nEv\nil", "ev\nil\n"),
+        ("ev*il", Op::Regex, Some(true), "eV\n\nIl", "ev\nil\n"),
+        (
+            "*e*v*i*l*",
+            Op::Regex,
+            Some(false),
+            "\ne\nv\ni\nl\n",
+            "\nl\ni\nv\ne",
+        ),
+    ] {
+        let detection = selection(&format!("{{Image: '{value}'}}"));
+        let records: [(&dyn Event, bool); 3] = [
+            (&image(yes), true),
+            (&image(no), false),
+            (&image(""), false),
+        ];
+        let predicate = only(endpoint_differential(PROCESS, &detection, 1, &records));
+        assert_eq!(predicate.op, op, "{value}");
+        assert_eq!(predicate.right_context, right_context, "{value}");
+        assert_eq!(predicate.case, Case::Insensitive, "{value}");
+    }
+    // A cased wildcard keeps its case on the regex path too.
+    let predicate = only(endpoint_differential(
+        PROCESS,
+        &selection("{Image|cased: '*ev*il'}"),
+        1,
+        &[(&image("x\nev\nil"), true), (&image("x\nEV\nIL"), false)],
+    ));
+    assert_eq!((predicate.op, predicate.case), (Op::Regex, Case::Sensitive));
+
+    // An IPv4 range on an address-typed field, with its IPv4-mapped form.
+    let predicate = only(endpoint_differential(
+        CONNECTION,
+        &selection("{DestinationIp|cidr: '203.0.113.0/24'}"),
+        3,
+        &[
+            (&network_connection(), true),
+            (&destination("203.0.113.255"), true),
+            (&destination("::ffff:203.0.113.7"), true),
+            (&destination("203.0.114.7"), false),
+            (&destination("::ffff:203.0.114.7"), false),
+            // IPv4-compatible, not IPv4-mapped: outside both ranges.
+            (&destination("::203.0.113.7"), false),
+            (&destination("2001:db8::1"), false),
+        ],
+    ));
+    assert_eq!(predicate.op, Op::Cidr);
+    assert_eq!(
+        predicate.values,
+        [
+            Value::Text("203.0.113.0/24".into()),
+            Value::Text("::ffff:203.0.113.0/120".into()),
+        ]
+    );
+    // The same range written with host bits set, on the source address.
+    endpoint_differential(
+        CONNECTION,
+        &selection("{SourceIp|cidr: '192.0.2.77/25'}"),
+        3,
+        &[
+            (&network_connection(), true),
+            (&source("::ffff:192.0.2.10"), true),
+            (&source("192.0.2.200"), false),
+            (&source("::ffff:192.0.2.200"), false),
+        ],
+    );
+
+    // An unmapped field reads as the constant-false `!never`.
+    for detection in [
+        "  selection: {Image|endswith: '\\cmd.exe'}\n  unknown: {RulecUnknownField: 'x'}\n  condition: selection and not unknown\n",
+        "  selection:\n    - {Image|endswith: '\\cmd.exe'}\n    - {RulecUnknownField: 'x'}\n  condition: selection\n",
+        "  selection: {Image|endswith: '\\cmd.exe'}\n  unknown: {RulecUnknownField: 'x'}\n  condition: selection or unknown\n",
+        "  selection: {Image|endswith: '\\cmd.exe'}\n  unknown: {RulecUnknownField: 'x'}\n  condition: not (unknown or not selection)\n",
+    ] {
+        let predicates = endpoint_differential(
+            PROCESS,
+            detection,
+            1,
+            &[
+                (&process_create(), true),
+                (&image(r"C:\Windows\notepad.exe"), false),
+            ],
+        );
+        assert!(
+            predicates.iter().any(|p| p.op == Op::Never),
+            "{detection}: {predicates:?}"
+        );
+    }
+}
+
 #[cfg(feature = "endpoint")]
 #[test]
 fn endpoint_ps_script_preserves_headers_for_both_kinds() {
