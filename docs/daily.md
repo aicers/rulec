@@ -435,4 +435,6 @@ The daily example builds with `--features endpoint`. Each SigmaHQ source report
 includes `endpoint_summary` beside the conversion summary. Its retained counts
 by Giganto kind plus the number of entries across all rejection reasons must
 equal the number of converted input rules; the example fails on any mismatch.
+The visible daily report also includes this endpoint summary, including rejection
+identities. The conversion summary is preserved if endpoint conversion fails.
 This accounts for endpoint targeting separately from upstream conversion.

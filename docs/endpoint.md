@@ -51,7 +51,11 @@ numeric operators. IPv4 CIDR adds its IPv4-mapped IPv6 range. `neq` is retained
 only for literal equality operands with one case policy; other combinations are
 rejected as constructs, including numeric and address inequality.
 
-Wildcards become anchored byte regexes: `*` matches any bytes including newlines.
+Simple literal `*text*`, `text*` and `*text` patterns use the native `contains`,
+`startswith` and `endswith` operations. Other wildcards become byte regexes:
+`*` matches any bytes including newlines. Leading and trailing `*` omit the
+corresponding start and end anchors; only a retained end anchor needs
+`right_context`.
 Patterns containing `?` are rejected as `endpoint_regex`: its fallback to one
 byte at an invalid UTF-8 position cannot be expressed by the available regex
 engine without lookahead. Approximating it would change Hog's result.
@@ -63,6 +67,11 @@ engine without lookahead. Approximating it would change Hog's result.
 | `$` without `m` | `(?:\n?\z)` |
 | `\Z` | `(?:\n?\z)` |
 | `\Q…\E` | Escaped literal bytes |
+| Non-ASCII literals, also in `\Q…\E` | UTF-8 byte `\xNN` escapes |
+| `\x{HH}` | Single byte `\xHH`; values above FF rejected |
+| `\<`, `\>` and escaped punctuation | Literal bytes |
+| `\b{…}`, `\B{…}`, class set operations | Rejected |
+| Initial `]` in a class (also after `^`) | Literal `\x5d` |
 | Octal `\0nn`, `\nnn`, `\o{…}` | Byte `\xNN` escape |
 | Modifier `i`, `m`, `s` | Scoped flags with ASCII case handling |
 | `.`, `\w`, `\d`, `\s`, `\b`, byte classes | Byte mode, Unicode disabled |
@@ -74,8 +83,9 @@ The consuming replacements for non-multiline `$` and `\Z` are accepted only
 at the end of the entire expression (possibly inside closing groups). A suffix
 could observe their consumption of a final newline, so such patterns are rejected.
 
-Patterns must also compile under Hog's vectorscan settings; patterns Hog
-excludes (including some regexes that can match empty input) are rejected as
+Each rule's complete pattern database must also compile under Hog's vectorscan
+settings; patterns Hog excludes (including some regexes that can match empty
+input) are rejected as
 `endpoint_regex`. Translated patterns compile with the evaluator's 32 MiB size
 and 16 MiB DFA limits.
 `right_context` is true for `$`, `\z`, `\Z`, `\b`, `\B` and wildcard end anchors.

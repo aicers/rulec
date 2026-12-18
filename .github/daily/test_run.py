@@ -94,6 +94,18 @@ class DailyTests(unittest.TestCase):
         new["indicator_error"] = "malformed CSV"
         self.assertEqual(run.delta([new], [old])["sources"][0]["indicators"]["error"], "malformed CSV")
 
+    def test_endpoint_summary_is_visible(self):
+        item = report("sigma_hq")
+        item["endpoint_summary"] = {"retained": {"process_create": 1}, "dropped": {"endpoint_regex": [{"source_rule_id": "rejected", "kind": "process_create"}]}}
+        with tempfile.TemporaryDirectory() as name:
+            output = Path(name)
+            run.save(output / "conversion.json", [item])
+            run.save(output / "differential.json", {"status": "completed", "errors": []})
+            self.assertFalse(run.finish(output))
+            summary = (output / "summary.md").read_text()
+            for expected in ["단말 요약", "process_create", "endpoint_regex", "rejected"]:
+                self.assertIn(expected, summary)
+
     def test_agentic_summary_provenance_counts_failure_and_comparison_error(self):
         item = report("agentic_attack_detections")
         item["source_commit"] = "c" * 40

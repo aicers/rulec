@@ -130,6 +130,8 @@ pub fn convert(
                     sources: vec![],
                     rules: vec![endpoint.clone()],
                 };
+                // Individual regex validation cannot detect the combined RegexSet
+                // resource limit. Fail closed if this one-rule pack exceeds it.
                 if senta_protocol::rules::Engine::compile(pack).is_err() {
                     summary
                         .dropped
@@ -260,6 +262,12 @@ fn translate(
     {
         return Err(Reason::TooLarge);
     }
+    // Use Hog's complete per-rule pattern database, including wildcard patterns.
+    if crate::compile([rule.clone()])
+        .map_or(true, |compiled| !compiled.stats().excluded().is_empty())
+    {
+        return Err(Reason::Regex);
+    }
     Ok(EndpointRule {
         header: RuleHeader {
             source: rule.source().as_str().into(),
@@ -379,13 +387,15 @@ fn pattern(p: &StrPattern) -> Result<(String, bool), Reason> {
             _ => {}
         }
     }
-    // A deterministic UTF-8 fallback needs lookahead, unavailable in regex::bytes.
-    // Reject '?' rather than approximating its behavior on malformed UTF-8.
-    if p.pieces.contains(&Piece::AnyChar) {
-        return Err(Reason::Regex);
-    }
-    let mut out = String::from(r"\A");
-    for piece in &p.pieces {
+    let start = usize::from(p.pieces.first() == Some(&Piece::AnyStr));
+    let end = p.pieces.len() - usize::from(p.pieces.last() == Some(&Piece::AnyStr));
+    let right_context = end == p.pieces.len();
+    let mut out = if start == 0 {
+        String::from(r"\A")
+    } else {
+        String::new()
+    };
+    for piece in p.pieces.get(start..end).unwrap_or_default() {
         match piece {
             Piece::Lit(b) => out.push_str(&regex::escape(&text(b)?)),
             Piece::AnyStr => out.push_str("(?s:.*)"),
@@ -398,11 +408,14 @@ fn pattern(p: &StrPattern) -> Result<(String, bool), Reason> {
                 out.push_str(&choices.join("|"));
                 out.push(')');
             }
+            // Deterministic UTF-8 fallback needs unavailable lookahead.
             Piece::AnyChar => return Err(Reason::Regex),
         }
     }
-    out.push_str(r"\z");
-    Ok((out, true))
+    if right_context {
+        out.push_str(r"\z");
+    }
+    Ok((out, right_context))
 }
 
 fn predicate(field: &str, test: &Test) -> Result<Predicate, Reason> {
@@ -417,23 +430,23 @@ fn predicate(field: &str, test: &Test) -> Result<Predicate, Reason> {
         right_context: None,
     };
     match test {
-        Test::Str(s) if matches!(s.pieces.as_slice(), [Piece::Lit(_)]) => {
-            let Some(Piece::Lit(bytes)) = s.pieces.first() else {
-                return Err(Reason::Construct);
-            };
-            p.op = Op::Equals;
-            p.values.push(Value::Text(text(bytes)?));
-            p.case = if s.cased {
-                Case::Sensitive
-            } else {
-                Case::Insensitive
-            };
-        }
         Test::Str(s) => {
-            let (re, rc) = pattern(s)?;
-            p.op = Op::Regex;
-            p.values.push(Value::Text(re));
-            p.right_context = Some(rc);
+            let literal = match s.pieces.as_slice() {
+                [Piece::Lit(bytes)] => Some((Op::Equals, bytes)),
+                [Piece::AnyStr, Piece::Lit(bytes), Piece::AnyStr] => Some((Op::Contains, bytes)),
+                [Piece::Lit(bytes), Piece::AnyStr] => Some((Op::Startswith, bytes)),
+                [Piece::AnyStr, Piece::Lit(bytes)] => Some((Op::Endswith, bytes)),
+                _ => None,
+            };
+            if let Some((op, bytes)) = literal {
+                p.op = op;
+                p.values.push(Value::Text(text(bytes)?));
+            } else {
+                let (re, rc) = pattern(s)?;
+                p.op = Op::Regex;
+                p.values.push(Value::Text(re));
+                p.right_context = Some(rc);
+            }
             p.case = if s.cased {
                 Case::Sensitive
             } else {
@@ -581,9 +594,14 @@ fn predicate(field: &str, test: &Test) -> Result<Predicate, Reason> {
     Ok(p)
 }
 
+// Spell every byte separately so quantifiers bind to the final byte, as in Hog.
+fn literal_bytes(literal: &str) -> String {
+    literal.bytes().map(|b| format!(r"\x{b:02x}")).collect()
+}
+
 fn pcre(r: &RegexPattern) -> Result<(String, bool), Reason> {
-    // Hog excludes patterns vectorscan cannot compile, including patterns that
-    // match empty input. Accepting them only on the endpoint changes rule hits.
+    // Check individual patterns before size errors to preserve reason priority.
+    // translate also checks Hog's complete per-rule database before retention.
     let (original, flags) = crate::compile::regex_expression(r);
     vectorscan_rs::BlockDatabase::new(vec![vectorscan_rs::Pattern::new(original, flags, None)])
         .map_err(|_| Reason::Regex)?;
@@ -606,6 +624,15 @@ fn pcre(r: &RegexPattern) -> Result<(String, bool), Reason> {
             '[' if !class => {
                 class = true;
                 out.push(c);
+                // PCRE treats an initial ']' (also after '^') as a literal.
+                if chars.get(i) == Some(&'^') {
+                    out.push('^');
+                    i += 1;
+                }
+                if chars.get(i) == Some(&']') {
+                    out.push_str(r"\x5d");
+                    i += 1;
+                }
             }
             '&' | '~' | '-' if class && chars.get(i) == Some(&c) => return Err(Reason::Regex),
             ']' if class => {
@@ -680,7 +707,7 @@ fn pcre(r: &RegexPattern) -> Result<(String, bool), Reason> {
                             lit.push(q);
                             i += 1;
                         }
-                        out.push_str(&regex::escape(&lit));
+                        out.push_str(&literal_bytes(&lit));
                     }
                     'Z' if !class => {
                         if !chars
@@ -691,6 +718,9 @@ fn pcre(r: &RegexPattern) -> Result<(String, bool), Reason> {
                         }
                         out.push_str(r"(?:\n?\z)");
                         rc = true;
+                    }
+                    'b' | 'B' if !class && chars.get(i) == Some(&'{') => {
+                        return Err(Reason::Regex);
                     }
                     'z' | 'b' | 'B' if !class => {
                         out.push('\\');
@@ -733,17 +763,31 @@ fn pcre(r: &RegexPattern) -> Result<(String, bool), Reason> {
                         let n = u8::from_str_radix(&oct, 8).map_err(|_| Reason::Regex)?;
                         out.push_str(&format!(r"\x{n:02x}"));
                     }
+                    'x' if chars.get(i) == Some(&'{') => {
+                        i += 1;
+                        let mut hex = String::new();
+                        while let Some(c) = chars.get(i).filter(|c| c.is_ascii_hexdigit()) {
+                            hex.push(*c);
+                            i += 1;
+                        }
+                        if chars.get(i) != Some(&'}') {
+                            return Err(Reason::Regex);
+                        }
+                        i += 1;
+                        let n = u8::from_str_radix(&hex, 16).map_err(|_| Reason::Regex)?;
+                        out.push_str(&format!(r"\x{n:02x}"));
+                    }
                     'A' | 'd' | 'D' | 'w' | 'W' | 's' | 'S' | 'n' | 'r' | 't' | 'f' | 'a' | 'x' => {
                         out.push('\\');
                         out.push(e);
                     }
                     e if !e.is_alphanumeric() => {
-                        out.push('\\');
-                        out.push(e);
+                        out.push_str(&literal_bytes(&e.to_string()));
                     }
                     _ => return Err(Reason::Regex),
                 }
             }
+            c if !c.is_ascii() => out.push_str(&literal_bytes(&c.to_string())),
             _ => out.push(c),
         }
     }

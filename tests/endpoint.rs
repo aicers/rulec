@@ -155,6 +155,10 @@ fn modifiers_and_values() {
 fn pcre_mapping() {
     for (pattern, yes, no) in [
         (r"foo$", "abcfoo\n", "foo\nx"),
+        (r"a\>", "a>", "a"),
+        (r"\<a", "<a", "a"),
+        (r"x[]a]y", "x]y", "xby"),
+        (r"x[^]a]y", "xby", "x]y"),
         (r"(?m:^foo$)", "x\nfoo\nx", "xfoo"),
         (r"(?i)evil", "EVIL", "good"),
         (r"(?s:a.b)", "a\nb", "ab"),
@@ -175,9 +179,62 @@ fn pcre_mapping() {
     }
 }
 #[test]
+fn pcre_byte_literals() {
+    for pattern in ["xé+y", r"x\Qé\E+y"] {
+        differential(
+            &format!("    image|re: '{pattern}'"),
+            &[(b"x\xc3\xa9\xa9y", true), (b"x\xc3\xa9\xc3\xa9y", false)],
+        );
+    }
+    differential(
+        r"    image|re: 'x\x{e9}y'",
+        &[(b"x\xe9y", true), ("xéy".as_bytes(), false)],
+    );
+    differential(
+        "    image|re: 'x[é]y'",
+        &[(b"x\xa9y", true), ("xéy".as_bytes(), false)],
+    );
+}
+
+#[test]
+fn wildcard_anchors_and_native_operations() {
+    use senta_protocol::rule_pack::Op;
+    for (value, op, rc) in [
+        ("*evil*", Op::Contains, None),
+        ("evil*", Op::Startswith, None),
+        ("*evil", Op::Endswith, None),
+        ("*ev*il*", Op::Regex, Some(false)),
+        ("ev*il*", Op::Regex, Some(false)),
+        ("*ev*il", Op::Regex, Some(true)),
+        ("ev*il", Op::Regex, Some(true)),
+    ] {
+        let selection = format!("    image: '{value}'");
+        differential(&selection, &[(b"evil", true), (b"good", false)]);
+        let (rules, _) = convert(Source::SigmaHq, &version(), &[rule(&selection)]).unwrap();
+        let predicate = rules[0]
+            .detection
+            .selections
+            .values()
+            .flatten()
+            .flatten()
+            .next()
+            .unwrap();
+        assert_eq!(predicate.op, op);
+        assert_eq!(predicate.right_context, rc);
+    }
+}
+
+#[test]
 fn rejection_and_accounting() {
     for (selection, why) in [
         ("    image|re: '(?=a)'", Reason::Regex),
+        (r"    image|re: 'a\b{start}'", Reason::Regex),
+        (r"    image|re: 'a\b{end}'", Reason::Regex),
+        (r"    image|re: 'x[]&&a]y'", Reason::Regex),
+        (r"    image|re: 'x[^]&&a]y'", Reason::Regex),
+        (r"    image|re: 'x[]--a]y'", Reason::Regex),
+        (r"    image|re: 'x[]~~a]y'", Reason::Regex),
+        (r"    image|re: 'x\x{100}y'", Reason::Regex),
         ("    image|re: 'foo$\\n'", Reason::Regex),
         ("    image|re: 'foo\\Z\\n'", Reason::Regex),
         ("    image: '??'", Reason::Regex),
@@ -361,9 +418,19 @@ fn source_kind_and_size_boundaries() {
             &[rule(&format!("    image: '{}'", "a".repeat(n)))],
         )
         .unwrap();
-        assert_eq!(rules.len(), usize::from(n == 4096), "{summary:?}");
+        assert!(rules.is_empty(), "{summary:?}");
+        let why = if n == 4096 {
+            Reason::Regex
+        } else {
+            Reason::TooLarge
+        };
+        assert_eq!(summary.dropped.get(&why).map(Vec::len), Some(1));
+        if n == 4096 {
+            let hog = rulec::compile([rule(&format!("    image: '{}'", "a".repeat(n)))]).unwrap();
+            assert_eq!(hog.stats().excluded().len(), 1);
+        }
     }
-    let (rules, _) = convert(Source::SigmaHq, &version(), &[rule("    image: 'a*'")]).unwrap();
+    let (rules, _) = convert(Source::SigmaHq, &version(), &[rule("    image: 'a*b'")]).unwrap();
     assert_eq!(
         rules[0]
             .detection

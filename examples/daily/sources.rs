@@ -383,6 +383,8 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
                     }
                     _ => return Err("unknown source".into()),
                 };
+                // Keep the summary even if the independent audit fails.
+                report.summary = Some(converted.summary.clone());
                 #[cfg(feature = "endpoint")]
                 if matches!(
                     converted.summary.source,
@@ -401,8 +403,6 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
                     }
                     report.endpoint_summary = Some(summary);
                 }
-                // Keep the summary even if the independent audit fails.
-                report.summary = Some(converted.summary.clone());
                 report.accepted_ids = converted
                     .rules
                     .iter()
