@@ -31,6 +31,9 @@ struct Input {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Report {
+    #[cfg(feature = "endpoint")]
+    #[serde(default)]
+    pub endpoint_summary: Option<rulec::endpoint::Summary>,
     pub source: String,
     pub error: Option<String>,
     pub input_count: usize,
@@ -298,6 +301,8 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
     let mut reports = Vec::new();
     for item in inputs {
         let mut report = Report {
+            #[cfg(feature = "endpoint")]
+            endpoint_summary: None,
             source: item.source.clone(),
             error: item.error,
             input_count: 0,
@@ -378,6 +383,24 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
                     }
                     _ => return Err("unknown source".into()),
                 };
+                #[cfg(feature = "endpoint")]
+                if matches!(
+                    converted.summary.source,
+                    rulec::Source::SigmaHq | rulec::Source::SigmaHqEmerging
+                ) {
+                    let (_, summary) = rulec::endpoint::convert(
+                        converted.summary.source,
+                        &converted.summary.source_version,
+                        &converted.rules,
+                    )?;
+                    if summary.retained.values().sum::<usize>()
+                        + summary.dropped.values().map(Vec::len).sum::<usize>()
+                        != converted.rules.len()
+                    {
+                        return Err("endpoint accounting does not cover converted rules".into());
+                    }
+                    report.endpoint_summary = Some(summary);
+                }
                 // Keep the summary even if the independent audit fails.
                 report.summary = Some(converted.summary.clone());
                 report.accepted_ids = converted
@@ -941,6 +964,21 @@ mod tests {
             assert!(report.error.is_none(), "{:?}", report.error);
             assert_eq!(report.input_count, 1);
             assert_eq!(report.accepted_ids, vec!["daily-test"]);
+            #[cfg(feature = "endpoint")]
+            {
+                let endpoint = report.endpoint_summary.as_ref().unwrap();
+                assert_eq!(
+                    endpoint.retained.values().sum::<usize>()
+                        + endpoint.dropped.values().map(Vec::len).sum::<usize>(),
+                    report
+                        .summary
+                        .as_ref()
+                        .unwrap()
+                        .rules_by_kind
+                        .values()
+                        .sum::<usize>()
+                );
+            }
         }
         assert_eq!(
             reports

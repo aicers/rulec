@@ -1611,3 +1611,139 @@ fn converted_sigma_hq_rules_match_host_records() {
         .collect();
     assert_eq!(covered, all);
 }
+
+#[cfg(feature = "endpoint")]
+#[test]
+fn endpoint_differential_on_every_host_kind() {
+    use std::collections::BTreeMap;
+
+    use senta_protocol::{
+        rule_pack::EndpointRulePack,
+        rules::Engine,
+        telemetry::fields::{Data, FieldValue as EndpointValue},
+    };
+    struct View {
+        kind: u16,
+        os: senta_protocol::host::OsFamily,
+        fields: BTreeMap<String, Vec<EndpointValue>>,
+    }
+    impl senta_protocol::telemetry::fields::Event for View {
+        fn kind(&self) -> u16 {
+            self.kind
+        }
+        fn os(&self) -> &senta_protocol::host::OsFamily {
+            &self.os
+        }
+        fn values(&self, n: &str) -> &[EndpointValue] {
+            self.fields.get(n).map_or(&[], Vec::as_slice)
+        }
+        fn field_names(&self) -> Vec<&str> {
+            self.fields.keys().map(String::as_str).collect()
+        }
+    }
+    let version = rulec::SourceVersion {
+        version: "test".into(),
+        release_name: None,
+        order_key: rulec::OrderKey {
+            date: "2026-12-18".parse().unwrap(),
+            number: None,
+        },
+        content_digest: "test".into(),
+    };
+    let ids: BTreeMap<_, _> = sysmon_samples()
+        .into_iter()
+        .map(|(_, k, id)| (u32::from(k), u16::try_from(id).unwrap()))
+        .collect();
+    for (event, kind) in host_samples() {
+        let os = if event.os_family() == Some(&OsFamily::Linux) {
+            "linux"
+        } else {
+            "windows"
+        };
+        let columns = if kind == RawEventKind::Journald {
+            &["fields.SYSLOG_IDENTIFIER"][..]
+        } else {
+            catalog_fields(kind).unwrap()
+        };
+        let field = columns.iter().find(|f| !event.field(f).is_empty()).unwrap();
+        let fields = columns
+            .iter()
+            .map(|f| {
+                (
+                    f.to_string(),
+                    event
+                        .field(f)
+                        .iter()
+                        .map(|v| {
+                            let b = v.as_bytes().into_owned();
+                            EndpointValue {
+                                original_len: b.len(),
+                                data: Data::Bytes(b),
+                            }
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        let number = ids.get(&u32::from(kind)).copied().unwrap_or(match kind {
+            RawEventKind::WindowsEventLog => 1000,
+            RawEventKind::Amsi => 1001,
+            RawEventKind::Journald => 1100,
+            RawEventKind::Auditd => 1101,
+            _ => 0,
+        });
+        let view = View {
+            kind: number,
+            os: if os == "linux" {
+                senta_protocol::host::OsFamily::Linux
+            } else {
+                senta_protocol::host::OsFamily::Windows
+            },
+            fields,
+        };
+        let kind_name = match kind {
+            RawEventKind::WindowsEventLog => "endpoint_windows_event_log".into(),
+            RawEventKind::Amsi => "endpoint_amsi".into(),
+            RawEventKind::Journald => "endpoint_journald".into(),
+            RawEventKind::Auditd => "endpoint_auditd".into(),
+            _ => {
+                let mut name = String::new();
+                for c in format!("{kind:?}").chars() {
+                    if c.is_ascii_uppercase() && !name.is_empty() {
+                        name.push('_');
+                    }
+                    name.push(c.to_ascii_lowercase());
+                }
+                name
+            }
+        };
+        for exists in [true, false] {
+            let rule=rulec::Rule::from_yaml(&format!("source: sigma_hq\nsource_rule_id: test\nmodel: SigmaSignature\ntitle: test\nseverity: high\nos: {os}\nlogsource:\n  category: {kind_name}\ndetection:\n  s:\n    {field}|exists: {exists}\n  condition: s\n")).unwrap();
+            let (rs, s) = rulec::endpoint::convert(
+                rulec::Source::SigmaHq,
+                &version,
+                std::slice::from_ref(&rule),
+            )
+            .unwrap();
+            assert_eq!(rs.len(), 1, "{kind:?}: {s:?}");
+            assert_eq!(rs[0].kind, number);
+            let engine = Engine::compile(EndpointRulePack {
+                format: 1,
+                sources: vec![],
+                rules: rs,
+            })
+            .unwrap();
+            let compiled = compile([rule]).unwrap();
+            let mut matcher = compiled.matcher();
+            let hog = matcher.matches(event.as_ref(), &[]).unwrap();
+            let endpoint = engine.evaluate(&view, None).unwrap();
+            assert_eq!(hog.len(), usize::from(exists));
+            assert_eq!(hog.len(), endpoint.len(), "{kind:?}");
+            for h in hog {
+                for f in h.fields() {
+                    assert!(endpoint[0].matched_fields.iter().any(|ef| ef == f));
+                }
+            }
+        }
+    }
+}

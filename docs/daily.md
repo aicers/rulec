@@ -428,3 +428,11 @@ apply. `cargo test` includes the example's tests via `test = true`.
 `markdownlint-cli2` checks this documentation. Remote PR run URLs and their
 actual counts belong in the PR body after the pipeline runs; they cannot
 be asserted from a local replay.
+
+## Endpoint summaries
+
+The daily example builds with `--features endpoint`. Each SigmaHQ source report
+includes `endpoint_summary` beside the conversion summary. Its retained counts
+by Giganto kind plus the number of entries across all rejection reasons must
+equal the number of converted input rules; the example fails on any mismatch.
+This accounts for endpoint targeting separately from upstream conversion.

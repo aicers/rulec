@@ -43,7 +43,7 @@ jobs:
       - name: Test workflow orchestration without network
         run: python3 -m unittest discover -s .github/daily -p 'test_*.py'
       - name: Build offline tool
-        run: cargo build --release --example daily
+        run: cargo build --release --example daily --features endpoint
       - name: Download all four sources independently
         env:
           GH_TOKEN: ${{ github.token }}
