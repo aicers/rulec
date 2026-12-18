@@ -4,6 +4,12 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1](https://github.com/aicers/rulec/compare/0.4.0...0.4.1) - 2026-12-18
+
+### Added
+
+- convert SigmaHQ rules for endpoint evaluation ([#57](https://github.com/aicers/rulec/pull/57))
+
 ## [0.4.0](https://github.com/aicers/rulec/compare/0.3.0...0.4.0) - 2026-12-17
 
 ### Added
