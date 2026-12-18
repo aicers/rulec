@@ -422,7 +422,7 @@ fn source_kind_and_size_boundaries() {
         assert!(rules.is_empty());
         assert_eq!(summary.dropped.get(&Reason::NoKind).map(Vec::len), Some(1));
     }
-    for n in [4096, 4097] {
+    for (n, reason) in [(4096, Reason::Regex), (4097, Reason::TooLarge)] {
         let (rules, summary) = convert(
             Source::SigmaHq,
             &version(),
@@ -430,8 +430,8 @@ fn source_kind_and_size_boundaries() {
         )
         .unwrap();
         assert!(rules.is_empty(), "{summary:?}");
-        // Hog rejects both long literal databases; regex outranks value size.
-        assert_eq!(summary.dropped.get(&Reason::Regex).map(Vec::len), Some(1));
+        // Both fail Hog compilation, but the oversized value is rejected first.
+        assert_eq!(summary.dropped.get(&reason).map(Vec::len), Some(1));
         let hog = rulec::compile([rule(&format!("    image: '{}'", "a".repeat(n)))]).unwrap();
         assert_eq!(hog.stats().excluded().len(), 1);
     }

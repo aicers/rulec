@@ -86,6 +86,10 @@ The consuming replacements for non-multiline `$` and `\Z` are accepted only
 at the end of the entire expression (possibly inside closing groups). A suffix
 could observe their consumption of a final newline, so such patterns are rejected.
 
+Translated values exceeding 4 KiB are rejected as `endpoint_too_large` before
+the complete Hog database check; explicit translation errors still take priority.
+Condition count, expression depth and regex size limits follow that check.
+
 Each rule's complete pattern database must also compile under Hog's vectorscan
 settings; patterns Hog excludes (including some regexes that can match empty
 input) are rejected as

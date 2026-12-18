@@ -255,18 +255,30 @@ fn translate(
     let mut errors = Vec::new();
     let condition = expression(&rule.detection, &mut selections, &mut errors);
     let error = errors.into_iter().min();
-    if let Some(error) = error.filter(|error| *error != Reason::TooLarge) {
+    if let Some(error) = error {
         return Err(error);
     }
-    // Check Hog before any size error, including oversized individual values.
+    // Explicit construct and regex errors retain priority over size limits, but
+    // oversized translated values are rejected before Hog's database check.
+    if selections.values().flatten().flatten().any(|p| {
+        p.values
+            .iter()
+            .any(|v| matches!(v, Value::Text(text) if text.len() > MAX_VALUE_BYTES))
+    }) {
+        return Err(Reason::TooLarge);
+    }
     // Use Hog's complete per-rule pattern database, including wildcard patterns.
     if crate::compile([rule.clone()])
         .map_or(true, |compiled| !compiled.stats().excluded().is_empty())
     {
         return Err(Reason::Regex);
     }
-    if error == Some(Reason::TooLarge)
-        || selections.values().flatten().map(Vec::len).sum::<usize>() > MAX_CONDITIONS
+    if selections.values().flatten().flatten().any(|p| {
+        p.op == Op::Regex
+            && p.values
+                .iter()
+                .any(|v| matches!(v, Value::Text(text) if text.len() > MAX_REGEX_BYTES))
+    }) || selections.values().flatten().map(Vec::len).sum::<usize>() > MAX_CONDITIONS
         || expression_depth(&condition) > MAX_EXPRESSION_DEPTH
     {
         return Err(Reason::TooLarge);
@@ -586,14 +598,6 @@ fn predicate(field: &str, test: &Test) -> Result<Predicate, Reason> {
             }
         }
     }
-    if p.values.iter().any(|value| {
-        let Value::Text(text) = value else {
-            return false;
-        };
-        text.len() > MAX_VALUE_BYTES || (p.op == Op::Regex && text.len() > MAX_REGEX_BYTES)
-    }) {
-        return Err(Reason::TooLarge);
-    }
     Ok(p)
 }
 
@@ -847,7 +851,8 @@ mod tests {
             Reason::TooLarge
         );
         // Hog rejects this empty-matching wildcard database, even though the
-        // endpoint regex itself compiles. Regex must outrank every size limit.
+        // endpoint regex itself compiles. Regex must outrank condition count
+        // and expression depth limits.
         let wildcard = Expr::Leaf(crate::expr::Leaf {
             field: "image".into(),
             test: Test::Str(StrPattern {
@@ -877,7 +882,6 @@ mod tests {
         for detection in [
             Expr::and(vec![wildcard.clone(); MAX_CONDITIONS + 1]),
             Expr::and(vec![wildcard.clone(), rule.detection.clone()]),
-            Expr::and(vec![wildcard, oversized_value]),
         ] {
             rule.detection = detection;
             assert_eq!(
@@ -885,6 +889,11 @@ mod tests {
                 Reason::Regex
             );
         }
+        rule.detection = Expr::and(vec![wildcard, oversized_value]);
+        assert_eq!(
+            translate(&rule, &version, false).unwrap_err(),
+            Reason::TooLarge
+        );
         rule.detection = Expr::and(vec![
             Expr::Leaf(crate::expr::Leaf {
                 field: "image".into(),

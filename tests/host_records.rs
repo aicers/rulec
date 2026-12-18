@@ -1790,7 +1790,7 @@ fn endpoint_converted_sigma_fields_on_host_records() {
         Box<dyn Event>,
         Box<dyn Event>,
     );
-    let cases: Vec<Case> = vec![
+    let mut cases: Vec<Case> = vec![
         (
             "{product: windows, category: process_creation}",
             "{Image|endswith: '\\cmd.exe'}",
@@ -1813,6 +1813,79 @@ fn endpoint_converted_sigma_fields_on_host_records() {
             Box::new(wrong_id),
         ),
     ];
+
+    // Exercise modifier expansion and PCRE translation through the same Sigma
+    // mapping and Giganto field adapter used by production host events.
+    for (selection, yes, no) in [
+        ("{Image|cased: 'evil.exe'}", "evil.exe", "EVIL.EXE"),
+        ("{Image|re|i: 'evil'}", "EVIL", "good"),
+        ("{Image|contains|all: ['ev', 'il']}", "evil", "ev"),
+        ("{Image|base64|contains: 'evil'}", "ZXZpbA==", "evil"),
+        ("{Image|base64offset|contains: 'evil'}", "ZXZpb", "evil"),
+        ("{Image|utf16le|contains: 'ab'}", "a\0b\0", "ab"),
+        ("{Image|utf16be|contains: 'ab'}", "\0a\0b", "ab"),
+        ("{Image|wide|contains: 'ab'}", "a\0b\0", "ab"),
+        // UTF-16's BOM is not UTF-8; Base64 makes the expanded bytes packable.
+        ("{Image|utf16|base64|contains: 'ab'}", "//5hAGIA", "YWI="),
+        ("{Image|windash: '-x'}", "/x", "+x"),
+        ("{Image|len: 4}", "evil", "evils"),
+        ("{Image|len|gt: 3}", "evil", "ev"),
+        ("{Image|len|gte: 4}", "evil", "ev"),
+        ("{Image|len|lt: 4}", "ev", "evil"),
+        ("{Image|len|lte: 3}", "ev", "evil"),
+        ("{Image|fieldref: ParentImage}", "evil", "good"),
+        ("{Image|neq: 'good'}", "evil", "good"),
+        (r"{Image: !bytes 'a\x00b'}", "a\0b", "ab"),
+        ("{Image: 42}", "+00042", "42x"),
+        ("{Image|gt: 3}", "4", "bad"),
+        ("{Image|gte: 3}", "3", "2"),
+        ("{Image|lt: 3}", "2", "3"),
+        ("{Image|lte: 3}", "3", "4"),
+        ("{Image: 'a*b'}", "a\nb", "ac"),
+        ("{Image|re: 'foo$'}", "abcfoo\n", "foo\nx"),
+        (r"{Image|re: 'foo\Z'}", "abcfoo\n", "foo\nx"),
+        (r"{Image|re: 'foo\z'}", "abcfoo", "foo\n"),
+        (r"{Image|re: '\Q[x].\E'}", "[x].", "x"),
+        (r"{Image|re: '\014'}", "\x0c", "b"),
+        (r"{Image|re: '\141'}", "a", "b"),
+        (r"{Image|re: '\o{141}'}", "a", "b"),
+        ("{Image|re|m: '^foo$'}", "x\nfoo\nx", "xfoo"),
+        ("{Image|re|s: 'a.b'}", "a\nb", "ab"),
+        ("{Image|re: 'a.b'}", "acb", "a\nb"),
+        (r"{Image|re: '\bevil\b'}", " evil ", "devil"),
+        (r"{Image|re: '\Bevil\B'}", "devils", "evil"),
+        (r"{Image|re: '[a-c]\d\s\w.'}", "b2 x!", "d2 x!"),
+    ] {
+        let record = |image: &str| {
+            let mut event = process_create();
+            event.image = s(image);
+            event.parent_image = s("evil");
+            Box::new(event) as Box<dyn Event>
+        };
+        cases.push((
+            "{product: windows, category: process_creation}",
+            selection,
+            1,
+            record(yes),
+            record(no),
+        ));
+    }
+    let mut missing_id = powershell_4104();
+    missing_id.event_id = None;
+    cases.push((
+        "{product: windows, service: powershell}",
+        "{EventID: null}",
+        1000,
+        Box::new(missing_id.clone()),
+        Box::new(powershell_4104()),
+    ));
+    cases.push((
+        "{product: windows, service: powershell}",
+        "{EventID|exists: true}",
+        1000,
+        Box::new(powershell_4104()),
+        Box::new(missing_id),
+    ));
     for (logsource, selection, kind, yes, no) in cases {
         let archive = release(&[(
             "rules/test.yml".into(),
