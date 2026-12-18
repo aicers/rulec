@@ -78,6 +78,9 @@ engine without lookahead. Approximating it would change Hog's result.
 | Backreferences, lookaround, atomic groups, possessive quantifiers | Rejected |
 | Recursion, conditionals, `\G`, `\K`, Unicode modes | Rejected |
 | Inline `i`, `m`, `s` mode changes | Preserved, including scoped changes |
+| Counted quantifiers `{n}`, `{n,}`, `{n,m}` | Preserved, ASCII digits only |
+| Other unescaped `{` outside classes, including counts with spaces | Rejected |
+| Unpaired `}` outside classes | Literal `\x7d` |
 
 The consuming replacements for non-multiline `$` and `\Z` are accepted only
 at the end of the entire expression (possibly inside closing groups). A suffix

@@ -155,6 +155,13 @@ fn modifiers_and_values() {
 fn pcre_mapping() {
     for (pattern, yes, no) in [
         (r"foo$", "abcfoo\n", "foo\nx"),
+        (r"xa{01}y", "xay", "xaay"),
+        (r"xa{1,}y", "xaaay", "xy"),
+        (r"xa{1,2}y", "xaay", "xaaay"),
+        (r"xa{2}?y", "xaay", "xay"),
+        (r"xa\{1}y", "xa{1}y", "xay"),
+        (r"x[{}]y", "x{y", "xy"),
+        (r"xa}y", "xa}y", "xay"),
         (r"a\>", "a>", "a"),
         (r"\<a", "<a", "a"),
         (r"x[]a]y", "x]y", "xby"),
@@ -228,6 +235,10 @@ fn wildcard_anchors_and_native_operations() {
 fn rejection_and_accounting() {
     for (selection, why) in [
         ("    image|re: '(?=a)'", Reason::Regex),
+        ("    image|re: 'x{ 1}y'", Reason::Regex),
+        ("    image|re: 'x{1, 2}y'", Reason::Regex),
+        ("    image|re: 'xa{1 }y'", Reason::Regex),
+        ("    image|re: 'xa{1,2 }y'", Reason::Regex),
         (r"    image|re: 'a\b{start}'", Reason::Regex),
         (r"    image|re: 'a\b{end}'", Reason::Regex),
         (r"    image|re: 'x[]&&a]y'", Reason::Regex),
@@ -318,7 +329,7 @@ fn limits_headers_order_and_priority() {
         (changed(&r, "os", serde_json::Value::Null), Reason::Os),
         (changed(&r, "os", serde_json::json!("macos")), Reason::Os),
         (
-            rule(&format!("    image: '{}'", "a".repeat(4097))),
+            rule(&format!("    image|fieldref: '{}'", "a".repeat(4097))),
             Reason::TooLarge,
         ),
         (
@@ -419,16 +430,10 @@ fn source_kind_and_size_boundaries() {
         )
         .unwrap();
         assert!(rules.is_empty(), "{summary:?}");
-        let why = if n == 4096 {
-            Reason::Regex
-        } else {
-            Reason::TooLarge
-        };
-        assert_eq!(summary.dropped.get(&why).map(Vec::len), Some(1));
-        if n == 4096 {
-            let hog = rulec::compile([rule(&format!("    image: '{}'", "a".repeat(n)))]).unwrap();
-            assert_eq!(hog.stats().excluded().len(), 1);
-        }
+        // Hog rejects both long literal databases; regex outranks value size.
+        assert_eq!(summary.dropped.get(&Reason::Regex).map(Vec::len), Some(1));
+        let hog = rulec::compile([rule(&format!("    image: '{}'", "a".repeat(n)))]).unwrap();
+        assert_eq!(hog.stats().excluded().len(), 1);
     }
     let (rules, _) = convert(Source::SigmaHq, &version(), &[rule("    image: 'a*b'")]).unwrap();
     assert_eq!(

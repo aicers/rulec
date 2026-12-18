@@ -254,19 +254,22 @@ fn translate(
     let mut selections = BTreeMap::new();
     let mut errors = Vec::new();
     let condition = expression(&rule.detection, &mut selections, &mut errors);
-    if let Some(error) = errors.into_iter().min() {
+    let error = errors.into_iter().min();
+    if let Some(error) = error.filter(|error| *error != Reason::TooLarge) {
         return Err(error);
     }
-    if selections.values().flatten().map(Vec::len).sum::<usize>() > MAX_CONDITIONS
-        || expression_depth(&condition) > MAX_EXPRESSION_DEPTH
-    {
-        return Err(Reason::TooLarge);
-    }
+    // Check Hog before any size error, including oversized individual values.
     // Use Hog's complete per-rule pattern database, including wildcard patterns.
     if crate::compile([rule.clone()])
         .map_or(true, |compiled| !compiled.stats().excluded().is_empty())
     {
         return Err(Reason::Regex);
+    }
+    if error == Some(Reason::TooLarge)
+        || selections.values().flatten().map(Vec::len).sum::<usize>() > MAX_CONDITIONS
+        || expression_depth(&condition) > MAX_EXPRESSION_DEPTH
+    {
+        return Err(Reason::TooLarge);
     }
     Ok(EndpointRule {
         header: RuleHeader {
@@ -692,6 +695,29 @@ fn pcre(r: &RegexPattern) -> Result<(String, bool), Reason> {
                 multiline = modes.pop().ok_or(Reason::Regex)?;
                 out.push(c);
             }
+            '{' if !class => {
+                // regex accepts whitespace in counts that PCRE reads literally.
+                let start = i;
+                while chars.get(i).is_some_and(char::is_ascii_digit) {
+                    i += 1;
+                }
+                if i == start {
+                    return Err(Reason::Regex);
+                }
+                if chars.get(i) == Some(&',') {
+                    i += 1;
+                    while chars.get(i).is_some_and(char::is_ascii_digit) {
+                        i += 1;
+                    }
+                }
+                if chars.get(i) != Some(&'}') {
+                    return Err(Reason::Regex);
+                }
+                out.push('{');
+                out.extend(chars.get(start..=i).ok_or(Reason::Regex)?);
+                i += 1;
+            }
+            '}' if !class => out.push_str(r"\x7d"),
             '+' if !class && out.ends_with(['*', '+', '?', '}']) => return Err(Reason::Regex),
             '\\' => {
                 let e = *chars.get(i).ok_or(Reason::Regex)?;
@@ -820,6 +846,45 @@ mod tests {
             translate(&rule, &version, false).unwrap_err(),
             Reason::TooLarge
         );
+        // Hog rejects this empty-matching wildcard database, even though the
+        // endpoint regex itself compiles. Regex must outrank every size limit.
+        let wildcard = Expr::Leaf(crate::expr::Leaf {
+            field: "image".into(),
+            test: Test::Str(StrPattern {
+                pieces: vec![Piece::AnyStr, Piece::AnyStr],
+                cased: false,
+            }),
+        });
+        assert_eq!(
+            crate::compile([{
+                let mut r = rule.clone();
+                r.detection = wildcard.clone();
+                r
+            }])
+            .unwrap()
+            .stats()
+            .excluded()
+            .len(),
+            1
+        );
+        let oversized_value = Expr::Leaf(crate::expr::Leaf {
+            field: "image".into(),
+            test: Test::Str(StrPattern {
+                pieces: vec![Piece::Lit(vec![b'a'; MAX_VALUE_BYTES + 1])],
+                cased: false,
+            }),
+        });
+        for detection in [
+            Expr::and(vec![wildcard.clone(); MAX_CONDITIONS + 1]),
+            Expr::and(vec![wildcard.clone(), rule.detection.clone()]),
+            Expr::and(vec![wildcard, oversized_value]),
+        ] {
+            rule.detection = detection;
+            assert_eq!(
+                translate(&rule, &version, false).unwrap_err(),
+                Reason::Regex
+            );
+        }
         rule.detection = Expr::and(vec![
             Expr::Leaf(crate::expr::Leaf {
                 field: "image".into(),
