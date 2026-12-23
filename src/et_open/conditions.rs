@@ -6,7 +6,7 @@ use super::{
     data::{self, Direction},
     parse::{Header, Pattern, Value},
 };
-use crate::{Cidr, HEADER_BLOCK_HEADERS, normalize_host, normalize_uri, reason};
+use crate::{Cidr, HEADER_BLOCK_HEADERS, reason};
 
 const ANY_BYTE: &str = r"[\x00-\xff]";
 
@@ -337,20 +337,12 @@ pub(super) fn build(
     Ok(or(branches))
 }
 
-fn normalized(buffer: Option<&str>, bytes: &[u8]) -> Vec<u8> {
-    match buffer {
-        Some("http.uri") => normalize_uri(bytes),
-        Some("http.host") => normalize_host(bytes),
-        _ => bytes.to_vec(),
-    }
-}
-
 pub(super) fn prefilter(patterns: &[Pattern]) -> Option<Vec<u8>> {
     let literals: Vec<_> = patterns
         .iter()
         .filter_map(|p| {
             if let Value::Content(bytes) = &p.value {
-                Some((p.fast, normalized(p.buffer.as_deref(), bytes)))
+                Some((p.fast, bytes))
             } else {
                 None
             }
@@ -360,7 +352,7 @@ pub(super) fn prefilter(patterns: &[Pattern]) -> Option<Vec<u8>> {
         .iter()
         .find(|(fast, _)| *fast)
         .or_else(|| literals.iter().max_by_key(|(_, b)| b.len()))
-        .map(|(_, bytes)| bytes.clone())
+        .map(|(_, bytes)| bytes.to_vec())
 }
 
 fn buffer_conditions(
@@ -479,7 +471,6 @@ fn chain_condition(
     if chain.len() == 1
         && let Value::Content(bytes) = &first.value
     {
-        let bytes = normalized(first.buffer.as_deref(), bytes);
         let byte_len = u64::try_from(bytes.len()).map_err(|_| error(reason::UNSUPPORTED_REGEX))?;
         let starts = first.start || (first.offset == Some(0) && first.depth == Some(byte_len));
         let plain =
@@ -493,7 +484,7 @@ fn chain_condition(
                 "|contains"
             };
             let modifier = format!("{modifier}{}", if first.nocase { "" } else { "|cased" });
-            let expr = detection.leaf(field, &modifier, &byte_value(&bytes));
+            let expr = detection.leaf(field, &modifier, &byte_value(bytes));
             return Ok(if first.negated {
                 detection.present_not(field, expr)
             } else {
@@ -528,7 +519,6 @@ fn chain_condition(
         }
         match &pattern.value {
             Value::Content(bytes) => {
-                let bytes = normalized(pattern.buffer.as_deref(), bytes);
                 let len =
                     u64::try_from(bytes.len()).map_err(|_| error(reason::UNSUPPORTED_REGEX))?;
                 let min;

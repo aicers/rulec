@@ -18,8 +18,8 @@
 //! [Host records](#host-field-catalog-and-value-forms)), keeps the catalog of
 //! their fields ([`catalog_fields`], [`field_status`], [`unknown_fields`]),
 //! and provides
-//! the normalization functions converters apply to patterns and the records
-//! to values ([`normalize_uri`], [`normalize_host`], [`decode_body`],
+//! the normalization functions the records apply to values
+//! ([`normalize_uri`], [`normalize_host`], [`decode_body`],
 //! [`join_cert_name`], [`join_header_names`], [`header_block`],
 //! [`split_ssh_banner`]). It converts ET Open bundles ([`convert_et_open`])
 //! and SigmaHQ releases and emerging threats ([`convert_sigma_hq`],
@@ -82,9 +82,16 @@
 //! example `emerging-dns.rules:42`. A missing sid is `missing_attribute`.
 //!
 //! Content literals are `!bytes`, with `cased` unless `nocase` was given,
-//! so literal `*`, `?`, and `%` never become Sigma wildcards. URI and host
-//! literals use [`normalize_uri`] and [`normalize_host`] on normalized
-//! fields; PCRE expressions remain unchanged. Relative/positional chains
+//! so literal `*`, `?`, and `%` never become Sigma wildcards. As in
+//! Suricata, only the buffer is normalized, never the rule: an `http.uri`
+//! or `http.host` literal keeps the bytes the rule gives, once its `|..|`
+//! hex and `\` escapes are read, and is looked for in `uri.normalized` or
+//! `host.normalized`, which hold the output of [`normalize_uri`] and
+//! [`normalize_host`]. So `content:"%41"` does not match a URI whose `%41`
+//! was decoded to `A`, an `http.host` literal holding a `:8080` port does
+//! not match a host whose port was dropped, and one with an uppercase
+//! letter and no `nocase` does not match the lowercased host. PCRE
+//! expressions remain unchanged too. Relative/positional chains
 //! use byte regexes with scoped case and newline flags. Unsupported regexes
 //! are dropped rather than matched with a different engine. HOME_NET stays
 //! dynamic (`addr|expand|cidr: '%home_net%'`); other network and port
