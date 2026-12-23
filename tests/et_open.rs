@@ -13,7 +13,8 @@ use giganto_client::{
 use jiff::civil::date;
 use rulec::{
     Blocklist, Cidr, Conversion, EtOpenError, Model, RuleBundle, Source, VERSION, compile,
-    content_digest, convert_et_open, read_et_open_version, reason, unknown_fields,
+    content_digest, convert_et_open, normalize_host, normalize_uri, read_et_open_version, reason,
+    unknown_fields,
 };
 use sha2::{Digest, Sha256};
 
@@ -57,6 +58,16 @@ fn matches(options: &str, field: &str, bytes: &[u8]) -> bool {
     let converted = accepted(options);
     let compiled = compile(converted.rules).unwrap();
     !matched_ids(&compiled, &TestEvent::http().bytes(field, bytes), &[]).is_empty()
+}
+
+/// Matches against the `uri.normalized` a record with this URI has.
+fn matches_uri(options: &str, uri: &str) -> bool {
+    matches(options, "uri.normalized", &normalize_uri(uri.as_bytes()))
+}
+
+/// Matches against the `host.normalized` a record with this host has.
+fn matches_host(options: &str, host: &str) -> bool {
+    matches(options, "host.normalized", &normalize_host(host.as_bytes()))
 }
 
 fn dropped(header: &str, options: &str, expected: &str) {
@@ -381,17 +392,17 @@ fn legacy_body_modifiers_attach_to_the_preceding_content() {
 
 #[test]
 fn literals_normalization_case_bytes_and_prefilter() {
-    assert!(matches(
+    assert!(!matches(
         "http.uri; content:\"%41\";",
         "uri.normalized",
         b"A"
     ));
-    assert!(!matches(
+    assert!(matches(
         "http.uri; content:\"%41\";",
         "uri.normalized",
         b"%41"
     ));
-    assert!(matches(
+    assert!(!matches(
         "http.host; content:\"Example.COM\";",
         "host.normalized",
         b"example.com"
@@ -422,16 +433,120 @@ fn literals_normalization_case_bytes_and_prefilter() {
     );
     assert_eq!(
         converted.rules[0].prefilter(),
-        Some(b"example.com".as_slice())
+        Some(b"Example.COM".as_slice())
     );
     assert_eq!(
         accepted("http.uri; content:\"%41\";").rules[0].prefilter(),
-        Some(b"A".as_slice())
+        Some(b"%41".as_slice())
+    );
+    // Without a fast pattern the longest literal wins, by its written length.
+    assert_eq!(
+        accepted("http.uri; content:\"abcd\"; content:\"=https|3a|//\";").rules[0].prefilter(),
+        Some(b"=https://".as_slice())
+    );
+    assert_eq!(
+        accepted("http.host; content:\"|3a|8080\";").rules[0].prefilter(),
+        Some(b":8080".as_slice())
     );
     assert_eq!(
         accepted("http.uri; pcre:\"/abc/\";").rules[0].prefilter(),
         None
     );
+}
+
+#[test]
+fn uri_literals_that_look_like_whole_uris_keep_their_bytes() {
+    // Each piece, and a URI it is still in after normalization. The first
+    // three are the `http.uri` pieces of sids 2013202, 2013400 and 2023136.
+    for (piece, uri) in [
+        ("&logdata=MacTryCnt:", "/a.php?x=1&logdata=MacTryCnt:3"),
+        (".html?GameID=0,Path=c:", "/a.html?GameID=0,Path=c:%5Cb"),
+        (
+            "Tring to download bundle(try:",
+            "/log?m=Tring%20to%20download%20bundle(try:1)",
+        ),
+        ("=https://", "/a.php?u=https://b/c"),
+        ("::/.", "/a::/.b"),
+        ("../../", "/a?f=../../b"),
+    ] {
+        let normalized = String::from_utf8(normalize_uri(uri.as_bytes())).unwrap();
+        let start = normalized.find(piece).unwrap();
+        let len = piece.len();
+        // The value cut to begin or end with the piece, for the anchors.
+        let from = normalized.get(start..).unwrap().as_bytes();
+        let to = normalized.get(..start + len).unwrap().as_bytes();
+        let whole = normalized.as_bytes();
+        for written in [piece.to_owned(), piece.replace(':', "|3a|")] {
+            for (options, value) in [
+                (String::new(), whole),
+                ("nocase;".to_owned(), whole),
+                ("startswith;".to_owned(), from),
+                (format!("offset:0; depth:{len};"), from),
+                ("endswith;".to_owned(), to),
+                ("isdataat:!1,relative;".to_owned(), to),
+                (format!("offset:{start};"), whole),
+                (format!("offset:{start}; depth:{len};"), whole),
+                (format!("distance:{start}; within:{len};"), whole),
+            ] {
+                let rule = format!("http.uri; content:\"{written}\"; {options}");
+                assert!(matches(&rule, "uri.normalized", value), "{rule}");
+                assert!(!matches_uri(&rule, "/index.html"), "{rule}");
+                assert!(!matches_uri(&rule, "/"), "{rule}");
+                assert_eq!(
+                    accepted(&rule).rules[0].prefilter(),
+                    Some(piece.as_bytes()),
+                    "{rule}"
+                );
+            }
+            for (options, value) in [("", whole), ("startswith;", from), ("endswith;", to)] {
+                let rule = format!("http.uri; content:!\"{written}\"; {options}");
+                assert!(!matches(&rule, "uri.normalized", value), "{rule}");
+                assert!(matches_uri(&rule, "/index.html"), "{rule}");
+            }
+            // A relative piece measures its window by the bytes as written.
+            let chain = format!(
+                "http.uri; content:\"/\"; startswith; content:\"{written}\"; distance:{}; within:{len};",
+                start - 1
+            );
+            assert!(matches(&chain, "uri.normalized", whole), "{chain}");
+            assert!(!matches_uri(&chain, "/index.html"), "{chain}");
+            let shifted = format!("/{normalized}");
+            assert!(
+                !matches(&chain, "uri.normalized", shifted.as_bytes()),
+                "{chain}"
+            );
+        }
+    }
+}
+
+#[test]
+fn normalized_uri_and_host_values_meet_unnormalized_literals() {
+    // An escape in a rule matches only an escape left in the value.
+    let escape = "http.uri; content:\"%41\";";
+    assert!(!matches_uri(escape, "/%41"));
+    assert!(matches_uri(escape, "/%2541"));
+
+    let dots = "http.uri; content:\"../\";";
+    assert!(!matches_uri(dots, "/a/../b"));
+    assert!(matches_uri(dots, "/a?f=../b"));
+
+    let port = "http.host; content:\":8080\";";
+    assert!(!matches_host(port, "example.com"));
+    assert!(!matches_host(port, "example.com:8080"));
+    let no_port = "http.host; content:!\":8080\";";
+    assert!(matches_host(no_port, "example.com:8080"));
+    assert!(!matches(no_port, "host.normalized", b"a:8080"));
+
+    assert!(matches_host(
+        "http.host; content:\"example.com\";",
+        "Example.COM:8080"
+    ));
+    let upper = "http.host; content:\"Example.COM\";";
+    assert!(!matches_host(upper, "Example.COM:8080"));
+    assert!(matches_host(
+        &format!("{upper} nocase;"),
+        "Example.COM:8080"
+    ));
 }
 
 #[test]
@@ -562,11 +677,22 @@ fn anchors_lengths_and_regex_chains() {
     assert!(!matches(chain, "uri", b"xABcd\neF"));
     assert!(!matches(chain, "uri", b"xABCd----eF"));
     assert!(!matches(chain, "uri", b"xxxxABCd-eF"));
-    assert!(matches(
-        "http.uri; content:\"%41\"; offset:0; depth:1; content:\"B\"; distance:1; within:2;",
-        "uri.normalized",
-        b"A\nB"
-    ));
+    let written =
+        "http.uri; content:\"%41\"; offset:0; depth:3; content:\"B\"; distance:1; within:2;";
+    assert!(matches(written, "uri.normalized", b"%41\nB"));
+    assert!(!matches(written, "uri.normalized", b"x%41\nB"));
+    assert!(!matches(written, "uri.normalized", b"A\nB"));
+    // A window shorter than the three written bytes cannot hold the literal.
+    for options in [
+        "http.uri; content:\"%41\"; offset:0; depth:1;",
+        "http.uri; content:\"a\"; content:\"%41\"; distance:0; within:1;",
+    ] {
+        dropped(
+            "http any any -> any any",
+            options,
+            reason::UNSUPPORTED_REGEX,
+        );
+    }
     let mixed =
         "http.uri.raw; content:\"ABC\"; pcre:\"/d.e/imsR\"; content:\"F\"; distance:0; within:1;";
     assert!(matches(mixed, "uri", b"ABCD\nEF"));
@@ -1352,7 +1478,7 @@ fn negated_request_body_does_not_match_records_without_request_data() {
 #[test]
 fn converted_rules_match_all_five_giganto_record_kinds() {
     let text = [
-        rule(90001, "http $HOME_NET any -> $EXTERNAL_NET any", "http.uri; content:\"/%41\"; http.host; content:\"Example.COM\";"),
+        rule(90001, "http $HOME_NET any -> $EXTERNAL_NET any", "http.uri; content:\"/A\"; http.host; content:\"example.com\";"),
         rule(90002, "dns any any -> any any", "dns.query; content:\"probe.example\";"),
         rule(90003, "tls any any -> any any", "flow:to_client; tls.cert_subject; content:\"CN=Subject\"; tls.cert_issuer; content:\"CN=Issuer\";"),
         rule(90004, "ssh any any -> any any", "flow:to_client; ssh.software; content:\"OpenSSH\";"),

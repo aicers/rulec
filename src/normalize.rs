@@ -41,10 +41,11 @@ use crate::bestfit;
 /// Normalizes a request URI the way Suricata 7.0.3 builds its `http.uri`
 /// buffer with the default configuration.
 ///
-/// It takes any bytes — a full request URI, or a piece of a rule's
-/// pattern that need not start with `/`, be UTF-8 or hold whole `%`
-/// escapes — and never fails. The steps, each as libhtp 0.5.46 takes them
-/// for Suricata's IDS personality:
+/// It takes a whole request URI as any bytes — it need not start with `/`,
+/// be UTF-8 or hold whole `%` escapes — and never fails. It is not for a
+/// piece of a URI, such as a rule's pattern: splitting would read the piece
+/// as a whole URI and drop part of it (`=https://` becomes `/`). The steps,
+/// each as libhtp 0.5.46 takes them for Suricata's IDS personality:
 ///
 /// 1. **Splitting** (`htp_parse_uri`). Trailing spaces are dropped. A URI
 ///    that does not start with `/` and has a `:` has a scheme up to the
