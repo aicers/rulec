@@ -4,6 +4,13 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0](https://github.com/aicers/rulec/compare/0.4.2...0.5.0) - 2026-12-24
+
+### Other
+
+- *(deps)* [**breaking**] require giganto-client 0.39.0 and its new network record format ([#69](https://github.com/aicers/rulec/pull/69))
+- compile rule sets with no rejected rules in less than half the time ([#67](https://github.com/aicers/rulec/pull/67))
+
 ## [0.4.2](https://github.com/aicers/rulec/compare/0.4.1...0.4.2) - 2026-12-23
 
 ### Fixed
