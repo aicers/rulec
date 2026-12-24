@@ -14,12 +14,13 @@ use common::rule_text_with;
 use flate2::{Compression, write::GzEncoder};
 use giganto_client::{
     RawEventKind,
-    ingest::network::{Conn, Dns, DnsRecordData, DnsResourceRecord, Http, Ssh, Tls},
+    ingest::network::{CaptureOrigin, Conn, Dns, DnsRecordData, DnsResourceRecord, Http, Ssh, Tls},
 };
 use rulec::{
-    Cidr, Event, FieldStatus, FieldValue, KindNotCataloged, ReadError, Rule, catalog_fields,
-    compile, decode_body, field_status, header_block, join_cert_name, join_header_names,
-    normalize_host, normalize_uri, reason, split_ssh_banner, unknown_fields,
+    Cidr, Event, FieldStatus, FieldValue, KindNotCataloged, ReadError, Rule,
+    catalog_field_prefixes, catalog_fields, compile, decode_body, field_status, header_block,
+    join_cert_name, join_header_names, normalize_host, normalize_uri, reason, split_ssh_banner,
+    unknown_fields,
 };
 
 const KINDS: [RawEventKind; 5] = [
@@ -40,6 +41,15 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     e.finish().unwrap()
 }
 
+/// Returns a capture origin with every column filled.
+fn origin() -> CaptureOrigin {
+    CaptureOrigin {
+        input_port: "0000:3b:00.0".to_string(),
+        channel_vlan: Some(100),
+        vlan: Some(20),
+    }
+}
+
 fn conn() -> Conn {
     Conn {
         orig_addr: v4(10, 1, 2, 3),
@@ -57,6 +67,10 @@ fn conn() -> Conn {
         resp_pkts: 12,
         orig_l2_bytes: 1500,
         resp_l2_bytes: 1_600,
+        continued: true,
+        orig_missed_bytes: 7,
+        resp_missed_bytes: 95,
+        origin: origin(),
     }
 }
 
@@ -102,6 +116,7 @@ fn dns() -> Dns {
         authorities: Vec::new(),
         additionals: Vec::new(),
         edns: None,
+        origin: origin(),
     }
 }
 
@@ -159,6 +174,8 @@ fn http() -> Http {
         accept_encoding: "gzip, deflate".to_string(),
         accept_language: "en-US".to_string(),
         pragma: "no-cache".to_string(),
+        file_sha256: vec!["a1".repeat(32), "b2".repeat(32)],
+        origin: origin(),
     }
 }
 
@@ -196,6 +213,8 @@ fn tls() -> Tls {
         issuer_org_unit_name: "Issuing".to_string(),
         issuer_common_name: "Example CA R1".to_string(),
         last_alert: 0,
+        ja4: "t13d1516h2_8daaf6152771_e5627efa2ab1".to_string(),
+        origin: origin(),
     }
 }
 
@@ -225,6 +244,7 @@ fn ssh() -> Ssh {
         hassh_server: "b12d2871a1189eff20364cf5333619ee".to_string(),
         client_shka: "ssh-ed25519".to_string(),
         server_shka: "ssh-ed25519".to_string(),
+        origin: origin(),
     }
 }
 
@@ -255,26 +275,44 @@ fn columns<T: serde::Serialize>(record: &T) -> Vec<String> {
     map.keys().cloned().collect()
 }
 
-/// Checks that each exposed column or projection is in the catalog, every name
-/// in the catalog but those in `no_value` gives a value for the filled
-/// record, and the catalog holds exactly the columns and the given
-/// derived fields.
-fn check_catalog<E: Event + serde::Serialize>(record: &E, derived: &[&str], no_value: &[&str]) {
-    let kind = record.kind();
-    let fields = catalog_fields(kind).unwrap();
-    let mut expected: BTreeSet<String> = columns(record).into_iter().collect();
-    if kind == RawEventKind::Dns {
-        for hidden in [
+/// Returns the columns of a kind's record that are not rule fields.
+///
+/// A column `giganto-client` adds fails `catalog_covers_every_column` until
+/// it is either in the catalog or named here.
+fn columns_not_exposed(kind: RawEventKind) -> &'static [&'static str] {
+    match kind {
+        RawEventKind::Conn => &[
+            "continued",
+            "orig_missed_bytes",
+            "resp_missed_bytes",
+            "origin",
+        ],
+        RawEventKind::Dns => &[
             "ad_flag",
             "cd_flag",
             "answers",
             "authorities",
             "additionals",
             "edns",
-        ] {
-            expected.remove(hidden);
-        }
-        expected.extend(["answer".to_owned(), "ttl".to_owned()]);
+            "origin",
+        ],
+        RawEventKind::Http => &["file_sha256", "origin"],
+        RawEventKind::Tls => &["ja4", "origin"],
+        RawEventKind::Ssh => &["origin"],
+        _ => panic!("{kind:?} has no network record in the catalog"),
+    }
+}
+
+/// Checks that the catalog holds exactly the record's columns, less those
+/// [`columns_not_exposed`] names, and the given derived fields, and that
+/// every name in the catalog but those in `no_value` gives a value for the
+/// filled record.
+fn check_catalog<E: Event + serde::Serialize>(record: &E, derived: &[&str], no_value: &[&str]) {
+    let kind = record.kind();
+    let fields = catalog_fields(kind).unwrap();
+    let mut expected: BTreeSet<String> = columns(record).into_iter().collect();
+    for hidden in columns_not_exposed(kind) {
+        assert!(expected.remove(*hidden), "{kind:?} has no column {hidden}");
     }
     expected.extend(derived.iter().map(ToString::to_string));
     let catalog: BTreeSet<String> = fields.iter().map(ToString::to_string).collect();
@@ -297,7 +335,7 @@ fn check_catalog<E: Event + serde::Serialize>(record: &E, derived: &[&str], no_v
 #[test]
 fn catalog_covers_every_column() {
     check_catalog(&conn(), &[], &[]);
-    check_catalog(&dns(), &[], &[]);
+    check_catalog(&dns(), &["answer", "ttl"], &[]);
     // This record is a POST, so `body.response` has no value.
     check_catalog(
         &http(),
@@ -325,6 +363,49 @@ fn catalog_covers_every_column() {
         ],
         &[],
     );
+}
+
+/// Checks that no column [`columns_not_exposed`] names, and no name of a
+/// column inside `origin`, is a field of the record.
+fn check_not_exposed<E: Event>(record: &E) {
+    let kind = record.kind();
+    for name in columns_not_exposed(kind).iter().chain(&[
+        "input_port",
+        "channel_vlan",
+        "vlan",
+        "origin.input_port",
+        "origin.channel_vlan",
+        "origin.vlan",
+    ]) {
+        assert!(record.field(name).is_empty(), "{kind:?} {name}");
+        assert_eq!(
+            field_status(kind, name),
+            FieldStatus::NotInKind,
+            "{kind:?} {name}"
+        );
+    }
+}
+
+#[test]
+fn columns_not_exposed_are_not_fields() {
+    check_not_exposed(&conn());
+    check_not_exposed(&dns());
+    check_not_exposed(&http());
+    check_not_exposed(&tls());
+    check_not_exposed(&ssh());
+}
+
+#[test]
+fn readme_conn_jsonl_line_is_a_conn_record() {
+    let line = include_str!("../README.md")
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with(r#"{"orig_addr""#))
+        .unwrap();
+    let record: Conn = serde_json::from_str(line).unwrap();
+    assert_eq!(record.field("service"), vec![b("http")]);
+    // The line shows every column, so it is what `serde_json` writes.
+    assert_eq!(serde_json::to_string(&record).unwrap(), line);
 }
 
 #[test]
@@ -356,8 +437,10 @@ fn kinds_and_catalog_answers() {
         RawEventKind::Nbns,
         RawEventKind::Ssdp,
         RawEventKind::Dhcpv6,
+        RawEventKind::Ndp,
     ] {
         assert_eq!(catalog_fields(kind), None);
+        assert!(catalog_field_prefixes(kind).is_empty());
         assert_eq!(
             field_status(kind, "orig_addr"),
             FieldStatus::KindNotCataloged

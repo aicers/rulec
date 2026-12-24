@@ -206,6 +206,20 @@ limits. A supplied empty value is distinguished from an unavailable one.
 | `orig_l2_bytes`, `resp_l2_bytes` | Empty; EVE byte counters are not layer-2 byte counts |
 <!-- markdownlint-enable MD013 -->
 
+### Columns that are not rule fields
+
+EVE has no value for the columns below, so they always hold the value that
+means unknown. They are not rule fields: no rule can use them, and they are
+never counted among the unavailable fields.
+
+| Record | Column | Value |
+| --- | --- | --- |
+| `Conn` | `continued` | `false` |
+| `Conn` | `orig_missed_bytes`, `resp_missed_bytes` | `0` |
+| `Http` | `file_sha256` | `[]`, because `filenames` is always empty |
+| `Tls` | `ja4` | `""` |
+| all five | `origin` | `input_port` `""`, `channel_vlan` and `vlan` `null` |
+
 ### Conn
 
 | Record field | Source or empty |

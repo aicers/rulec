@@ -86,6 +86,38 @@ fn dns_number(value: &str) -> Option<u16> {
     })
 }
 
+/// Inserts the columns that are not rule fields, and so not in the catalog,
+/// with the values that mean unknown: EVE has no source for them.
+fn insert_columns_without_fields(kind: RawEventKind, data: &mut serde_json::Map<String, Value>) {
+    data.insert(
+        "origin".into(),
+        json!({"input_port":"","channel_vlan":null,"vlan":null}),
+    );
+    match kind {
+        RawEventKind::Conn => {
+            data.insert("continued".into(), json!(false));
+            data.insert("orig_missed_bytes".into(), json!(0));
+            data.insert("resp_missed_bytes".into(), json!(0));
+        }
+        RawEventKind::Dns => {
+            for section in ["answers", "authorities", "additionals"] {
+                data.insert(section.into(), json!([]));
+            }
+            data.insert("ad_flag".into(), json!(false));
+            data.insert("cd_flag".into(), json!(false));
+            data.insert("edns".into(), Value::Null);
+        }
+        RawEventKind::Http => {
+            // One hash per file name, and `filenames` is always empty here.
+            data.insert("file_sha256".into(), json!([]));
+        }
+        RawEventKind::Tls => {
+            data.insert("ja4".into(), json!(""));
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn make(eve: &Value, flow: &Value) -> Result<Option<Record>> {
     let Some(kind) = eve["event_type"].as_str().and_then(kind) else {
         return Ok(None);
@@ -110,14 +142,7 @@ pub(super) fn make(eve: &Value, flow: &Value) -> Result<Option<Record>> {
         }
         missing.insert(field.to_owned());
     }
-    if kind == RawEventKind::Dns {
-        for section in ["answers", "authorities", "additionals"] {
-            data.insert(section.into(), json!([]));
-        }
-        data.insert("ad_flag".into(), json!(false));
-        data.insert("cd_flag".into(), json!(false));
-        data.insert("edns".into(), Value::Null);
-    }
+    insert_columns_without_fields(kind, &mut data);
     let mut set = |field: &str, value: Value| {
         if !value.is_null() {
             data.insert(field.into(), value);
@@ -468,6 +493,21 @@ mod tests {
             );
             assert!(!record.missing.contains(field));
             assert!(record.missing.contains("orig_l2_bytes"));
+            // Columns that are not rule fields are not extraction limits.
+            let fields = catalog_fields(record.value.kind()).unwrap();
+            for name in &record.missing {
+                assert!(fields.contains(&name.as_str()), "{name}");
+            }
+            for column in [
+                "continued",
+                "orig_missed_bytes",
+                "resp_missed_bytes",
+                "file_sha256",
+                "ja4",
+                "origin",
+            ] {
+                assert!(!record.missing.contains(column), "{column}");
+            }
             assert!(matches!(
                 record.value.field("orig_port").first(),
                 Some(FieldValue::Int(1234))

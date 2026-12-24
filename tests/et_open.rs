@@ -1435,7 +1435,8 @@ fn pcre_buffer_flags_and_regex_compile_exclusions() {
 fn record<T: serde::de::DeserializeOwned>(extra: serde_json::Value) -> T {
     let mut fields = serde_json::json!({
         "orig_addr":"10.0.0.1", "orig_port":50000, "resp_addr":"198.51.100.2", "resp_port":80,
-        "proto":6,"start_time":1,"duration":1,"orig_pkts":1,"resp_pkts":1,"orig_l2_bytes":1,"resp_l2_bytes":1
+        "proto":6,"start_time":1,"duration":1,"orig_pkts":1,"resp_pkts":1,"orig_l2_bytes":1,"resp_l2_bytes":1,
+        "origin":{"input_port":"","channel_vlan":null,"vlan":null}
     });
     fields
         .as_object_mut()
@@ -1446,7 +1447,7 @@ fn record<T: serde::de::DeserializeOwned>(extra: serde_json::Value) -> T {
 
 fn http_record(method: &str, body: &[u8]) -> Http {
     record(
-        serde_json::json!({"method":method,"host":"Example.COM","uri":"/%41","referer":"","version":"1.1","user_agent":"","request_len":0,"response_len":0,"status_code":200,"status_msg":"OK","username":"","password":"","cookie":"","content_encoding":"","content_type":"","cache_control":"","filenames":[],"mime_types":[],"body":body,"state":"","request_header_names":[],"accept":"","connection":"","accept_encoding":"","accept_language":"","pragma":""}),
+        serde_json::json!({"method":method,"host":"Example.COM","uri":"/%41","referer":"","version":"1.1","user_agent":"","request_len":0,"response_len":0,"status_code":200,"status_msg":"OK","username":"","password":"","cookie":"","content_encoding":"","content_type":"","cache_control":"","filenames":[],"mime_types":[],"body":body,"state":"","request_header_names":[],"accept":"","connection":"","accept_encoding":"","accept_language":"","pragma":"","file_sha256":[]}),
     )
 }
 
@@ -1510,7 +1511,7 @@ fn converted_rules_match_all_five_giganto_record_kinds() {
         "90002"
     );
     let tls: Tls = record(
-        serde_json::json!({"server_name":"","alpn_protocol":"","ja3":"","version":"","client_cipher_suites":[],"client_extensions":[],"cipher":0,"extensions":[],"ja3s":"","serial":"","subject_country":"","subject_org_name":"","subject_common_name":"Subject","validity_not_before":0,"validity_not_after":0,"subject_alt_name":"","issuer_country":"","issuer_org_name":"","issuer_org_unit_name":"","issuer_common_name":"Issuer","last_alert":0}),
+        serde_json::json!({"server_name":"","alpn_protocol":"","ja3":"","version":"","client_cipher_suites":[],"client_extensions":[],"cipher":0,"extensions":[],"ja3s":"","serial":"","subject_country":"","subject_org_name":"","subject_common_name":"Subject","validity_not_before":0,"validity_not_after":0,"subject_alt_name":"","issuer_country":"","issuer_org_name":"","issuer_org_unit_name":"","issuer_common_name":"Issuer","last_alert":0,"ja4":""}),
     );
     assert_eq!(
         matcher.matches(&tls, &home).unwrap()[0]
@@ -1527,8 +1528,9 @@ fn converted_rules_match_all_five_giganto_record_kinds() {
             .source_rule_id(),
         "90004"
     );
-    let conn: Conn =
-        record(serde_json::json!({"conn_state":"SF","service":"","orig_bytes":0,"resp_bytes":0}));
+    let conn: Conn = record(
+        serde_json::json!({"conn_state":"SF","service":"","orig_bytes":0,"resp_bytes":0,"continued":false,"orig_missed_bytes":0,"resp_missed_bytes":0}),
+    );
     assert_eq!(
         matcher.matches(&conn, &home).unwrap()[0]
             .rule()

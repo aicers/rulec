@@ -532,8 +532,11 @@ pub(crate) fn sysmon_event_title(kind: RawEventKind) -> Option<&'static str> {
 /// that order, except DNS retains `answer` and `ttl` in their catalog positions.
 /// These come only from `Dns::answer_texts()` and `Dns::answer_ttls()`;
 /// `ad_flag`, `cd_flag`, `answers`, `authorities`, `additionals` and `edns`
-/// are not rule fields. Every Sysmon kind's derived field is `event_id`; the
-/// service state, config change and error kinds also have `event_title`.
+/// are not rule fields. Neither are `continued`, `orig_missed_bytes` and
+/// `resp_missed_bytes` of `Conn`, `file_sha256` of `Http`, `ja4` of `Tls`,
+/// and `origin`, with the columns inside it, of all five network kinds.
+/// Every Sysmon kind's derived field is `event_id`; the service state,
+/// config change and error kinds also have `event_title`.
 /// The catalog covers the five network kinds, every Sysmon
 /// kind, Windows event logs, journald, auditd, AMSI and ETW. Dynamic names are
 /// described by [`catalog_field_prefixes`]. Host columns exclude `endpoint`;

@@ -13,7 +13,8 @@ use giganto_client::{RawEventKind, ingest::endpoint::OsFamily};
 /// are. DNS `answer` and `ttl` are answer-section-only projections from
 /// `Dns::answer_texts()` and `Dns::answer_ttls()`. DNS structural columns
 /// (`ad_flag`, `cd_flag`, `answers`, `authorities`, `additionals`, `edns`)
-/// are not rule fields.
+/// are not rule fields, and neither are the other columns that
+/// [`catalog_fields`](crate::catalog_fields) names as such.
 pub trait Event {
     /// Returns the kind of the raw event.
     fn kind(&self) -> RawEventKind;
