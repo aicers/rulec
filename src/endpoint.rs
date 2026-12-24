@@ -275,7 +275,8 @@ fn translate(
     if oversized_value {
         return Err(Reason::TooLarge);
     }
-    // Use Hog's complete per-rule pattern database, including wildcard patterns.
+    // Compiled by itself, the rule must not be left out: Hog's database of each
+    // of its fields must build, including wildcard patterns.
     if crate::compile([rule.clone()])
         .map_or(true, |compiled| !compiled.stats().excluded().is_empty())
     {
@@ -612,7 +613,8 @@ fn literal_bytes(literal: &str) -> String {
 
 fn pcre(r: &RegexPattern) -> Result<(String, bool), Reason> {
     // Check individual patterns before size errors to preserve reason priority.
-    // translate also checks Hog's complete per-rule database before retention.
+    // translate also checks that Hog's field databases build for the rule by
+    // itself before retention.
     let (original, flags) = crate::compile::regex_expression(r);
     vectorscan_rs::BlockDatabase::new(vec![vectorscan_rs::Pattern::new(original, flags, None)])
         .map_err(|_| Reason::Regex)?;

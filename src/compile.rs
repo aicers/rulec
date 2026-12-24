@@ -389,11 +389,27 @@ fn compile_message(error: vectorscan_rs::Error) -> String {
     }
 }
 
+/// Returns vectorscan's message if it rejects the patterns of a rule
+/// compiled together in one database. A rule without patterns passes.
+fn check_alone(rule: &Rule) -> Result<(), String> {
+    let patterns: Vec<Pattern> = rule_expressions(&rule.detection)
+        .into_iter()
+        .map(|(expr, flags)| Pattern::new(expr, flags, None))
+        .collect();
+    if patterns.is_empty() {
+        return Ok(());
+    }
+    BlockDatabase::new(patterns)
+        .map(|_| ())
+        .map_err(compile_message)
+}
+
 /// Compiles rules, from any number of sources, for matching.
 ///
-/// Each rule's patterns are compiled on their own first; a rule vectorscan
-/// rejects is left out and reported in [`CompileStats::excluded`], and the
-/// rest are compiled. Rules with the same source and id are all compiled.
+/// The database of each field is built from all the rules first. Only if
+/// that fails is each rule checked on its own: a rule vectorscan rejects is
+/// left out and reported in [`CompileStats::excluded`], and the rest are
+/// compiled. Rules with the same source and id are all compiled.
 ///
 /// # Errors
 ///
@@ -404,35 +420,83 @@ pub fn compile<I>(rules: I) -> Result<CompiledRules, CompileError>
 where
     I: IntoIterator<Item = Rule>,
 {
-    let start = Instant::now();
-    let mut stats = CompileStats::default();
-    let mut accepted = Vec::new();
-    for rule in rules {
-        let patterns: Vec<Pattern> = rule_expressions(&rule.detection)
-            .into_iter()
-            .map(|(expr, flags)| Pattern::new(expr, flags, None))
-            .collect();
-        if !patterns.is_empty()
-            && let Err(e) = BlockDatabase::new(patterns)
-        {
-            stats.excluded.push(ExcludedRule {
-                source: rule.source(),
-                source_rule_id: rule.source_rule_id().to_string(),
-                source_rule_path: rule.source_rule_path().map(str::to_string),
-                model: rule.model(),
-                kind: rule.kind(),
-                message: compile_message(e),
-            });
-            continue;
-        }
-        accepted.push(rule);
-    }
+    compile_with(rules, check_alone)
+}
 
+/// Compiles rules as [`compile`] does, checking a rule on its own with
+/// `check`, which returns the message of a rejected rule. `check` is called
+/// once for each rule, in input order, and only if the databases cannot be
+/// built from all the rules.
+fn compile_with<I>(
+    rules: I,
+    mut check: impl FnMut(&Rule) -> Result<(), String>,
+) -> Result<CompiledRules, CompileError>
+where
+    I: IntoIterator<Item = Rule>,
+{
+    let start = Instant::now();
+    let mut rules: Vec<Rule> = rules.into_iter().collect();
+    let mut excluded = Vec::new();
+    // The error of the first attempt does not say which rule is at fault,
+    // so it is dropped, and the rules are checked one by one.
+    let built = if let Ok(built) = build(&rules) {
+        built
+    } else {
+        rules.retain(|rule| match check(rule) {
+            Ok(()) => true,
+            Err(message) => {
+                excluded.push(ExcludedRule {
+                    source: rule.source(),
+                    source_rule_id: rule.source_rule_id().to_string(),
+                    source_rule_path: rule.source_rule_path().map(str::to_string),
+                    model: rule.model(),
+                    kind: rule.kind(),
+                    message,
+                });
+                false
+            }
+        });
+        build(&rules)?
+    };
+    let Built {
+        exprs,
+        dbs,
+        kinds,
+        mut stats,
+    } = built;
+    let rules = rules
+        .into_iter()
+        .zip(exprs)
+        .map(|(rule, (expr, fields))| CompiledRule { rule, expr, fields })
+        .collect();
+    stats.excluded = excluded;
+    stats.compile_time = start.elapsed();
+    Ok(CompiledRules {
+        rules,
+        dbs,
+        kinds,
+        stats,
+    })
+}
+
+/// What one attempt to build the databases of borrowed rules yields.
+struct Built {
+    /// The expression and the fields of each rule, in the rules' order.
+    exprs: Vec<(CExpr, Vec<String>)>,
+    dbs: Vec<FieldDb>,
+    kinds: HashMap<RawEventKind, KindIndex>,
+    /// The statistics, but for the excluded rules and the time.
+    stats: CompileStats,
+}
+
+/// Builds the database of each field from the patterns of all `rules`.
+fn build(rules: &[Rule]) -> Result<Built, CompileError> {
+    let mut stats = CompileStats::default();
     let mut builders: Vec<DbBuilder> = Vec::new();
     let mut builder_index: HashMap<(RawEventKind, String), usize> = HashMap::new();
     let mut kinds: HashMap<RawEventKind, KindIndex> = HashMap::new();
-    let mut compiled = Vec::with_capacity(accepted.len());
-    for (index, rule) in accepted.into_iter().enumerate() {
+    let mut exprs = Vec::with_capacity(rules.len());
+    for (index, rule) in rules.iter().enumerate() {
         let rule_index = u32::try_from(index).map_err(|_| CompileError::TooManyPatterns {
             kind: rule.kind(),
             field: String::new(),
@@ -473,7 +537,7 @@ where
             .rule_counts
             .entry((rule.source(), crate::attrs::kind_name(rule.kind())))
             .or_default() += 1;
-        compiled.push(CompiledRule { rule, expr, fields });
+        exprs.push((expr, fields));
     }
 
     let mut dbs = Vec::with_capacity(builders.len());
@@ -495,9 +559,8 @@ where
             owners: builder.owners,
         });
     }
-    stats.compile_time = start.elapsed();
-    Ok(CompiledRules {
-        rules: compiled,
+    Ok(Built {
+        exprs,
         dbs,
         kinds,
         stats,
@@ -664,5 +727,278 @@ fn always_check(expr: &CExpr) -> Tri {
             CTest::Pattern { .. } => Tri::False,
             _ => Tri::Unknown,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use giganto_client::ingest::endpoint::OsFamily;
+
+    use super::*;
+    use crate::{Event, FieldValue};
+
+    /// A selection vectorscan rejects: it does not support back-references.
+    const REJECTED: &str = "uri|re: '(a)\\1'";
+
+    /// An event with one text value for each field.
+    struct TextEvent(RawEventKind, &'static [(&'static str, &'static str)]);
+
+    impl Event for TextEvent {
+        fn kind(&self) -> RawEventKind {
+            self.0
+        }
+
+        fn field(&self, name: &str) -> Vec<FieldValue<'_>> {
+            self.1
+                .iter()
+                .filter(|(field, _)| *field == name)
+                .map(|(_, value)| FieldValue::from(*value))
+                .collect()
+        }
+
+        fn os_family(&self) -> Option<&OsFamily> {
+            None
+        }
+    }
+
+    /// Reads a rule whose detection ANDs `conditions`.
+    fn rule(id: &str, kind: &str, conditions: &[&str]) -> Rule {
+        let selection: String = conditions
+            .iter()
+            .map(|c| format!("        {c}\n"))
+            .collect();
+        Rule::from_yaml(&format!(
+            "title: rule {id}\nsource: sigma_hq\nsource_rule_id: '{id}'\n\
+             model: SigmaSignature\nlogsource:\n    category: {kind}\ndetection:\n    \
+             sel:\n{selection}    condition: sel\n"
+        ))
+        .unwrap()
+    }
+
+    /// Rules of several kinds and fields, none of which is rejected.
+    fn valid_rules() -> Vec<Rule> {
+        vec![
+            rule("uri", "http", &["uri|contains: '/evil'"]),
+            rule("sni", "tls", &["server_name|endswith: '.example'"]),
+            rule("agent", "http", &["user_agent|re: 'bot[0-9]+'"]),
+            rule("port", "tls", &["resp_port: 443"]),
+            rule("query", "dns", &["query|startswith: 'c2.'"]),
+        ]
+    }
+
+    /// Compiles `rules` with the real check, and returns the result and the
+    /// ids of the rules checked on their own.
+    fn compile_counted(rules: Vec<Rule>) -> (Result<CompiledRules, CompileError>, Vec<String>) {
+        let mut checked = Vec::new();
+        let compiled = compile_with(rules, |rule| {
+            checked.push(rule.source_rule_id().to_string());
+            check_alone(rule)
+        });
+        (compiled, checked)
+    }
+
+    fn ids<'r>(rules: impl IntoIterator<Item = &'r Rule>) -> Vec<String> {
+        rules
+            .into_iter()
+            .map(|r| r.source_rule_id().to_string())
+            .collect()
+    }
+
+    fn matched(compiled: &CompiledRules, event: &TextEvent) -> Vec<String> {
+        ids(compiled
+            .matcher()
+            .matches(event, &[])
+            .unwrap()
+            .iter()
+            .map(|m| m.rule()))
+    }
+
+    /// Asserts that two compilations hold the same rules and databases and
+    /// agree on every statistic but the excluded rules and the time.
+    fn assert_same(a: &CompiledRules, b: &CompiledRules) {
+        assert!(a.rules().eq(b.rules()));
+        assert_eq!(a.stats.accepted(), b.stats.accepted());
+        assert_eq!(a.stats.accepted, b.stats.accepted);
+        assert_eq!(a.stats.rule_counts, b.stats.rule_counts);
+        assert_eq!(a.stats.always_check, b.stats.always_check);
+        assert_eq!(a.stats.db_size, b.stats.db_size);
+        let dbs = |c: &CompiledRules| -> Vec<(String, Vec<Vec<u32>>)> {
+            c.dbs
+                .iter()
+                .map(|db| (db.field.clone(), db.owners.clone()))
+                .collect()
+        };
+        assert_eq!(dbs(a), dbs(b));
+        assert_eq!(a.kinds.len(), b.kinds.len());
+        for (kind, index) in &a.kinds {
+            let other = b.kinds.get(kind).unwrap();
+            assert_eq!(index.dbs, other.dbs);
+            assert_eq!(index.always, other.always);
+        }
+    }
+
+    #[test]
+    fn no_rule_is_checked_alone_when_none_is_rejected() {
+        let rules = valid_rules();
+        let (compiled, checked) = compile_counted(rules.clone());
+        let compiled = compiled.unwrap();
+        assert!(checked.is_empty(), "checked alone: {checked:?}");
+        assert!(compiled.stats().excluded().is_empty());
+        assert!(compiled.rules().eq(&rules));
+        assert_eq!(
+            matched(
+                &compiled,
+                &TextEvent(
+                    RawEventKind::Http,
+                    &[("uri", "/evil"), ("user_agent", "bot7")]
+                )
+            ),
+            ["uri", "agent"]
+        );
+    }
+
+    #[test]
+    fn the_check_does_not_decide_when_the_databases_build() {
+        let rules = valid_rules();
+        let mut calls = 0_usize;
+        let compiled = compile_with(rules.clone(), |_| {
+            calls += 1;
+            Err("rejected".to_string())
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+        assert!(compiled.stats().excluded().is_empty());
+        assert!(compiled.rules().eq(&rules));
+    }
+
+    #[test]
+    fn rejected_rules_are_left_out_in_input_order() {
+        let mut rules = valid_rules();
+        rules.insert(1, rule("backref", "http", &[REJECTED]));
+        rules.insert(4, rule("empty_re", "http", &["uri|re: 'x*'"]));
+        let (compiled, checked) = compile_counted(rules.clone());
+        let compiled = compiled.unwrap();
+        assert_eq!(checked, ids(&rules));
+
+        let alone: Vec<ExcludedRule> = [&rules[1], &rules[4]]
+            .into_iter()
+            .flat_map(|r| compile([r.clone()]).unwrap().stats().excluded().to_vec())
+            .collect();
+        assert_eq!(alone.len(), 2);
+        assert_eq!(compiled.stats().excluded(), alone);
+        assert_eq!(compiled.stats().excluded()[0].source_rule_id, "backref");
+        assert_eq!(compiled.stats().excluded()[1].source_rule_id, "empty_re");
+        assert_same(&compiled, &compile(valid_rules()).unwrap());
+    }
+
+    #[test]
+    fn a_failure_in_the_last_database_leaves_nothing_behind() {
+        // The databases of the valid rules' fields are built before that of
+        // `host`, which only the rejected rule tests. That rule also adds a
+        // pattern to the first database.
+        let mut rules = valid_rules();
+        rules.push(rule(
+            "late",
+            "http",
+            &["uri|contains: '/late'", "host|re: '(a)\\1'"],
+        ));
+        assert_eq!(
+            build(&rules).err(),
+            Some(CompileError::Database {
+                kind: RawEventKind::Http,
+                field: "host".to_string(),
+                message: check_alone(&rules[5]).unwrap_err(),
+            })
+        );
+        let (compiled, checked) = compile_counted(rules.clone());
+        let compiled = compiled.unwrap();
+        assert_eq!(checked, ids(&rules));
+        assert_eq!(compiled.stats().excluded().len(), 1);
+        assert_eq!(compiled.stats().excluded()[0].source_rule_id, "late");
+
+        let expected = compile(valid_rules()).unwrap();
+        assert!(expected.stats().excluded().is_empty());
+        assert_same(&compiled, &expected);
+    }
+
+    #[test]
+    fn a_rule_sharing_a_pattern_with_a_rejected_rule_matches() {
+        let rules = vec![
+            rule("bad", "http", &["host|contains: 'shared'", REJECTED]),
+            rule("good", "http", &["host|contains: 'shared'"]),
+        ];
+        let (compiled, checked) = compile_counted(rules);
+        let compiled = compiled.unwrap();
+        assert_eq!(checked, ["bad", "good"]);
+        assert_eq!(compiled.stats().excluded().len(), 1);
+        assert_eq!(compiled.stats().excluded()[0].source_rule_id, "bad");
+        assert_eq!(
+            matched(
+                &compiled,
+                &TextEvent(RawEventKind::Http, &[("host", "a.shared.b"), ("uri", "aa")])
+            ),
+            ["good"]
+        );
+    }
+
+    #[test]
+    fn a_failure_of_the_second_attempt_is_returned() {
+        let mut rules = valid_rules();
+        rules.push(rule("backref", "http", &[REJECTED]));
+        let mut checked = Vec::new();
+        let result = compile_with(rules.clone(), |rule| {
+            checked.push(rule.source_rule_id().to_string());
+            Ok(())
+        });
+        assert_eq!(checked, ids(&rules));
+        match result {
+            Err(CompileError::Database { kind, field, .. }) => {
+                assert_eq!(kind, RawEventKind::Http);
+                assert_eq!(field, "uri");
+            }
+            other => panic!("not a database error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rules_without_patterns_and_no_rules_compile() {
+        let rules = vec![
+            rule("port", "http", &["resp_port: 80"]),
+            rule("addr", "http", &["resp_addr|cidr: 10.0.0.0/8"]),
+        ];
+        for rule in &rules {
+            assert_eq!(check_alone(rule), Ok(()));
+        }
+        let (compiled, checked) = compile_counted(rules.clone());
+        let compiled = compiled.unwrap();
+        assert!(checked.is_empty());
+        assert!(compiled.rules().eq(&rules));
+        assert!(compiled.stats().excluded().is_empty());
+        assert_eq!(compiled.stats().db_size(), 0);
+        assert_eq!(
+            compiled.stats().always_check(),
+            [KindCount {
+                kind: RawEventKind::Http,
+                count: 2
+            }]
+        );
+        assert_eq!(
+            matched(
+                &compiled,
+                &TextEvent(
+                    RawEventKind::Http,
+                    &[("resp_port", "80"), ("resp_addr", "10.1.1.1")]
+                )
+            ),
+            ["port", "addr"]
+        );
+
+        let (compiled, checked) = compile_counted(Vec::new());
+        let compiled = compiled.unwrap();
+        assert!(checked.is_empty());
+        assert_eq!(compiled.rules().count(), 0);
+        assert!(compiled.stats().excluded().is_empty());
+        assert_eq!(compiled.stats().accepted(), 0);
+        assert_eq!(compiled.stats().db_size(), 0);
     }
 }
