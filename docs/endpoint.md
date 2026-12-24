@@ -90,9 +90,9 @@ Translated values exceeding 4 KiB are rejected as `endpoint_too_large` before
 the complete Hog database check; explicit translation errors still take priority.
 Condition count, expression depth and regex size limits follow that check.
 
-Each rule's complete pattern database must also compile under Hog's vectorscan
-settings; patterns Hog excludes (including some regexes that can match empty
-input) are rejected as
+Each rule must also be accepted when Hog's vectorscan compilation is run on it
+by itself, that is, the database of each of its fields must build; patterns Hog
+excludes (including some regexes that can match empty input) are rejected as
 `endpoint_regex`. Translated patterns compile with the evaluator's 32 MiB size
 and 16 MiB DFA limits.
 `right_context` is true for `$`, `\z`, `\Z`, `\b`, `\B` and wildcard end anchors.
