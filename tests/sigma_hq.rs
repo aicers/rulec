@@ -12,7 +12,7 @@ use giganto_client::{
     RawEventKind,
     ingest::{
         endpoint::OsFamily,
-        network::{Conn, Dns, DnsRecordData, DnsResourceRecord, Http, Tls},
+        network::{CaptureOrigin, Conn, Dns, DnsRecordData, DnsResourceRecord, Http, Tls},
     },
 };
 use jiff::civil::date;
@@ -924,6 +924,10 @@ fn conn() -> Conn {
         resp_pkts: 12,
         orig_l2_bytes: 1500,
         resp_l2_bytes: 1_600,
+        continued: false,
+        orig_missed_bytes: 0,
+        resp_missed_bytes: 0,
+        origin: CaptureOrigin::default(),
     }
 }
 
@@ -969,6 +973,7 @@ fn dns() -> Dns {
         authorities: Vec::new(),
         additionals: Vec::new(),
         edns: None,
+        origin: CaptureOrigin::default(),
     }
 }
 
@@ -1026,6 +1031,9 @@ fn http() -> Http {
         accept_encoding: "gzip, deflate".to_string(),
         accept_language: "en-US".to_string(),
         pragma: "no-cache".to_string(),
+        // One entry per file name; empty is unknown.
+        file_sha256: vec![String::new(), String::new()],
+        origin: CaptureOrigin::default(),
     }
 }
 
@@ -1063,6 +1071,8 @@ fn tls() -> Tls {
         issuer_org_unit_name: "Issuing".to_string(),
         issuer_common_name: "Example CA R1".to_string(),
         last_alert: 0,
+        ja4: String::new(),
+        origin: CaptureOrigin::default(),
     }
 }
 

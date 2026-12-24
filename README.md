@@ -112,7 +112,7 @@ RULEC_BENCH_RULES=path/to/rules RULEC_BENCH_RECORDS=path/to/records \
   written with `serde_json`, such as this line of `conn.jsonl`:
 
   ```json
-  {"orig_addr":"10.0.0.1","orig_port":49152,"resp_addr":"192.0.2.10","resp_port":80,"proto":6,"conn_state":"SF","start_time":1700000000000000000,"duration":1500000000,"service":"http","orig_bytes":512,"resp_bytes":2048,"orig_pkts":6,"resp_pkts":5,"orig_l2_bytes":900,"resp_l2_bytes":2500}
+  {"orig_addr":"10.0.0.1","orig_port":49152,"resp_addr":"192.0.2.10","resp_port":80,"proto":6,"conn_state":"SF","start_time":1700000000000000000,"duration":1500000000,"service":"http","orig_bytes":512,"resp_bytes":2048,"orig_pkts":6,"resp_pkts":5,"orig_l2_bytes":900,"resp_l2_bytes":2500,"continued":false,"orig_missed_bytes":0,"resp_missed_bytes":0,"origin":{"input_port":"","channel_vlan":null,"vlan":null}}
   ```
 
   `Http::body` is written as an array of byte values.

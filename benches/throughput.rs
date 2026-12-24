@@ -22,7 +22,7 @@ use std::{
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use giganto_client::ingest::network::{
-    Conn, Dns, DnsRecordData, DnsResourceRecord, Http, Ssh, Tls,
+    CaptureOrigin, Conn, Dns, DnsRecordData, DnsResourceRecord, Http, Ssh, Tls,
 };
 use rulec::{CompiledRules, Event, Rule, RuleBundle, compile};
 use serde::de::DeserializeOwned;
@@ -170,6 +170,10 @@ fn synthetic_conn(j: usize) -> Conn {
         resp_pkts: 4,
         orig_l2_bytes: 5,
         resp_l2_bytes: 6,
+        continued: false,
+        orig_missed_bytes: 0,
+        resp_missed_bytes: 0,
+        origin: CaptureOrigin::default(),
     }
 }
 
@@ -211,6 +215,7 @@ fn synthetic_dns(j: usize) -> Dns {
         authorities: Vec::new(),
         additionals: Vec::new(),
         edns: None,
+        origin: CaptureOrigin::default(),
     }
 }
 
@@ -257,6 +262,8 @@ fn synthetic_http(j: usize) -> Http {
         accept_encoding: String::new(),
         accept_language: String::new(),
         pragma: String::new(),
+        file_sha256: Vec::new(),
+        origin: CaptureOrigin::default(),
     }
 }
 
@@ -294,6 +301,8 @@ fn synthetic_tls(j: usize) -> Tls {
         issuer_org_unit_name: varied(j + 3, "Unit "),
         issuer_common_name: "CA R1".to_string(),
         last_alert: 0,
+        ja4: String::new(),
+        origin: CaptureOrigin::default(),
     }
 }
 
@@ -323,6 +332,7 @@ fn synthetic_ssh(j: usize) -> Ssh {
         hassh_server: String::new(),
         client_shka: String::new(),
         server_shka: String::new(),
+        origin: CaptureOrigin::default(),
     }
 }
 
