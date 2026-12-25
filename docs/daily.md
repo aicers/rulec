@@ -191,7 +191,7 @@ The example separately tracks unavailable fields, including
 derived dependencies, so those placeholder values do not hide extraction
 limits. A supplied empty value is distinguished from an unavailable one.
 
-### Common fields of all five kinds
+### Common fields of the five kinds
 
 <!-- Tables keep each field/source mapping on one row. -->
 <!-- markdownlint-disable MD013 -->
@@ -208,6 +208,10 @@ limits. A supplied empty value is distinguished from an unavailable one.
 
 ### Columns that are not rule fields
 
+The daily check extracts only the five kinds above; rulec also reads `Smb`,
+`Rdp`, `Ldap`, `Kerberos`, `Ntlm`, `DceRpc` and `Ftp` records, but no public
+rule is converted into a rule of those kinds.
+
 EVE has no value for the columns below, so they always hold the value that
 means unknown. They are not rule fields: no rule can use them, and they are
 never counted among the unavailable fields.
@@ -218,7 +222,6 @@ never counted among the unavailable fields.
 | `Conn` | `orig_missed_bytes`, `resp_missed_bytes` | `0` |
 | `Http` | `file_sha256` | `[]`, because `filenames` is always empty |
 | `Http` | `omitted_files` | `0` |
-| `Tls` | `ja4` | `""` |
 | all five | `origin` | `input_port` `""`, `channel_vlan` and `vlan` `null` |
 
 ### Conn
@@ -303,6 +306,7 @@ array is unavailable. Authority and additional sections stay empty, and
 | `subject_alt_name` | Empty |
 | `alpn_protocol`, `client_cipher_suites`, `client_extensions` | Empty |
 | `cipher`, `extensions`, `last_alert` | Empty |
+| `ja4` | Empty; EVE 7.0.3 has no JA4, so it counts as an unavailable field |
 | `subject.joined`, `issuer.joined` | Existing rulec joining of the certificate component fields |
 <!-- markdownlint-enable MD013 -->
 

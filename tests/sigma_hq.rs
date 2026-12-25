@@ -844,6 +844,8 @@ fn host_catalog_dynamic_names_and_fixed_columns() {
         RawEventKind::Http,
         RawEventKind::Tls,
         RawEventKind::Ssh,
+        RawEventKind::Smb,
+        RawEventKind::Ftp,
         RawEventKind::Log,
     ] {
         assert!(catalog_field_prefixes(kind).is_empty());

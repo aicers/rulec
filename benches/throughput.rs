@@ -1,8 +1,9 @@
 //! Compile time, database size and matching throughput.
 //!
-//! The synthetic measurement compiles 1,000 rules for each of the five
-//! network kinds — literals, regular expressions, numbers, `cidr` and
-//! derived fields mixed — and matches synthetic records of each kind.
+//! The synthetic measurement compiles 1,000 rules for each of five
+//! network kinds (`conn`, `dns`, `http`, `tls`, `ssh`) — literals, regular
+//! expressions, numbers, `cidr` and derived fields mixed — and matches
+//! synthetic records of each kind.
 //!
 //! Setting both `RULEC_BENCH_RULES` and `RULEC_BENCH_RECORDS` runs the
 //! same measurement on local data as well:

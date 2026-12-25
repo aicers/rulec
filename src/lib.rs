@@ -127,6 +127,14 @@
 //! each keeping that direction's fields with its address/port mapping.
 //! Transport headers retain their `proto` checks on buffer rules as well.
 //!
+//! The header protocol `ip6` is accepted wherever `ip` is, with or without
+//! application buffers. It means what `ip` does and also requires both
+//! endpoint addresses to be IPv6 (`orig_addr|cidr: '::/0'` and
+//! `resp_addr|cidr: '::/0'`), whatever `proto` is. `icmpv6` is accepted
+//! wherever `icmp` is, that is, only without application buffers, and
+//! requires `proto` 58, as `icmp` requires 1; neither covers the other. An
+//! `icmpv6` rule with an application buffer is dropped as `mixed_kinds`.
+//!
 //! `header_values_partly_missing` counts accepted rules whose `http.header`
 //! content literals (including those in regex chains) contain a header
 //! name followed by `:` and at least one more byte, when the name is not in
@@ -546,11 +554,14 @@
 //!
 //! # Network records
 //!
-//! `giganto-client`'s `Conn`, `Dns`, `Http`, `Tls` and `Ssh` records
+//! `giganto-client`'s `Conn`, `Dns`, `Http`, `Tls`, `Ssh`, `Smb`, `Rdp`,
+//! `Ldap`, `Kerberos`, `Ntlm`, `DceRpc` and `Ftp` records
 //! (`giganto_client::ingest::network`) implement [`Event`] as they are, so
 //! a record is passed to [`Matcher::matches`] directly. Their kinds are
-//! `conn`, `dns`, `http`, `tls` and `ssh`, and none has a host header, so
-//! [`Event::os_family`] is `None` for all of them.
+//! `conn`, `dns`, `http`, `tls`, `ssh`, `smb`, `rdp`, `ldap`, `kerberos`,
+//! `ntlm`, `dce_rpc` and `ftp`, and none has a host header, so
+//! [`Event::os_family`] is `None` for all of them. Of these kinds, the
+//! converters of public rules produce only the first five.
 //!
 //! ## Fields
 //!
@@ -559,20 +570,30 @@
 //! columns `ad_flag`, `cd_flag`, `answers`, `authorities`, `additionals` and
 //! `edns` are not rule fields. Neither are `continued`, `orig_missed_bytes`
 //! and `resp_missed_bytes` of `Conn`, `file_sha256` and `omitted_files` of
-//! `Http`, `ja4` of `Tls`, and `origin` of all five kinds, with the
-//! `input_port`, `channel_vlan` and `vlan` inside it. [`catalog_fields`]
+//! `Http`, and `origin` of every kind, with the `input_port`,
+//! `channel_vlan` and `vlan` inside it. Of `Smb`, `Rdp`, `Ldap`, `Kerberos`,
+//! `Ntlm`, `DceRpc` and `Ftp`, nothing but the fields below is exposed. In
+//! particular `password` of `Ftp` and `argument` of `Ldap`, which hold
+//! passwords, are not available under any name. [`catalog_fields`]
 //! lists the fields of each kind, [`field_status`] says whether a kind has a
 //! field, and [`unknown_fields`] names the fields a rule uses that its kind
 //! lacks. A name not in the catalog has no value.
 //!
 //! | Kind | Columns | Derived fields |
 //! | --- | --- | --- |
-//! | all five | `orig_addr`, `orig_port`, `resp_addr`, `resp_port`, `proto`, `start_time`, `duration`, `orig_pkts`, `resp_pkts`, `orig_l2_bytes`, `resp_l2_bytes` | |
+//! | all twelve | `orig_addr`, `orig_port`, `resp_addr`, `resp_port`, `proto`, `start_time`, `duration`, `orig_pkts`, `resp_pkts`, `orig_l2_bytes`, `resp_l2_bytes` | |
 //! | `conn` | `conn_state`, `service`, `orig_bytes`, `resp_bytes` | |
 //! | `dns` | `query`, `trans_id`, `rtt`, `qclass`, `qtype`, `rcode`, `aa_flag`, `tc_flag`, `rd_flag`, `ra_flag` | `answer`: answer section only, from `Dns::answer_texts()`; `ttl`: answer section only, from `Dns::answer_ttls()` |
 //! | `http` | `method`, `host`, `uri`, `referer`, `version`, `user_agent`, `request_len`, `response_len`, `status_code`, `status_msg`, `username`, `password`, `cookie`, `content_encoding`, `content_type`, `cache_control`, `filenames`, `mime_types`, `body`, `state`, `request_header_names`, `accept`, `connection`, `accept_encoding`, `accept_language`, `pragma` | `uri.normalized`, `host.normalized`, `body.request`, `body.response`, `header_names.joined`, `header_block` |
-//! | `tls` | `server_name`, `alpn_protocol`, `ja3`, `version`, `client_cipher_suites`, `client_extensions`, `cipher`, `extensions`, `ja3s`, `serial`, `subject_country`, `subject_org_name`, `subject_common_name`, `validity_not_before`, `validity_not_after`, `subject_alt_name`, `issuer_country`, `issuer_org_name`, `issuer_org_unit_name`, `issuer_common_name`, `last_alert` | `subject.joined`, `issuer.joined` |
+//! | `tls` | `server_name`, `alpn_protocol`, `ja3`, `version`, `client_cipher_suites`, `client_extensions`, `cipher`, `extensions`, `ja3s`, `serial`, `subject_country`, `subject_org_name`, `subject_common_name`, `validity_not_before`, `validity_not_after`, `subject_alt_name`, `issuer_country`, `issuer_org_name`, `issuer_org_unit_name`, `issuer_common_name`, `last_alert`, `ja4` | `subject.joined`, `issuer.joined` |
 //! | `ssh` | `client`, `server`, `cipher_alg`, `mac_alg`, `compression_alg`, `kex_alg`, `host_key_alg`, `hassh_algorithms`, `hassh`, `hassh_server_algorithms`, `hassh_server`, `client_shka`, `server_shka` | `client.proto`, `client.software`, `server.proto`, `server.software` |
+//! | `smb` | `command`, `path`, `service`, `file_name`, `file_size` | |
+//! | `rdp` | `cookie` | |
+//! | `ldap` | `version`, `result`, `diagnostic_message`, `object` | |
+//! | `kerberos` | `msg_type`, `error_code`, `client_realm`, `cname`, `realm`, `sname`, `ticket_etype` | |
+//! | `ntlm` | `username`, `hostname`, `domainname`, `success` | |
+//! | `dce_rpc` | | `operation` |
+//! | `ftp` | `user` | `commands.command`, `commands.reply_code`, `commands.file`, `commands.file_size` |
 //!
 //! ## Value forms
 //!
@@ -580,10 +601,11 @@
 //! | --- | --- |
 //! | `String` | one byte value, its UTF-8 bytes; an empty string is one empty value, not no value |
 //! | `Vec<u8>` (`Http::body`) | one byte value, the bytes as they are; an empty body is one empty value |
-//! | integer (`u8`, `u16`, `u32`, `i64`, `u64`, `usize`) | one [`FieldValue::Int`]; a `u64` or `usize` past `i64::MAX` is one byte value, its decimal text |
+//! | integer (`u8`, `u16`, `u32`, `i32`, `i64`, `u64`, `usize`) | one [`FieldValue::Int`]; a `u64` or `usize` past `i64::MAX` is one byte value, its decimal text |
 //! | `bool` | one byte value, `true` or `false` |
 //! | `IpAddr` | one [`FieldValue::Addr`] |
 //! | `Vec<String>`, `Vec<u16>`, `Vec<u32>` | one value per element, as above, in stored order; an empty list is no value |
+//! | `Option<i32>` (`Kerberos::ticket_etype`) | the value inside, as above; `None` is no value |
 //!
 //! So `status_code` 200 is `Int(200)`, which both `status_code|gte: 200`
 //! and `status_code: '200'` match. DNS `ttl` values come from a `u32` list,
@@ -594,7 +616,8 @@
 //!
 //! ## Derived fields
 //!
-//! DNS `answer` and `ttl` are the lists described above. Each other derived
+//! DNS `answer` and `ttl` are the lists described above, and the fields of
+//! `dce_rpc` and `ftp` the lists described below. Each other derived
 //! field is one byte value made by the public function named, from the
 //! record's columns, or no value where said:
 //!
@@ -622,6 +645,34 @@
 //!   [`split_ssh_banner`] of `client` or `server`, as Suricata 7.0.3 splits
 //!   the banner. No value if the banner is not `SSH-<proto>-<software>…`,
 //!   and no software value if the banner has none.
+//!
+//! The `commands.` fields of `ftp` give one value per element of
+//! `Ftp::commands`, in stored order: its `command`, `reply_code`, `file` and
+//! `file_size`. No commands is no value. The field `user` is `Ftp::user`; the
+//! `user` of a command is not a rule field.
+//!
+//! ## DCE/RPC operations
+//!
+//! `operation` of `dce_rpc` gives one value,
+//! `<interface UUID>:<operation number>`, per element of `DceRpc::request`,
+//! in order and with repeats. An element is
+//! `<context id>:<operation number>`, both decimal, such as `0:3`. A context
+//! id means something only within its connection, so it is replaced by the
+//! interface the connection gave it, and the same operation of the same
+//! interface has the same value in every connection:
+//!
+//! - The interface is the `abstract_syntax` of the entry of
+//!   `DceRpc::context` with that id. An entry whose `abstract_syntax` is 0 is
+//!   unknown and skipped; the first of the others is used, whether or not the
+//!   context was accepted.
+//! - The UUID is written in its standard form, lowercase with hyphens.
+//!   `abstract_syntax` is the 16 bytes of the packet read in order, and the
+//!   packet holds the first three parts of the UUID in little-endian order,
+//!   so the bytes of each of them are reversed: operation 3 of
+//!   `0x0883_AFE1_1F5D_C911_91A4_0800_2B14_A0FA` is
+//!   `e1af8308-5d1f-11c9-91a4-08002b14a0fa:3`.
+//! - An element of another form, or with an id no usable entry has, gives no
+//!   value. The other elements keep theirs.
 //!
 //! ## Bodies
 //!

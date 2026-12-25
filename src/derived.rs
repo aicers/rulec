@@ -1,5 +1,9 @@
-//! Derived field values: certificate names, request header strings and
-//! SSH banner parts.
+//! Derived field values: certificate names, request header strings, SSH
+//! banner parts and DCE/RPC operations.
+
+use std::collections::HashMap;
+
+use giganto_client::ingest::network::DceRpc;
 
 /// The request headers whose values a [`header_block`] fills in from an
 /// `Http` record, by the names Suricata's `http.header` buffer shows.
@@ -167,6 +171,81 @@ pub fn split_ssh_banner(banner: &[u8]) -> Option<SshBanner<'_>> {
         proto,
         software: (!software.is_empty()).then_some(software),
     })
+}
+
+/// Returns the operations a `DceRpc` record requests, as
+/// `<interface UUID>:<operation number>`, in the order of `request`.
+///
+/// An element of `request` is `<context id>:<operation number>`, and the id
+/// means something only within its connection, so it is replaced by the
+/// interface the record's `context` gives it: the first entry with that id
+/// whose `abstract_syntax` is known (not 0), accepted or not. An element of
+/// another form, or with an id no such entry has, is left out.
+pub(crate) fn dce_rpc_operations(record: &DceRpc) -> Vec<String> {
+    let mut interfaces = HashMap::new();
+    for context in &record.context {
+        if context.abstract_syntax != 0 {
+            interfaces
+                .entry(context.id)
+                .or_insert(context.abstract_syntax);
+        }
+    }
+    record
+        .request
+        .iter()
+        .filter_map(|request| {
+            let (id, operation) = request.split_once(':')?;
+            let interface = interfaces.get(&decimal(id)?)?;
+            Some(format!(
+                "{}:{}",
+                interface_uuid(*interface),
+                decimal(operation)?
+            ))
+        })
+        .collect()
+}
+
+/// Reads a decimal `u16` of ASCII digits only, without the `+` that
+/// `u16::from_str` takes.
+fn decimal(text: &str) -> Option<u16> {
+    text.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+/// Formats an `abstract_syntax`, the 16 bytes of the packet read in order,
+/// as a UUID in its standard form.
+///
+/// The packet holds the first three parts of the UUID in little-endian
+/// order, so their bytes are reversed.
+fn interface_uuid(abstract_syntax: u128) -> String {
+    let [
+        a0,
+        a1,
+        a2,
+        a3,
+        b0,
+        b1,
+        c0,
+        c1,
+        d0,
+        d1,
+        e0,
+        e1,
+        e2,
+        e3,
+        e4,
+        e5,
+    ] = abstract_syntax.to_be_bytes();
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        u32::from_le_bytes([a0, a1, a2, a3]),
+        u16::from_le_bytes([b0, b1]),
+        u16::from_le_bytes([c0, c1]),
+        u16::from_be_bytes([d0, d1]),
+        u64::from_be_bytes([0, 0, e0, e1, e2, e3, e4, e5]),
+    )
 }
 
 #[cfg(test)]
