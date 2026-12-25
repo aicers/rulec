@@ -25,10 +25,18 @@ pub(crate) fn wide<'a, T>(value: T) -> Vec<FieldValue<'a>>
 where
     T: Copy + TryInto<i64> + ToString,
 {
-    vec![match value.try_into() {
+    vec![wide_value(value)]
+}
+
+/// The value [`wide`] gives, for one element of a list.
+pub(crate) fn wide_value<'a, T>(value: T) -> FieldValue<'a>
+where
+    T: Copy + TryInto<i64> + ToString,
+{
+    match value.try_into() {
         Ok(v) => FieldValue::Int(v),
         Err(_) => FieldValue::Bytes(Cow::Owned(value.to_string().into_bytes())),
-    }]
+    }
 }
 
 /// One `true` or `false` value.
@@ -43,9 +51,9 @@ pub(crate) fn addr<'a>(value: IpAddr) -> Vec<FieldValue<'a>> {
 }
 
 /// One value per string of a list, in order.
-pub(crate) fn texts(values: &[String]) -> Vec<FieldValue<'_>> {
+pub(crate) fn texts<'a>(values: impl IntoIterator<Item = &'a String>) -> Vec<FieldValue<'a>> {
     values
-        .iter()
+        .into_iter()
         .map(|v| FieldValue::Bytes(Cow::Borrowed(v.as_bytes())))
         .collect()
 }

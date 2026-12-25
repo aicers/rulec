@@ -391,6 +391,27 @@ fn generated_ip_elision_is_exact_complete_and_precedes_indicator_filters() {
     );
 }
 
+/// `ip6` and `icmpv6` rules convert as they do for ET Open, and only `ip`
+/// rules are candidates for replacement by indicators.
+#[test]
+fn ip6_and_icmpv6_rules_convert_without_counting_as_address_rules() {
+    let indicators = csv(&["ipv6,2606:4700::1,high,,,,,,2000-01-01,"]);
+    let rules = [
+        ip_rule("[2606:4700::1]", 1).replace("alert ip ", "alert ip6 "),
+        ip_rule("[2606:4700::9]", 2).replace("alert ip ", "alert ip6 "),
+        ip_rule("[2606:4700::1]", 3).replace("alert ip ", "alert icmpv6 "),
+    ]
+    .concat();
+    let converted = convert(&[
+        ("new/suricata/a-ip.rules", &rules),
+        ("iocs/indicators.csv", &indicators),
+    ]);
+    assert!(converted.summary.dropped.is_empty());
+    assert_eq!(converted.summary.address_rules_not_in_indicators, 0);
+    let ids: Vec<_> = converted.rules.iter().map(|r| r.source_rule_id()).collect();
+    assert_eq!(ids, ["1", "2", "3"]);
+}
+
 #[test]
 fn missing_malformed_and_row_invalid_csv_never_cause_partial_elision() {
     let rule = ip_rule("[8.8.8.8]", 1);

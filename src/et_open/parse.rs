@@ -600,11 +600,14 @@ pub(crate) fn convert(bytes: &[u8], model: Model) -> Result<(Rule, bool), String
     }
     let kind = kind.unwrap_or("conn");
     let protocol_matches = if buffers.is_empty() {
-        matches!(header.protocol, "ip" | "tcp" | "udp" | "icmp")
+        matches!(
+            header.protocol,
+            "ip" | "ip6" | "tcp" | "udp" | "icmp" | "icmpv6"
+        )
     } else {
         matches!(
             header.protocol,
-            "ip" | "tcp" | "udp" | "tcp-pkt" | "tcp-stream"
+            "ip" | "ip6" | "tcp" | "udp" | "tcp-pkt" | "tcp-stream"
         ) || header.protocol == kind
             || (header.protocol == "http1" && kind == "http")
     };

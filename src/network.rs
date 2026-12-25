@@ -1,5 +1,6 @@
 //! The [`Event`] trait for `giganto-client`'s network records: `Conn`,
-//! `Dns`, `Http`, `Tls` and `Ssh`.
+//! `Dns`, `Http`, `Tls`, `Ssh`, `Smb`, `Rdp`, `Ldap`, `Kerberos`, `Ntlm`,
+//! `DceRpc` and `Ftp`.
 
 use std::borrow::Cow;
 
@@ -7,18 +8,19 @@ use giganto_client::{
     RawEventKind,
     ingest::{
         endpoint::OsFamily,
-        network::{Conn, Dns, Http, Ssh, Tls},
+        network::{Conn, DceRpc, Dns, Ftp, Http, Kerberos, Ldap, Ntlm, Rdp, Smb, Ssh, Tls},
     },
 };
 
 use crate::{
     body::decode_body,
     derived::{
-        HEADER_BLOCK_HEADERS, header_block, join_cert_name, join_header_names, split_ssh_banner,
+        HEADER_BLOCK_HEADERS, dce_rpc_operations, header_block, join_cert_name, join_header_names,
+        split_ssh_banner,
     },
     event::{Event, FieldValue},
     normalize::{normalize_host, normalize_uri},
-    values::{addr, bytes, derived, flag, int, ints, text, texts, wide},
+    values::{addr, bytes, derived, flag, int, ints, text, texts, wide, wide_value},
 };
 
 /// Returns the values of a connection field every network record has, or
@@ -229,6 +231,7 @@ impl Event for Tls {
             "issuer_org_unit_name" => text(&self.issuer_org_unit_name),
             "issuer_common_name" => text(&self.issuer_common_name),
             "last_alert" => int(self.last_alert),
+            "ja4" => text(&self.ja4),
             "subject.joined" => derived(join_cert_name(
                 self.subject_country.as_bytes(),
                 self.subject_org_name.as_bytes(),
@@ -296,6 +299,175 @@ impl Event for Ssh {
             "client.software" => banner_part(&self.client, BannerPart::Software),
             "server.proto" => banner_part(&self.server, BannerPart::Proto),
             "server.software" => banner_part(&self.server, BannerPart::Software),
+            _ => Vec::new(),
+        }
+    }
+
+    fn os_family(&self) -> Option<&OsFamily> {
+        None
+    }
+}
+
+impl Event for Smb {
+    fn kind(&self) -> RawEventKind {
+        RawEventKind::Smb
+    }
+
+    fn field(&self, name: &str) -> Vec<FieldValue<'_>> {
+        if let Some(values) = connection_field!(self, name) {
+            return values;
+        }
+        match name {
+            "command" => int(self.command),
+            "path" => text(&self.path),
+            "service" => text(&self.service),
+            "file_name" => text(&self.file_name),
+            "file_size" => wide(self.file_size),
+            _ => Vec::new(),
+        }
+    }
+
+    fn os_family(&self) -> Option<&OsFamily> {
+        None
+    }
+}
+
+impl Event for Rdp {
+    fn kind(&self) -> RawEventKind {
+        RawEventKind::Rdp
+    }
+
+    fn field(&self, name: &str) -> Vec<FieldValue<'_>> {
+        if let Some(values) = connection_field!(self, name) {
+            return values;
+        }
+        match name {
+            "cookie" => text(&self.cookie),
+            _ => Vec::new(),
+        }
+    }
+
+    fn os_family(&self) -> Option<&OsFamily> {
+        None
+    }
+}
+
+// `argument` holds the password of a bind, so it is not a field under any name.
+impl Event for Ldap {
+    fn kind(&self) -> RawEventKind {
+        RawEventKind::Ldap
+    }
+
+    fn field(&self, name: &str) -> Vec<FieldValue<'_>> {
+        if let Some(values) = connection_field!(self, name) {
+            return values;
+        }
+        match name {
+            "version" => int(self.version),
+            "result" => texts(&self.result),
+            "diagnostic_message" => texts(&self.diagnostic_message),
+            "object" => texts(&self.object),
+            _ => Vec::new(),
+        }
+    }
+
+    fn os_family(&self) -> Option<&OsFamily> {
+        None
+    }
+}
+
+impl Event for Kerberos {
+    fn kind(&self) -> RawEventKind {
+        RawEventKind::Kerberos
+    }
+
+    fn field(&self, name: &str) -> Vec<FieldValue<'_>> {
+        if let Some(values) = connection_field!(self, name) {
+            return values;
+        }
+        match name {
+            "msg_type" => int(self.msg_type),
+            "error_code" => int(self.error_code),
+            "client_realm" => text(&self.client_realm),
+            "cname" => texts(&self.cname),
+            "realm" => text(&self.realm),
+            "sname" => texts(&self.sname),
+            "ticket_etype" => self.ticket_etype.map(int).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn os_family(&self) -> Option<&OsFamily> {
+        None
+    }
+}
+
+impl Event for Ntlm {
+    fn kind(&self) -> RawEventKind {
+        RawEventKind::Ntlm
+    }
+
+    fn field(&self, name: &str) -> Vec<FieldValue<'_>> {
+        if let Some(values) = connection_field!(self, name) {
+            return values;
+        }
+        match name {
+            "username" => text(&self.username),
+            "hostname" => text(&self.hostname),
+            "domainname" => text(&self.domainname),
+            "success" => text(&self.success),
+            _ => Vec::new(),
+        }
+    }
+
+    fn os_family(&self) -> Option<&OsFamily> {
+        None
+    }
+}
+
+impl Event for DceRpc {
+    fn kind(&self) -> RawEventKind {
+        RawEventKind::DceRpc
+    }
+
+    fn field(&self, name: &str) -> Vec<FieldValue<'_>> {
+        if let Some(values) = connection_field!(self, name) {
+            return values;
+        }
+        match name {
+            "operation" => dce_rpc_operations(self)
+                .into_iter()
+                .map(|value| FieldValue::Bytes(Cow::Owned(value.into_bytes())))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn os_family(&self) -> Option<&OsFamily> {
+        None
+    }
+}
+
+// `password` is not a field under any name.
+impl Event for Ftp {
+    fn kind(&self) -> RawEventKind {
+        RawEventKind::Ftp
+    }
+
+    fn field(&self, name: &str) -> Vec<FieldValue<'_>> {
+        if let Some(values) = connection_field!(self, name) {
+            return values;
+        }
+        match name {
+            "user" => text(&self.user),
+            "commands.command" => texts(self.commands.iter().map(|c| &c.command)),
+            "commands.reply_code" => texts(self.commands.iter().map(|c| &c.reply_code)),
+            "commands.file" => texts(self.commands.iter().map(|c| &c.file)),
+            "commands.file_size" => self
+                .commands
+                .iter()
+                .map(|c| wide_value(c.file_size))
+                .collect(),
             _ => Vec::new(),
         }
     }

@@ -112,9 +112,6 @@ fn insert_columns_without_fields(kind: RawEventKind, data: &mut serde_json::Map<
             data.insert("file_sha256".into(), json!([]));
             data.insert("omitted_files".into(), json!(0));
         }
-        RawEventKind::Tls => {
-            data.insert("ja4".into(), json!(""));
-        }
         _ => {}
     }
 }
@@ -505,7 +502,6 @@ mod tests {
                 "resp_missed_bytes",
                 "file_sha256",
                 "omitted_files",
-                "ja4",
                 "origin",
             ] {
                 assert!(!record.missing.contains(column), "{column}");
@@ -515,6 +511,15 @@ mod tests {
                 Some(FieldValue::Int(1234))
             ));
         }
+        // EVE has no `ja4`, which is a rule field: it is unavailable, not empty.
+        let record = make(&json!({"event_type":"tls","tls":{}}), &flow())
+            .unwrap()
+            .unwrap();
+        assert!(record.missing.contains("ja4"));
+        assert_eq!(
+            record.value.field("ja4"),
+            vec![FieldValue::Bytes(b"".as_slice().into())]
+        );
         let record = make(&json!({"event_type":"http","http":{}}), &flow())
             .unwrap()
             .unwrap();

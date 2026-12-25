@@ -1160,6 +1160,155 @@ fn connection_protocols_and_header_directions() {
     }
 }
 
+/// A `Conn` record between two addresses.
+fn conn_between(orig: &str, resp: &str, proto: i64) -> TestEvent {
+    TestEvent::new(RawEventKind::Conn)
+        .addr("orig_addr", orig)
+        .addr("resp_addr", resp)
+        .int("orig_port", 50000)
+        .int("resp_port", 80)
+        .int("proto", proto)
+}
+
+#[test]
+fn ip6_and_icmpv6_headers_match_connections() {
+    let v4 = ("10.0.0.1", "198.51.100.2");
+    let v6 = ("2001:db8:1::1", "2001:db8:2::2");
+    for arrow in ["->", "<>"] {
+        let compiled_for = |protocol: &str| {
+            let converted = convert(&rule(
+                90001,
+                &format!("{protocol} any any {arrow} any any"),
+                "",
+            ));
+            assert_eq!(converted.rules.len(), 1, "{:?}", converted.summary);
+            assert_eq!(converted.rules[0].kind(), RawEventKind::Conn);
+            assert!(unknown_fields(&converted.rules[0]).unwrap().is_empty());
+            compile(converted.rules).unwrap()
+        };
+        let ip6 = compiled_for("ip6");
+        let icmpv6 = compiled_for("icmpv6");
+        let icmp = compiled_for("icmp");
+        for proto in [0, 1, 6, 17, 58, 99] {
+            for (orig, resp, both_v6) in [
+                (v4.0, v4.1, false),
+                (v6.0, v6.1, true),
+                (v6.1, v6.0, true),
+                (v4.0, v6.1, false),
+                (v6.0, v4.1, false),
+            ] {
+                let event = conn_between(orig, resp, proto);
+                let hit = |compiled| !matched_ids(compiled, &event, &[]).is_empty();
+                assert_eq!(hit(&ip6), both_v6, "ip6 {arrow} {orig} {resp} {proto}");
+                assert_eq!(hit(&icmpv6), proto == 58, "icmpv6 {arrow} {orig} {proto}");
+                assert_eq!(hit(&icmp), proto == 1, "icmp {arrow} {orig} {proto}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ip6_headers_keep_addresses_and_ports() {
+    for arrow in ["->", "<>"] {
+        // With a flow direction, only `<>` also matches the swapped endpoints.
+        let converted = convert(&rule(
+            90001,
+            &format!("ip6 2001:db8:1::/48 50000 {arrow} [2001:db8:2::/48,198.51.100.0/24] 80"),
+            "flow:to_server;",
+        ));
+        assert_eq!(converted.rules.len(), 1, "{:?}", converted.summary);
+        let compiled = compile(converted.rules).unwrap();
+        let hit = |event: &TestEvent| !matched_ids(&compiled, event, &[]).is_empty();
+        assert!(hit(&conn_between("2001:db8:1::1", "2001:db8:2::2", 6)));
+        assert!(!hit(&conn_between("2001:db8:3::1", "2001:db8:2::2", 6)));
+        // The listed IPv4 range does not make an IPv4 endpoint match.
+        assert!(!hit(&conn_between("2001:db8:1::1", "198.51.100.2", 6)));
+        let swapped = TestEvent::new(RawEventKind::Conn)
+            .addr("orig_addr", "2001:db8:2::2")
+            .addr("resp_addr", "2001:db8:1::1")
+            .int("orig_port", 80)
+            .int("resp_port", 50000)
+            .int("proto", 6);
+        assert_eq!(hit(&swapped), arrow == "<>");
+        let other_port = TestEvent::new(RawEventKind::Conn)
+            .addr("orig_addr", "2001:db8:1::1")
+            .addr("resp_addr", "2001:db8:2::2")
+            .int("orig_port", 50000)
+            .int("resp_port", 81)
+            .int("proto", 6);
+        assert!(!hit(&other_port));
+    }
+}
+
+#[test]
+fn ip6_accepts_application_buffers_and_icmpv6_does_not() {
+    for arrow in ["->", "<>"] {
+        let converted = convert(&rule(
+            90001,
+            &format!("ip6 any any {arrow} any any"),
+            r#"dns.query; content:"needle";"#,
+        ));
+        assert_eq!(converted.rules.len(), 1, "{:?}", converted.summary);
+        assert_eq!(converted.rules[0].kind(), RawEventKind::Dns);
+        let compiled = compile(converted.rules).unwrap();
+        for (orig, resp, hit) in [
+            ("2001:db8::1", "2001:db8::2", true),
+            ("10.0.0.1", "198.51.100.2", false),
+        ] {
+            for (query, matches) in [("needle", hit), ("other", false)] {
+                for proto in [6, 17] {
+                    let event = TestEvent::new(RawEventKind::Dns)
+                        .addr("orig_addr", orig)
+                        .addr("resp_addr", resp)
+                        .int("proto", proto)
+                        .text("query", &[query]);
+                    assert_eq!(!matched_ids(&compiled, &event, &[]).is_empty(), matches);
+                }
+            }
+        }
+        for protocol in ["icmp", "icmpv6"] {
+            dropped(
+                &format!("{protocol} any any {arrow} any any"),
+                r#"dns.query; content:"needle";"#,
+                reason::MIXED_KINDS,
+            );
+        }
+    }
+}
+
+#[test]
+fn ip6_and_icmpv6_rules_keep_their_other_reasons() {
+    for protocol in ["ip6", "icmpv6"] {
+        for (options, expected) in [
+            ("flowbits:isset,state;", reason::NEEDS_STATE),
+            ("itype:128;", reason::PAYLOAD_OR_PACKET_CONDITION),
+            ("content:\"raw\";", reason::RAW_PAYLOAD),
+            ("flow:to_server,to_client;", reason::MIXED_DIRECTIONS),
+        ] {
+            dropped(&format!("{protocol} any any -> any any"), options, expected);
+        }
+        dropped(
+            &format!("{protocol} $NO_SUCH_VARIABLE any -> any any"),
+            "",
+            reason::PLACEHOLDER_VALUE_MISSING,
+        );
+    }
+    // Buffers of two kinds do not fit one record, whatever the header is.
+    dropped(
+        "ip6 any any -> any any",
+        r#"dns.query; content:"a"; http.uri; content:"b";"#,
+        reason::MIXED_KINDS,
+    );
+    // Other spellings are not taken for either.
+    for protocol in ["ip4", "ipv4", "ipv6", "icmpv4", "icmp6"] {
+        dropped(
+            &format!("{protocol} any any -> any any"),
+            "",
+            reason::MIXED_KINDS,
+        );
+    }
+}
+
 #[test]
 fn transport_headers_keep_protocol_checks_on_buffer_rules() {
     for (protocol, number) in [

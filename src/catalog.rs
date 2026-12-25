@@ -114,6 +114,7 @@ const TLS: &[&str] = connection_fields![
     "issuer_org_unit_name",
     "issuer_common_name",
     "last_alert",
+    "ja4",
     "subject.joined",
     "issuer.joined",
 ];
@@ -137,6 +138,43 @@ const SSH: &[&str] = connection_fields![
     "client.software",
     "server.proto",
     "server.software",
+];
+
+/// The rule fields of an `Smb` record.
+const SMB: &[&str] = connection_fields!["command", "path", "service", "file_name", "file_size"];
+
+/// The rule fields of an `Rdp` record.
+const RDP: &[&str] = connection_fields!["cookie"];
+
+/// The rule fields of an `Ldap` record. `argument` can hold a password, so
+/// it must stay out.
+const LDAP: &[&str] = connection_fields!["version", "result", "diagnostic_message", "object"];
+
+/// The rule fields of a `Kerberos` record.
+const KERBEROS: &[&str] = connection_fields![
+    "msg_type",
+    "error_code",
+    "client_realm",
+    "cname",
+    "realm",
+    "sname",
+    "ticket_etype",
+];
+
+/// The rule fields of an `Ntlm` record.
+const NTLM: &[&str] = connection_fields!["username", "hostname", "domainname", "success"];
+
+/// The rule fields of a `DceRpc` record: `operation`, made from `context`
+/// and `request`.
+const DCE_RPC: &[&str] = connection_fields!["operation"];
+
+/// The rule fields of an `Ftp` record. `password` must stay out.
+const FTP: &[&str] = connection_fields![
+    "user",
+    "commands.command",
+    "commands.reply_code",
+    "commands.file",
+    "commands.file_size",
 ];
 
 const PROCESS_CREATE: &[&str] = &[
@@ -602,15 +640,19 @@ pub(crate) fn sysmon_event_title(kind: RawEventKind) -> Option<&'static str> {
 /// `ad_flag`, `cd_flag`, `answers`, `authorities`, `additionals` and `edns`
 /// are not rule fields. Neither are `continued`, `orig_missed_bytes` and
 /// `resp_missed_bytes` of `Conn`, `file_sha256` and `omitted_files` of
-/// `Http`, `ja4` of `Tls`, and `origin`, with the columns inside it, of all
-/// five network kinds.
+/// `Http`, and `origin`, with the columns inside it, of every network kind.
+/// `smb`, `rdp`, `ldap`, `kerberos`, `ntlm`, `dce_rpc` and `ftp` have only
+/// the connection fields and the fields the [crate documentation](crate#fields)
+/// lists; their other columns, `password` of `Ftp` and `argument` of `Ldap`
+/// among them, are not rule fields.
 /// Every Sysmon kind's derived field is `event_id`; the service state,
 /// config change and error kinds also have `event_title`.
-/// The catalog covers the five network kinds, every Sysmon
-/// kind, Windows event logs, journald, auditd, AMSI, ETW and the five macOS
-/// kinds. Dynamic names are described by [`catalog_field_prefixes`]. Host
-/// columns exclude `endpoint`; ETW also excludes its `properties` container
-/// from the fixed columns, and `MacosEvent` its `fields` container.
+/// The catalog covers the twelve network kinds `conn`, `dns`, `http`, `tls`,
+/// `ssh`, `smb`, `rdp`, `ldap`, `kerberos`, `ntlm`, `dce_rpc` and `ftp`, every
+/// Sysmon kind, Windows event logs, journald, auditd, AMSI, ETW and the five
+/// macOS kinds. Dynamic names are described by [`catalog_field_prefixes`].
+/// Host columns exclude `endpoint`; ETW also excludes its `properties`
+/// container from the fixed columns, and `MacosEvent` its `fields` container.
 #[must_use]
 pub fn catalog_fields(kind: RawEventKind) -> Option<&'static [&'static str]> {
     match kind {
@@ -619,6 +661,13 @@ pub fn catalog_fields(kind: RawEventKind) -> Option<&'static [&'static str]> {
         RawEventKind::Http => Some(HTTP),
         RawEventKind::Tls => Some(TLS),
         RawEventKind::Ssh => Some(SSH),
+        RawEventKind::Smb => Some(SMB),
+        RawEventKind::Rdp => Some(RDP),
+        RawEventKind::Ldap => Some(LDAP),
+        RawEventKind::Kerberos => Some(KERBEROS),
+        RawEventKind::Ntlm => Some(NTLM),
+        RawEventKind::DceRpc => Some(DCE_RPC),
+        RawEventKind::Ftp => Some(FTP),
         RawEventKind::ProcessCreate => Some(PROCESS_CREATE),
         RawEventKind::FileCreateTime => Some(FILE_CREATION_TIME_CHANGED),
         RawEventKind::NetworkConnect => Some(NETWORK_CONNECTION),
@@ -752,6 +801,13 @@ mod tests {
             RawEventKind::Http,
             RawEventKind::Tls,
             RawEventKind::Ssh,
+            RawEventKind::Smb,
+            RawEventKind::Rdp,
+            RawEventKind::Ldap,
+            RawEventKind::Kerberos,
+            RawEventKind::Ntlm,
+            RawEventKind::DceRpc,
+            RawEventKind::Ftp,
         ] {
             let fields = catalog_fields(kind).unwrap();
             let unique: BTreeSet<_> = fields.iter().collect();

@@ -13,9 +13,10 @@ Early development. The crate reads rules in its Sigma-based format,
 Clumit Sigma, stores one source's rules as a versioned bundle, compiles
 rules with vectorscan and matches events against them through an event
 interface. `giganto-client`'s network records (`Conn`, `Dns`, `Http`,
-`Tls`, `Ssh`) implement that interface, with derived fields such as a
-normalized URI and an unpacked body, and a catalog of their fields lets
-a converter check the fields a rule uses. The crate documentation
+`Tls`, `Ssh`, `Smb`, `Rdp`, `Ldap`, `Kerberos`, `Ntlm`, `DceRpc`, `Ftp`)
+implement that interface, with derived fields such as a normalized URI
+and an unpacked body, and a catalog of their fields lets a converter
+check the fields a rule uses. The crate documentation
 describes the format, the fields and how values are normalized.
 
 ET Open Suricata 7.0.3 bundles can be converted with `convert_et_open`;

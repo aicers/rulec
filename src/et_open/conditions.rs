@@ -8,6 +8,8 @@ use super::{
 };
 use crate::{Cidr, HEADER_BLOCK_HEADERS, reason};
 
+/// The range holding every IPv6 address and no IPv4 address.
+const ANY_IPV6: &str = "::/0";
 const ANY_BYTE: &str = r"[\x00-\xff]";
 
 #[derive(Default)]
@@ -327,10 +329,16 @@ pub(super) fn build(
             "tcp" | "tcp-pkt" | "tcp-stream" => Some(6),
             "udp" => Some(17),
             "icmp" if kind == "conn" => Some(1),
+            "icmpv6" if kind == "conn" => Some(58),
             _ => None,
         };
         if let Some(proto) = proto {
             branch.push(detection.leaf("proto", "", &proto.to_string()));
+        }
+        if header.protocol == "ip6" {
+            for field in ["orig_addr", "resp_addr"] {
+                branch.push(detection.leaf(field, "|cidr", &quote(ANY_IPV6)));
+            }
         }
         branches.push(and(branch));
     }

@@ -14,7 +14,10 @@ use common::rule_text_with;
 use flate2::{Compression, write::GzEncoder};
 use giganto_client::{
     RawEventKind,
-    ingest::network::{CaptureOrigin, Conn, Dns, DnsRecordData, DnsResourceRecord, Http, Ssh, Tls},
+    ingest::network::{
+        CaptureOrigin, Conn, DceRpc, DceRpcContext, Dns, DnsRecordData, DnsResourceRecord, Ftp,
+        FtpCommand, Http, Kerberos, Ldap, Ntlm, Rdp, Smb, Ssh, Tls,
+    },
 };
 use rulec::{
     Cidr, Event, FieldStatus, FieldValue, KindNotCataloged, ReadError, Rule,
@@ -23,12 +26,19 @@ use rulec::{
     unknown_fields,
 };
 
-const KINDS: [RawEventKind; 5] = [
+const KINDS: [RawEventKind; 12] = [
     RawEventKind::Conn,
     RawEventKind::Dns,
     RawEventKind::Http,
     RawEventKind::Tls,
     RawEventKind::Ssh,
+    RawEventKind::Smb,
+    RawEventKind::Rdp,
+    RawEventKind::Ldap,
+    RawEventKind::Kerberos,
+    RawEventKind::Ntlm,
+    RawEventKind::DceRpc,
+    RawEventKind::Ftp,
 ];
 
 fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
@@ -249,6 +259,176 @@ fn ssh() -> Ssh {
     }
 }
 
+/// Returns a record of `$kind` with the connection columns and `origin`
+/// filled, and the given columns.
+macro_rules! network_record {
+    ($kind:ident { $($column:ident: $value:expr),* $(,)? }) => {
+        $kind {
+            orig_addr: v4(10, 0, 0, 7),
+            orig_port: 50_100,
+            resp_addr: "2001:db8::7".parse().unwrap(),
+            resp_port: 4_000,
+            proto: 6,
+            start_time: 21,
+            duration: 22,
+            orig_pkts: 23,
+            resp_pkts: 24,
+            orig_l2_bytes: 25,
+            resp_l2_bytes: u64::MAX,
+            $($column: $value,)*
+            origin: origin(),
+        }
+    };
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(ToString::to_string).collect()
+}
+
+fn smb() -> Smb {
+    network_record!(Smb {
+        command: 5,
+        path: r"\\files\share".to_string(),
+        service: "A:".to_string(),
+        file_name: "report.docx".to_string(),
+        file_size: 4096,
+        resource_type: 1,
+        fid: [1; 16],
+        create_time: 1,
+        access_time: 2,
+        write_time: 3,
+        change_time: 4,
+        dialect: 0x0311,
+        status: 0xc000_0022,
+        session_id: 5,
+        tree_id: 6,
+        user: "alice".to_string(),
+        domain: "CORP".to_string(),
+        desired_access: 7,
+        create_disposition: 1,
+        create_action: 1,
+        read_bytes: 8,
+        write_bytes: 9,
+        new_file_name: "renamed.docx".to_string(),
+        deleted: true,
+        encrypted: true,
+        continued: true,
+        previous_session_id: 10,
+        server_guid: [2; 16],
+    })
+}
+
+fn rdp() -> Rdp {
+    network_record!(Rdp {
+        cookie: "mstshash=admin".to_string(),
+    })
+}
+
+fn ldap() -> Ldap {
+    network_record!(Ldap {
+        message_id: 11,
+        version: 3,
+        opcode: strings(&["bind", "search"]),
+        result: strings(&["invalidCredentials", "success"]),
+        diagnostic_message: strings(&["80090308", ""]),
+        object: strings(&["cn=admin,dc=corp", "dc=corp"]),
+        argument: strings(&["simple secret", "(uid=*)"]),
+        times: vec![1, 2],
+        omitted_operations: 12,
+    })
+}
+
+fn kerberos() -> Kerberos {
+    network_record!(Kerberos {
+        client_time: 1,
+        server_time: 2,
+        error_code: 25,
+        client_realm: "CLIENT.CORP".to_string(),
+        cname_type: 1,
+        cname: strings(&["alice", "admin"]),
+        realm: "CORP".to_string(),
+        sname_type: 2,
+        sname: strings(&["krbtgt", "CORP"]),
+        msg_type: 13,
+        preauth: 2,
+        req_etypes: vec![18, 17],
+        enc_part_etype: Some(18),
+        ticket_etype: Some(23),
+    })
+}
+
+fn ntlm() -> Ntlm {
+    network_record!(Ntlm {
+        protocol: "smb".to_string(),
+        username: "bob".to_string(),
+        hostname: "WS01".to_string(),
+        domainname: "CORP".to_string(),
+        success: "GSS API/SPNEGO Reject".to_string(),
+    })
+}
+
+/// The endpoint mapper's interface, as the packet holds it.
+const EPMAPPER: u128 = 0x0883_AFE1_1F5D_C911_91A4_0800_2B14_A0FA;
+/// The service control manager's interface, as the packet holds it.
+const SVCCTL: u128 = 0x81BB_7A36_4498_F135_AD32_98F0_3800_1003;
+
+fn context(id: u16, abstract_syntax: u128) -> DceRpcContext {
+    DceRpcContext {
+        id,
+        abstract_syntax,
+        abstract_major: 3,
+        abstract_minor: 0,
+        transfer_syntax: 0x045D_888A_EB1C_C911_9FE8_0800_2B10_4860,
+        transfer_major: 2,
+        transfer_minor: 0,
+        acceptance: 0,
+        reason: 0,
+    }
+}
+
+fn dce_rpc_with(context: Vec<DceRpcContext>, request: &[&str]) -> DceRpc {
+    network_record!(DceRpc {
+        context: context,
+        request: strings(request),
+        omitted_contexts: 13,
+        omitted_requests: 14,
+    })
+}
+
+fn dce_rpc() -> DceRpc {
+    dce_rpc_with(vec![context(0, EPMAPPER)], &["0:3"])
+}
+
+fn ftp_command(command: &str, reply_code: &str, file: &str, file_size: u64) -> FtpCommand {
+    FtpCommand {
+        command: command.to_string(),
+        reply_code: reply_code.to_string(),
+        reply_msg: "Transfer complete".to_string(),
+        data_passive: true,
+        data_orig_addr: v4(10, 0, 0, 7),
+        data_resp_addr: v4(10, 0, 0, 8),
+        data_resp_port: 20,
+        file: file.to_string(),
+        file_size,
+        file_id: "F1".to_string(),
+        time: 15,
+        file_sha256: "a1".repeat(32),
+        user: "command-user".to_string(),
+    }
+}
+
+fn ftp() -> Ftp {
+    network_record!(Ftp {
+        user: "carol".to_string(),
+        password: "hunter2".to_string(),
+        commands: vec![
+            ftp_command("RETR", "226", "a.txt", 10),
+            ftp_command("STOR", "550", "", u64::MAX),
+        ],
+        part: 2,
+    })
+}
+
 fn b(value: &str) -> FieldValue<'static> {
     FieldValue::Bytes(Cow::Owned(value.as_bytes().to_vec()))
 }
@@ -270,7 +450,9 @@ fn owned(values: Vec<FieldValue<'_>>) -> Vec<FieldValue<'static>> {
 
 /// Returns the column names of a record, as serde writes them.
 fn columns<T: serde::Serialize>(record: &T) -> Vec<String> {
-    let serde_json::Value::Object(map) = serde_json::to_value(record).unwrap() else {
+    // Through text, since `to_value` rejects a `u128` past `u64::MAX`.
+    let text = serde_json::to_string(record).unwrap();
+    let serde_json::Value::Object(map) = serde_json::from_str(&text).unwrap() else {
         panic!("a record is not a JSON object");
     };
     map.keys().cloned().collect()
@@ -298,8 +480,60 @@ fn columns_not_exposed(kind: RawEventKind) -> &'static [&'static str] {
             "origin",
         ],
         RawEventKind::Http => &["file_sha256", "omitted_files", "origin"],
-        RawEventKind::Tls => &["ja4", "origin"],
-        RawEventKind::Ssh => &["origin"],
+        RawEventKind::Tls | RawEventKind::Ssh | RawEventKind::Rdp => &["origin"],
+        RawEventKind::Smb => &[
+            "resource_type",
+            "fid",
+            "create_time",
+            "access_time",
+            "write_time",
+            "change_time",
+            "dialect",
+            "status",
+            "session_id",
+            "tree_id",
+            "user",
+            "domain",
+            "desired_access",
+            "create_disposition",
+            "create_action",
+            "read_bytes",
+            "write_bytes",
+            "new_file_name",
+            "deleted",
+            "encrypted",
+            "continued",
+            "previous_session_id",
+            "server_guid",
+            "origin",
+        ],
+        RawEventKind::Ldap => &[
+            "message_id",
+            "opcode",
+            "argument",
+            "times",
+            "omitted_operations",
+            "origin",
+        ],
+        RawEventKind::Kerberos => &[
+            "client_time",
+            "server_time",
+            "cname_type",
+            "sname_type",
+            "preauth",
+            "req_etypes",
+            "enc_part_etype",
+            "origin",
+        ],
+        RawEventKind::Ntlm => &["protocol", "origin"],
+        RawEventKind::DceRpc => &[
+            "context",
+            "request",
+            "omitted_contexts",
+            "omitted_requests",
+            "origin",
+        ],
+        RawEventKind::Ftp => &["password", "commands", "part", "origin"],
         _ => panic!("{kind:?} has no network record in the catalog"),
     }
 }
@@ -364,6 +598,22 @@ fn catalog_covers_every_column() {
         ],
         &[],
     );
+    check_catalog(&smb(), &[], &[]);
+    check_catalog(&rdp(), &[], &[]);
+    check_catalog(&ldap(), &[], &[]);
+    check_catalog(&kerberos(), &[], &[]);
+    check_catalog(&ntlm(), &[], &[]);
+    check_catalog(&dce_rpc(), &["operation"], &[]);
+    check_catalog(
+        &ftp(),
+        &[
+            "commands.command",
+            "commands.reply_code",
+            "commands.file",
+            "commands.file_size",
+        ],
+        &[],
+    );
 }
 
 /// Checks that no column [`columns_not_exposed`] names, and no name of a
@@ -394,6 +644,13 @@ fn columns_not_exposed_are_not_fields() {
     check_not_exposed(&http());
     check_not_exposed(&tls());
     check_not_exposed(&ssh());
+    check_not_exposed(&smb());
+    check_not_exposed(&rdp());
+    check_not_exposed(&ldap());
+    check_not_exposed(&kerberos());
+    check_not_exposed(&ntlm());
+    check_not_exposed(&dce_rpc());
+    check_not_exposed(&ftp());
 }
 
 #[test]
@@ -416,6 +673,13 @@ fn kinds_and_catalog_answers() {
     assert_eq!(http().kind(), RawEventKind::Http);
     assert_eq!(tls().kind(), RawEventKind::Tls);
     assert_eq!(ssh().kind(), RawEventKind::Ssh);
+    assert_eq!(smb().kind(), RawEventKind::Smb);
+    assert_eq!(rdp().kind(), RawEventKind::Rdp);
+    assert_eq!(ldap().kind(), RawEventKind::Ldap);
+    assert_eq!(kerberos().kind(), RawEventKind::Kerberos);
+    assert_eq!(ntlm().kind(), RawEventKind::Ntlm);
+    assert_eq!(dce_rpc().kind(), RawEventKind::DceRpc);
+    assert_eq!(ftp().kind(), RawEventKind::Ftp);
     for kind in KINDS {
         assert!(catalog_fields(kind).is_some());
         assert_eq!(field_status(kind, "orig_addr"), FieldStatus::Known);
@@ -429,7 +693,6 @@ fn kinds_and_catalog_answers() {
         FieldStatus::NotInKind
     );
     for kind in [
-        RawEventKind::Smb,
         RawEventKind::Smtp,
         RawEventKind::Log,
         RawEventKind::TcpSyn,
@@ -449,11 +712,7 @@ fn kinds_and_catalog_answers() {
     }
     // Columns of kinds without a catalog are not rule fields either.
     for (kind, column) in [
-        (RawEventKind::Ftp, "part"),
         (RawEventKind::Nfs, "part"),
-        (RawEventKind::DceRpc, "omitted_contexts"),
-        (RawEventKind::DceRpc, "omitted_requests"),
-        (RawEventKind::Ldap, "omitted_operations"),
         (RawEventKind::Mqtt, "omitted_subscriptions"),
     ] {
         assert_eq!(catalog_fields(kind), None);
@@ -751,12 +1010,12 @@ fn rules_naming_unknown_fields() {
     );
     let uncataloged = rule(
         "uncataloged",
-        "smb",
+        "smtp",
         "    sel:\n        Image|endswith: '\\cmd.exe'\n    condition: sel\n",
     );
     assert_eq!(
         unknown_fields(&uncataloged),
-        Err(KindNotCataloged(RawEventKind::Smb))
+        Err(KindNotCataloged(RawEventKind::Smtp))
     );
 }
 
@@ -786,6 +1045,395 @@ fn ids<E: Event>(rules: &[Rule], event: &E, home_net: &[Cidr]) -> Vec<String> {
         .iter()
         .map(|m| m.rule().source_rule_id().to_string())
         .collect()
+}
+
+#[test]
+fn new_kinds_have_only_the_documented_fields() {
+    const CONNECTION: [&str; 11] = [
+        "orig_addr",
+        "orig_port",
+        "resp_addr",
+        "resp_port",
+        "proto",
+        "start_time",
+        "duration",
+        "orig_pkts",
+        "resp_pkts",
+        "orig_l2_bytes",
+        "resp_l2_bytes",
+    ];
+    fn check<E: Event>(record: &E, expected: &[(&str, Vec<FieldValue<'_>>)]) {
+        let kind = record.kind();
+        let names: Vec<_> = CONNECTION
+            .into_iter()
+            .chain(expected.iter().map(|(name, _)| *name))
+            .collect();
+        assert_eq!(catalog_fields(kind).unwrap(), names, "{kind:?}");
+        assert!(catalog_field_prefixes(kind).is_empty());
+        for (name, values) in expected {
+            assert_eq!(&record.field(name), values, "{kind:?} {name}");
+        }
+        for (name, value) in [
+            ("orig_addr", FieldValue::Addr(v4(10, 0, 0, 7))),
+            (
+                "resp_addr",
+                FieldValue::Addr("2001:db8::7".parse().unwrap()),
+            ),
+            ("orig_port", i(50_100)),
+            ("resp_port", i(4_000)),
+            ("proto", i(6)),
+            ("start_time", i(21)),
+            ("duration", i(22)),
+            ("orig_pkts", i(23)),
+            ("resp_pkts", i(24)),
+            ("orig_l2_bytes", i(25)),
+            ("resp_l2_bytes", b("18446744073709551615")),
+        ] {
+            assert_eq!(record.field(name), vec![value], "{kind:?} {name}");
+        }
+    }
+    check(
+        &smb(),
+        &[
+            ("command", vec![i(5)]),
+            ("path", vec![b(r"\\files\share")]),
+            ("service", vec![b("A:")]),
+            ("file_name", vec![b("report.docx")]),
+            ("file_size", vec![i(4096)]),
+        ],
+    );
+    check(&rdp(), &[("cookie", vec![b("mstshash=admin")])]);
+    check(
+        &ldap(),
+        &[
+            ("version", vec![i(3)]),
+            ("result", vec![b("invalidCredentials"), b("success")]),
+            ("diagnostic_message", vec![b("80090308"), b("")]),
+            ("object", vec![b("cn=admin,dc=corp"), b("dc=corp")]),
+        ],
+    );
+    check(
+        &kerberos(),
+        &[
+            ("msg_type", vec![i(13)]),
+            ("error_code", vec![i(25)]),
+            ("client_realm", vec![b("CLIENT.CORP")]),
+            ("cname", vec![b("alice"), b("admin")]),
+            ("realm", vec![b("CORP")]),
+            ("sname", vec![b("krbtgt"), b("CORP")]),
+            ("ticket_etype", vec![i(23)]),
+        ],
+    );
+    check(
+        &ntlm(),
+        &[
+            ("username", vec![b("bob")]),
+            ("hostname", vec![b("WS01")]),
+            ("domainname", vec![b("CORP")]),
+            ("success", vec![b("GSS API/SPNEGO Reject")]),
+        ],
+    );
+    check(
+        &dce_rpc(),
+        &[(
+            "operation",
+            vec![b("e1af8308-5d1f-11c9-91a4-08002b14a0fa:3")],
+        )],
+    );
+    // The user is the record's, not the one a command names.
+    check(
+        &ftp(),
+        &[
+            ("user", vec![b("carol")]),
+            ("commands.command", vec![b("RETR"), b("STOR")]),
+            ("commands.reply_code", vec![b("226"), b("550")]),
+            ("commands.file", vec![b("a.txt"), b("")]),
+            ("commands.file_size", vec![i(10), b("18446744073709551615")]),
+        ],
+    );
+}
+
+#[test]
+fn new_kinds_tell_empty_values_from_no_value() {
+    let empty = || vec![b("")];
+
+    let mut s = smb();
+    s.path.clear();
+    s.service.clear();
+    s.file_name.clear();
+    s.file_size = u64::MAX;
+    for name in ["path", "service", "file_name"] {
+        assert_eq!(s.field(name), empty(), "{name}");
+    }
+    assert_eq!(s.field("file_size"), vec![b("18446744073709551615")]);
+
+    let mut r = rdp();
+    r.cookie.clear();
+    assert_eq!(r.field("cookie"), empty());
+
+    let mut l = ldap();
+    l.result.clear();
+    l.diagnostic_message.clear();
+    l.object.clear();
+    for name in ["result", "diagnostic_message", "object"] {
+        assert!(l.field(name).is_empty(), "{name}");
+    }
+
+    let mut k = kerberos();
+    k.client_realm.clear();
+    k.realm.clear();
+    k.cname.clear();
+    k.sname.clear();
+    k.ticket_etype = None;
+    assert_eq!(k.field("client_realm"), empty());
+    assert_eq!(k.field("realm"), empty());
+    for name in ["cname", "sname", "ticket_etype"] {
+        assert!(k.field(name).is_empty(), "{name}");
+    }
+    k.ticket_etype = Some(-135);
+    assert_eq!(k.field("ticket_etype"), vec![i(-135)]);
+    k.error_code = u32::MAX;
+    assert_eq!(k.field("error_code"), vec![i(i64::from(u32::MAX))]);
+
+    let mut n = ntlm();
+    n.username.clear();
+    n.hostname.clear();
+    n.domainname.clear();
+    n.success.clear();
+    for name in ["username", "hostname", "domainname", "success"] {
+        assert_eq!(n.field(name), empty(), "{name}");
+    }
+
+    let mut f = ftp();
+    f.user.clear();
+    f.commands.clear();
+    assert_eq!(f.field("user"), empty());
+    for name in [
+        "commands.command",
+        "commands.reply_code",
+        "commands.file",
+        "commands.file_size",
+    ] {
+        assert!(f.field(name).is_empty(), "{name}");
+    }
+
+    let mut t = tls();
+    assert_eq!(
+        t.field("ja4"),
+        vec![b("t13d1516h2_8daaf6152771_e5627efa2ab1")]
+    );
+    t.ja4.clear();
+    assert_eq!(t.field("ja4"), empty());
+}
+
+/// The columns that hold passwords are out of reach under every name that
+/// could lead to them, and no field of the record gives their text.
+#[test]
+fn passwords_are_not_fields() {
+    fn check<E: Event>(record: &E, secret: &str, names: &[&str]) {
+        let kind = record.kind();
+        for name in names {
+            assert!(record.field(name).is_empty(), "{kind:?} {name}");
+            assert_eq!(field_status(kind, name), FieldStatus::NotInKind);
+        }
+        for name in catalog_fields(kind).unwrap() {
+            for value in record.field(name) {
+                let text = String::from_utf8(value.as_bytes().into_owned()).unwrap();
+                assert!(!text.contains(secret), "{kind:?} {name}");
+            }
+        }
+    }
+    check(&ftp(), "hunter2", &["password", "commands.password"]);
+    check(&ldap(), "secret", &["argument", "arguments", "password"]);
+    // Neither are the other columns of an FTP command.
+    check(
+        &ftp(),
+        "command-user",
+        &[
+            "commands",
+            "commands.",
+            "commands.reply_msg",
+            "commands.data_passive",
+            "commands.data_orig_addr",
+            "commands.data_resp_addr",
+            "commands.data_resp_port",
+            "commands.file_id",
+            "commands.time",
+            "commands.file_sha256",
+            "commands.user",
+        ],
+    );
+}
+
+const EPMAPPER_UUID: &str = "e1af8308-5d1f-11c9-91a4-08002b14a0fa";
+const SVCCTL_UUID: &str = "367abb81-9844-35f1-ad32-98f038001003";
+
+/// Checks the values of `operation`, given as interface and number.
+fn check_operations(record: &DceRpc, expected: &[(&str, u16)]) {
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|(uuid, number)| b(&format!("{uuid}:{number}")))
+        .collect();
+    assert_eq!(record.field("operation"), expected, "{:?}", record.request);
+}
+
+#[test]
+fn dce_rpc_operations_name_the_interface() {
+    // The same operation has the same value whatever id its connection uses.
+    check_operations(
+        &dce_rpc_with(vec![context(0, EPMAPPER)], &["0:3"]),
+        &[(EPMAPPER_UUID, 3)],
+    );
+    check_operations(
+        &dce_rpc_with(vec![context(7, EPMAPPER)], &["7:3"]),
+        &[(EPMAPPER_UUID, 3)],
+    );
+    // Two interfaces in one connection, in request order, with repeats.
+    check_operations(
+        &dce_rpc_with(
+            vec![context(0, EPMAPPER), context(1, SVCCTL)],
+            &["1:12", "0:3", "1:12", "1:65535"],
+        ),
+        &[
+            (SVCCTL_UUID, 12),
+            (EPMAPPER_UUID, 3),
+            (SVCCTL_UUID, 12),
+            (SVCCTL_UUID, 65535),
+        ],
+    );
+    // Leading zeros of a part are kept.
+    check_operations(
+        &dce_rpc_with(vec![context(0, 1)], &["0:0"]),
+        &[("00000000-0000-0000-0000-000000000001", 0)],
+    );
+}
+
+#[test]
+fn dce_rpc_operations_choose_the_first_known_context() {
+    check_operations(
+        &dce_rpc_with(
+            vec![context(0, 0), context(0, SVCCTL), context(0, EPMAPPER)],
+            &["0:1"],
+        ),
+        &[(SVCCTL_UUID, 1)],
+    );
+    // An unknown interface gives no value, and neither does a missing context.
+    check_operations(&dce_rpc_with(vec![context(0, 0)], &["0:1"]), &[]);
+    check_operations(
+        &dce_rpc_with(vec![context(0, SVCCTL)], &["1:1", "0:2"]),
+        &[(SVCCTL_UUID, 2)],
+    );
+    check_operations(&dce_rpc_with(Vec::new(), &["0:1"]), &[]);
+    check_operations(&dce_rpc_with(vec![context(0, SVCCTL)], &[]), &[]);
+    // Whether the server accepted the context does not matter.
+    let mut rejected = context(0, SVCCTL);
+    rejected.acceptance = 2;
+    rejected.reason = 1;
+    check_operations(
+        &dce_rpc_with(vec![rejected, context(0, EPMAPPER)], &["0:4"]),
+        &[(SVCCTL_UUID, 4)],
+    );
+}
+
+#[test]
+fn dce_rpc_operations_skip_malformed_requests() {
+    let malformed = [
+        "",
+        ":",
+        "0",
+        "0:",
+        ":3",
+        "0:3:4",
+        "+0:3",
+        "0:+3",
+        "0:-3",
+        " 0:3",
+        "0:3 ",
+        "0:0x3",
+        "0:a",
+        "a:3",
+        "0;3",
+        "65536:3",
+        "0:65536",
+        "0:\u{663}",
+    ];
+    for request in malformed {
+        check_operations(
+            &dce_rpc_with(vec![context(0, SVCCTL)], &["0:1", request, "0:2"]),
+            &[(SVCCTL_UUID, 1), (SVCCTL_UUID, 2)],
+        );
+    }
+}
+
+#[test]
+fn rules_match_the_new_kinds_and_ja4() {
+    fn check<E: Event>(record: &E, kind: &str, hits: &[&str], misses: &[&str]) {
+        let rules: Vec<_> = hits
+            .iter()
+            .map(|condition| ("hit", condition))
+            .chain(misses.iter().map(|condition| ("miss", condition)))
+            .map(|(id, condition)| rule(id, kind, &sel(&format!("        {condition}\n"))))
+            .collect();
+        for rule in &rules {
+            assert!(unknown_fields(rule).unwrap().is_empty(), "{kind}");
+        }
+        assert_eq!(ids(&rules, record, &[]), vec!["hit"; hits.len()], "{kind}");
+    }
+    // One value of several is enough for a condition to hold.
+    check(
+        &smb(),
+        "smb",
+        &["file_name|endswith: '.docx'", "command: 5"],
+        &["file_size|gt: 4096"],
+    );
+    check(
+        &rdp(),
+        "rdp",
+        &["cookie|contains: admin", "resp_addr|cidr: '2001:db8::/32'"],
+        &["cookie: ''"],
+    );
+    check(
+        &ldap(),
+        "ldap",
+        &["result: success", "object: 'dc=corp'", "version: 3"],
+        &["result: busy"],
+    );
+    check(
+        &kerberos(),
+        "kerberos",
+        &["cname: admin", "ticket_etype: 23", "sname: krbtgt"],
+        &["ticket_etype|lt: 0", "ticket_etype: null"],
+    );
+    check(
+        &ntlm(),
+        "ntlm",
+        &["success|endswith: Reject", "username: BOB"],
+        &["domainname: OTHER"],
+    );
+    check(
+        &dce_rpc_with(
+            vec![context(4, EPMAPPER), context(5, SVCCTL)],
+            &["4:3", "5:12"],
+        ),
+        "dce_rpc",
+        &[
+            "operation: '367abb81-9844-35f1-ad32-98f038001003:12'",
+            "operation|startswith: 'e1af8308-5d1f-11c9-91a4-08002b14a0fa:'",
+        ],
+        &["operation: '367abb81-9844-35f1-ad32-98f038001003:3'"],
+    );
+    check(
+        &ftp(),
+        "ftp",
+        &["commands.command: STOR", "commands.file_size|lte: 10"],
+        &["commands.command: DELE", "user: command-user"],
+    );
+    check(
+        &tls(),
+        "tls",
+        &["ja4: t13d1516h2_8daaf6152771_e5627efa2ab1"],
+        &["ja4: ''"],
+    );
 }
 
 #[test]
