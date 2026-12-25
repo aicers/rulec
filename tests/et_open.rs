@@ -1447,7 +1447,7 @@ fn record<T: serde::de::DeserializeOwned>(extra: serde_json::Value) -> T {
 
 fn http_record(method: &str, body: &[u8]) -> Http {
     record(
-        serde_json::json!({"method":method,"host":"Example.COM","uri":"/%41","referer":"","version":"1.1","user_agent":"","request_len":0,"response_len":0,"status_code":200,"status_msg":"OK","username":"","password":"","cookie":"","content_encoding":"","content_type":"","cache_control":"","filenames":[],"mime_types":[],"body":body,"state":"","request_header_names":[],"accept":"","connection":"","accept_encoding":"","accept_language":"","pragma":"","file_sha256":[]}),
+        serde_json::json!({"method":method,"host":"Example.COM","uri":"/%41","referer":"","version":"1.1","user_agent":"","request_len":0,"response_len":0,"status_code":200,"status_msg":"OK","username":"","password":"","cookie":"","content_encoding":"","content_type":"","cache_control":"","filenames":[],"mime_types":[],"body":body,"state":"","request_header_names":[],"accept":"","connection":"","accept_encoding":"","accept_language":"","pragma":"","file_sha256":[],"omitted_files":0}),
     )
 }
 

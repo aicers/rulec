@@ -533,8 +533,9 @@ pub(crate) fn sysmon_event_title(kind: RawEventKind) -> Option<&'static str> {
 /// These come only from `Dns::answer_texts()` and `Dns::answer_ttls()`;
 /// `ad_flag`, `cd_flag`, `answers`, `authorities`, `additionals` and `edns`
 /// are not rule fields. Neither are `continued`, `orig_missed_bytes` and
-/// `resp_missed_bytes` of `Conn`, `file_sha256` of `Http`, `ja4` of `Tls`,
-/// and `origin`, with the columns inside it, of all five network kinds.
+/// `resp_missed_bytes` of `Conn`, `file_sha256` and `omitted_files` of
+/// `Http`, `ja4` of `Tls`, and `origin`, with the columns inside it, of all
+/// five network kinds.
 /// Every Sysmon kind's derived field is `event_id`; the service state,
 /// config change and error kinds also have `event_title`.
 /// The catalog covers the five network kinds, every Sysmon

@@ -1033,6 +1033,7 @@ fn http() -> Http {
         pragma: "no-cache".to_string(),
         // One entry per file name; empty is unknown.
         file_sha256: vec![String::new(), String::new()],
+        omitted_files: 0,
         origin: CaptureOrigin::default(),
     }
 }

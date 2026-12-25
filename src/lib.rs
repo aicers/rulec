@@ -529,12 +529,12 @@
 //! `answer` and `ttl` derived from the answer section only; its structural
 //! columns `ad_flag`, `cd_flag`, `answers`, `authorities`, `additionals` and
 //! `edns` are not rule fields. Neither are `continued`, `orig_missed_bytes`
-//! and `resp_missed_bytes` of `Conn`, `file_sha256` of `Http`, `ja4` of
-//! `Tls`, and `origin` of all five kinds, with the `input_port`,
-//! `channel_vlan` and `vlan` inside it. [`catalog_fields`] lists the fields
-//! of each kind, [`field_status`] says whether a kind has a field, and
-//! [`unknown_fields`] names the fields a rule uses that its kind lacks. A
-//! name not in the catalog has no value.
+//! and `resp_missed_bytes` of `Conn`, `file_sha256` and `omitted_files` of
+//! `Http`, `ja4` of `Tls`, and `origin` of all five kinds, with the
+//! `input_port`, `channel_vlan` and `vlan` inside it. [`catalog_fields`]
+//! lists the fields of each kind, [`field_status`] says whether a kind has a
+//! field, and [`unknown_fields`] names the fields a rule uses that its kind
+//! lacks. A name not in the catalog has no value.
 //!
 //! | Kind | Columns | Derived fields |
 //! | --- | --- | --- |

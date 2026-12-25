@@ -175,6 +175,7 @@ fn http() -> Http {
         accept_language: "en-US".to_string(),
         pragma: "no-cache".to_string(),
         file_sha256: vec!["a1".repeat(32), "b2".repeat(32)],
+        omitted_files: 3,
         origin: origin(),
     }
 }
@@ -296,7 +297,7 @@ fn columns_not_exposed(kind: RawEventKind) -> &'static [&'static str] {
             "edns",
             "origin",
         ],
-        RawEventKind::Http => &["file_sha256", "origin"],
+        RawEventKind::Http => &["file_sha256", "omitted_files", "origin"],
         RawEventKind::Tls => &["ja4", "origin"],
         RawEventKind::Ssh => &["origin"],
         _ => panic!("{kind:?} has no network record in the catalog"),
@@ -444,6 +445,22 @@ fn kinds_and_catalog_answers() {
         assert_eq!(
             field_status(kind, "orig_addr"),
             FieldStatus::KindNotCataloged
+        );
+    }
+    // Columns of kinds without a catalog are not rule fields either.
+    for (kind, column) in [
+        (RawEventKind::Ftp, "part"),
+        (RawEventKind::Nfs, "part"),
+        (RawEventKind::DceRpc, "omitted_contexts"),
+        (RawEventKind::DceRpc, "omitted_requests"),
+        (RawEventKind::Ldap, "omitted_operations"),
+        (RawEventKind::Mqtt, "omitted_subscriptions"),
+    ] {
+        assert_eq!(catalog_fields(kind), None);
+        assert_eq!(
+            field_status(kind, column),
+            FieldStatus::KindNotCataloged,
+            "{kind:?} {column}"
         );
     }
 }

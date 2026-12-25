@@ -110,6 +110,7 @@ fn insert_columns_without_fields(kind: RawEventKind, data: &mut serde_json::Map<
         RawEventKind::Http => {
             // One hash per file name, and `filenames` is always empty here.
             data.insert("file_sha256".into(), json!([]));
+            data.insert("omitted_files".into(), json!(0));
         }
         RawEventKind::Tls => {
             data.insert("ja4".into(), json!(""));
@@ -503,6 +504,7 @@ mod tests {
                 "orig_missed_bytes",
                 "resp_missed_bytes",
                 "file_sha256",
+                "omitted_files",
                 "ja4",
                 "origin",
             ] {
