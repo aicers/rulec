@@ -65,6 +65,21 @@ impl FieldValue<'_> {
         }
     }
 
+    /// Returns the value read as a nonnegative decimal integer, if it is
+    /// one. A record gives an integer past `i64::MAX` as its text.
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Int(i) => u64::try_from(*i).ok(),
+            Self::Bytes(b) => std::str::from_utf8(b).ok()?.parse().ok(),
+            Self::Addr(_) => None,
+        }
+    }
+
+    /// Returns whether the value is an empty byte string.
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::Bytes(b) if b.is_empty())
+    }
+
     /// Returns the value read as an IP address, if it is one.
     pub(crate) fn as_addr(&self) -> Option<IpAddr> {
         match self {

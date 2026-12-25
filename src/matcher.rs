@@ -7,7 +7,7 @@ use vectorscan_rs::{BlockScanner, Scan};
 
 use crate::{
     cidr::Cidr,
-    compile::{CExpr, CTest, CompiledRules},
+    compile::{CExpr, CTest, CompiledRules, FieldDb},
     event::{Event, FieldValue},
     rule::Rule,
 };
@@ -103,54 +103,10 @@ impl<'a> Matcher<'a> {
         let Some(index) = compiled.kinds.get(&event.kind()) else {
             return Ok(Vec::new());
         };
-        let mut cx = Context {
-            values: HashMap::new(),
-            hits: HashSet::new(),
-            home_net,
-        };
+        let mut cx = Context::new(home_net);
         let mut candidates: Vec<u32> = index.always.clone();
 
-        for &db_index in &index.dbs {
-            let Some(db) = compiled.dbs.get(db_index) else {
-                continue;
-            };
-            let field = db.field.as_str();
-            cx.load(event, field);
-            let values = cx.values.get(field).map(Vec::as_slice).unwrap_or_default();
-            if values.is_empty() {
-                continue;
-            }
-            let scan_error = |e: vectorscan_rs::Error| MatchError::Scan {
-                field: field.to_string(),
-                message: e.to_string(),
-            };
-            let slot = self
-                .scanners
-                .get_mut(db_index)
-                .ok_or_else(|| MatchError::Scan {
-                    field: field.to_string(),
-                    message: "no scanner for the database".to_string(),
-                })?;
-            let scanner = match slot {
-                Some(scanner) => scanner,
-                None => slot.insert(BlockScanner::new(&db.db).map_err(scan_error)?),
-            };
-            for (value_index, value) in values.iter().enumerate() {
-                let bytes = value.as_bytes();
-                if u32::try_from(bytes.len()).is_err() {
-                    return Err(MatchError::ValueTooLong {
-                        field: field.to_string(),
-                    });
-                }
-                let hits = &mut cx.hits;
-                scanner
-                    .scan(&bytes, |id, _, _, _| {
-                        hits.insert((db_index, id, value_index));
-                        Scan::Continue
-                    })
-                    .map_err(scan_error)?;
-            }
-        }
+        cx.scan(&compiled.dbs, &index.dbs, &mut self.scanners, event)?;
         for (db_index, id, _) in &cx.hits {
             if let Some(owners) = compiled
                 .dbs
@@ -202,7 +158,7 @@ impl<'a> Matcher<'a> {
 }
 
 /// What matching knows about one event.
-struct Context<'a, 'e> {
+pub(crate) struct Context<'a, 'e> {
     values: HashMap<&'a str, Vec<FieldValue<'e>>>,
     /// (database, pattern id, value index) of every pattern match.
     hits: HashSet<(usize, u32, usize)>,
@@ -210,13 +166,76 @@ struct Context<'a, 'e> {
 }
 
 impl<'a, 'e> Context<'a, 'e> {
-    fn load<E: Event + ?Sized>(&mut self, event: &'e E, field: &'a str) {
+    pub(crate) fn new(home_net: &'e [Cidr]) -> Self {
+        Self {
+            values: HashMap::new(),
+            hits: HashSet::new(),
+            home_net,
+        }
+    }
+
+    /// Scans the values of the fields of the databases `indices` names and
+    /// records the pattern matches. `scanners` holds a slot for each of
+    /// `dbs`, filled the first time its database is scanned.
+    pub(crate) fn scan<E: Event + ?Sized>(
+        &mut self,
+        dbs: &'a [FieldDb],
+        indices: &[usize],
+        scanners: &mut [Option<BlockScanner<'a>>],
+        event: &'e E,
+    ) -> Result<(), MatchError> {
+        for &db_index in indices {
+            let Some(db) = dbs.get(db_index) else {
+                continue;
+            };
+            let field = db.field.as_str();
+            self.load(event, field);
+            let values = self
+                .values
+                .get(field)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if values.is_empty() {
+                continue;
+            }
+            let scan_error = |e: vectorscan_rs::Error| MatchError::Scan {
+                field: field.to_string(),
+                message: e.to_string(),
+            };
+            let slot = scanners.get_mut(db_index).ok_or_else(|| MatchError::Scan {
+                field: field.to_string(),
+                message: "no scanner for the database".to_string(),
+            })?;
+            let scanner = match slot {
+                Some(scanner) => scanner,
+                None => slot.insert(BlockScanner::new(&db.db).map_err(scan_error)?),
+            };
+            for (value_index, value) in values.iter().enumerate() {
+                let bytes = value.as_bytes();
+                if u32::try_from(bytes.len()).is_err() {
+                    return Err(MatchError::ValueTooLong {
+                        field: field.to_string(),
+                    });
+                }
+                let hits = &mut self.hits;
+                scanner
+                    .scan(&bytes, |id, _, _, _| {
+                        hits.insert((db_index, id, value_index));
+                        Scan::Continue
+                    })
+                    .map_err(scan_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load<E: Event + ?Sized>(&mut self, event: &'e E, field: &'a str) {
         self.values
             .entry(field)
             .or_insert_with(|| event.field(field));
     }
 
-    fn values(&self, field: &str) -> &[FieldValue<'e>] {
+    pub(crate) fn values(&self, field: &str) -> &[FieldValue<'e>] {
         self.values
             .get(field)
             .map(Vec::as_slice)
@@ -260,7 +279,7 @@ impl<'a, 'e> Context<'a, 'e> {
         }
     }
 
-    fn leaf(&self, field: &str, test: &CTest) -> bool {
+    pub(crate) fn leaf(&self, field: &str, test: &CTest) -> bool {
         let values = self.values(field);
         match test {
             CTest::Null => values.is_empty(),

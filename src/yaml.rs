@@ -78,8 +78,16 @@ impl Node {
     }
 }
 
-/// Parses `text` as exactly one YAML document.
-pub(crate) fn load(text: &str) -> Result<Node, String> {
+/// Why a text could not be loaded.
+struct LoadError {
+    message: String,
+    /// The line it was found on, unless `message` gives it.
+    line: Option<usize>,
+}
+
+/// Parses `text` as any number of YAML documents, in order. An anchor is
+/// known only in the document that defines it.
+fn documents(text: &str) -> Result<Vec<Node>, LoadError> {
     let mut builder = Builder::default();
     let mut parser = Parser::new_from_str(text);
     // `Parser::load` recurses once per nested collection, so a deeply
@@ -87,17 +95,36 @@ pub(crate) fn load(text: &str) -> Result<Node, String> {
     // refuse it. Pulling the events one by one keeps reading iterative and
     // stops it at the builder's first error.
     loop {
-        let (event, _mark) = parser.next_token().map_err(|e| e.to_string())?;
+        let (event, mark) = parser.next_token().map_err(|e| LoadError {
+            message: e.to_string(),
+            line: None,
+        })?;
         let end = event == Event::StreamEnd;
         builder.on_event(event);
-        if end || builder.error.is_some() {
-            break;
+        if let Some(message) = builder.error {
+            return Err(LoadError {
+                message,
+                line: Some(mark.line()),
+            });
+        }
+        if end {
+            return Ok(builder.docs);
         }
     }
-    if let Some(error) = builder.error {
-        return Err(error);
-    }
-    let mut docs = builder.docs;
+}
+
+/// Parses `text` as YAML documents, in order. An error says which line it
+/// was found on.
+pub(crate) fn load_all(text: &str) -> Result<Vec<Node>, String> {
+    documents(text).map_err(|e| match e.line {
+        Some(line) => format!("{} at line {line}", e.message),
+        None => e.message,
+    })
+}
+
+/// Parses `text` as exactly one YAML document.
+pub(crate) fn load(text: &str) -> Result<Node, String> {
+    let mut docs = documents(text).map_err(|e| e.message)?;
     match docs.len() {
         0 => Err("the text holds no YAML document".to_string()),
         1 => docs
@@ -334,11 +361,11 @@ impl Builder {
             return;
         }
         match ev {
-            Event::Nothing
-            | Event::StreamStart
-            | Event::StreamEnd
-            | Event::DocumentStart
-            | Event::DocumentEnd => {}
+            Event::Nothing | Event::StreamStart | Event::StreamEnd | Event::DocumentEnd => {}
+            // `next_token` keeps the parser's anchors from one document to
+            // the next, so an alias to an earlier document's anchor arrives
+            // as an event; forgetting the anchors here rejects it.
+            Event::DocumentStart => self.anchors.clear(),
             Event::Alias(id) => match self.anchors.get(&id) {
                 Some(anchored) => {
                     let total = self.alias_weight.saturating_add(anchored.weight);

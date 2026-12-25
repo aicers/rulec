@@ -8,6 +8,10 @@
 //! compile and match. Both run the same code, so a rule that passes the
 //! check runs the same way in the engine.
 //!
+//! It also reads [detection scenarios](#detection-scenarios), the detections
+//! customers write, and matches network records against their conditions
+//! ([`Scenario::from_yaml`], [`compile_scenarios`], [`ScenarioMatcher`]).
+//!
 //! This version reads the format ([`Rule::from_yaml`], [`read_rules`]),
 //! stores one source's rules as bytes ([`RuleBundle`]), compiles rules
 //! ([`compile`]) and matches events ([`Matcher`]) through the [`Event`]
@@ -360,7 +364,9 @@
 //! `logsource` names one kind of raw event: its `category` is the name
 //! `giganto-client`'s `RawEventKind` parses (`http`, `tls`,
 //! `process_create`, ...), and it has no `product` or `service`. Field names
-//! are those of the [`Event`] trait. Correlation rules are rejected.
+//! are those of the [`Event`] trait. Correlation rules are rejected; a
+//! [detection scenario](#detection-scenarios) is not a rule, and only
+//! [`Scenario::from_yaml`] reads one.
 //!
 //! ## Attributes
 //!
@@ -687,6 +693,204 @@
 //! (1 MiB), and unpacking stops there. Its documentation has the rules in
 //! full.
 //!
+//! # Detection scenarios
+//!
+//! A detection scenario is a detection a customer writes: conditions on one
+//! kind of network record, and the count of matching records that detects.
+//! It is exchanged as YAML, and [`Scenario::from_yaml`] accepts only what
+//! this section describes, which is what the form scenarios are written in
+//! can show. This crate reads scenarios and matches records against their
+//! conditions. Counting, windows and detections are the caller's, and so is
+//! leaving out records that are not to be counted.
+//!
+//! ```
+//! use rulec::{CountMethod, Scenario, SuppliedValues, compile_scenarios};
+//!
+//! let scenario = Scenario::from_yaml(
+//!     "\
+//! title: Large upload
+//! name: base
+//! logsource:
+//!   category: conn
+//! detection:
+//!   c1:
+//!     orig_addr|cidr: 10.20.0.0/16
+//!   c2:
+//!     resp_addr|cidr:
+//!       - 10.0.0.0/8
+//!       - 198.51.100.192/26
+//!   condition: c1 and not c2
+//! ---
+//! title: Large upload
+//! correlation:
+//!   type: value_sum
+//!   rules: [base]
+//!   group-by: [orig_addr, resp_addr]
+//!   timespan: 24h
+//!   condition:
+//!     field: orig_bytes
+//!     gte: 5000000000
+//! ",
+//! )?;
+//! assert_eq!(scenario.count(), CountMethod::ValueSum { field: "orig_bytes" });
+//!
+//! let compiled = compile_scenarios([scenario])?;
+//! assert!(compiled.excluded().is_empty());
+//! # let record: giganto_client::ingest::network::Conn = serde_json::from_str(r#"{
+//! #     "orig_addr": "10.20.0.1", "orig_port": 49152, "resp_addr": "192.0.2.10",
+//! #     "resp_port": 443, "proto": 6, "conn_state": "SF", "start_time": 0, "duration": 1,
+//! #     "service": "tls", "orig_bytes": 512, "resp_bytes": 1, "orig_pkts": 1,
+//! #     "resp_pkts": 1, "orig_l2_bytes": 1, "resp_l2_bytes": 1, "continued": false,
+//! #     "orig_missed_bytes": 0, "resp_missed_bytes": 0,
+//! #     "origin": {"input_port": "", "channel_vlan": null, "vlan": null}}"#)?;
+//! # let mut matches = 0;
+//! for found in compiled.matcher().matches(&record, SuppliedValues::default())? {
+//!     // `found.index()` is the position of the scenario passed in.
+//!     let counted = found.scenario().counted_values(&record);
+//! #   assert_eq!(counted, Some(rulec::CountedValues::Sum(vec![512])));
+//! #   matches += 1;
+//! }
+//! # assert_eq!(matches, 1);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! ## Form
+//!
+//! The text takes at most 16 KiB (16,384 bytes) and holds exactly two YAML
+//! documents. A key not named here is an error wherever it stands, and so
+//! are the tags `!bytes` and `!never`. An anchor is known only in its own
+//! document. `title` is the scenario's name: the same string in both
+//! documents, of 1 to 64 characters, without control characters or line
+//! breaks. Several scenarios may have the same name.
+//!
+//! The first document has `title`, `name` (always `base`), `logsource` and
+//! `detection`:
+//!
+//! - `logsource` has only `category`, one of `conn`, `dns`, `http`, `tls`,
+//!   `ssh`, `smb`, `rdp`, `ldap`, `kerberos`, `ntlm`, `dce_rpc` and `ftp`.
+//! - `detection` has 1 to 20 search identifiers, each a mapping of one field
+//!   condition, and `condition`, a string that names every one of them
+//!   exactly once, each alone or after `not`, joined by `and`.
+//!   An identifier has no spaces or parentheses, and is not `and`, `or`,
+//!   `not`, `of` or `them`.
+//! - A field condition has one value or a list of 1 to 200, one of which has
+//!   to match. The type of the field, which is the form of the values
+//!   records give, decides the comparisons it takes:
+//!
+//!   | Field | Comparisons | Value |
+//!   | --- | --- | --- |
+//!   | text | no modifier (equality), `contains`, `startswith`, `endswith`, `re` | a string |
+//!   | integer | no modifier (equality), `gt`, `gte`, `lt`, `lte` | an integer |
+//!   | address | `cidr` | a range or an address, as a string |
+//!   | any | `exists` | `true` alone, not in a list |
+//!
+//! A condition takes at most one modifier, so the sub-modifiers of `re` are
+//! not accepted. Comparisons mean what they mean in [Clumit
+//! Sigma](#clumit-sigma), case, backslashes, regular expressions, fields
+//! with several values or none and integers past [`i64::MAX`] included. But
+//! a value other than a regular expression cannot have a wildcard: `*` and
+//! `?` are written `\*` and `\?`. An empty string is refused as a value of
+//! `contains`, `startswith`, `endswith` and `re`; as a value of equality it
+//! matches an empty value.
+//!
+//! **An empty string is not a value to `exists`.** `exists: true` holds if
+//! the field has a value that is not empty, and `not` makes it the exact
+//! opposite, which holds for an empty string and an empty list. An integer
+//! or an address is a value even if it is 0. In a signature rule, `exists`
+//! takes an empty string as a value. The two are kept apart by type: a
+//! [`Scenario`] is compiled only by [`compile_scenarios`], and a [`Rule`]
+//! only by [`compile`].
+//!
+//! The second document has `title` and `correlation`, which has all of
+//! these keys:
+//!
+//! - `type` and `condition`, by the table below. `condition` has the
+//!   threshold `gte`, an integer, and `field` where the type needs one.
+//! - `rules`, always `[base]`.
+//! - `group-by`: `[orig_addr]`, `[resp_addr]` or `[orig_addr, resp_addr]`.
+//! - `timespan`: an integer followed by `m`, `h` or `d`, from 1 minute to 24
+//!   hours. `1d` and `24h` are the same.
+//!
+//! | `type` | `field` | `gte` |
+//! | --- | --- | --- |
+//! | `event_count` | none | 1 to 1,000,000 |
+//! | `value_count` | a field of the record (below), but not an address in `group-by` | 2 to 1,000 |
+//! | `value_sum` | a field that can be summed (below) | 1 to 1,000,000,000,000,000 |
+//!
+//! [`Scenario::counted_values`] gives what a record adds to the count. Use
+//! it rather than [`Event::field`]: `value_count` does not count empty
+//! strings, and [`Event::field`] gives them. For `value_sum` it gives the
+//! integers to add.
+//!
+//! ## Fields of scenarios
+//!
+//! Conditions and `value_count` take only these fields, whatever else is in
+//! the field catalog:
+//!
+//! | Record | Fields |
+//! | --- | --- |
+//! | all twelve | `orig_addr`, `orig_port`, `resp_addr`, `resp_port`, `proto`, `duration`, `orig_pkts`, `resp_pkts`, `orig_l2_bytes`, `resp_l2_bytes` |
+//! | `conn` | `conn_state`, `service`, `orig_bytes`, `resp_bytes` |
+//! | `dns` | `query`, `answer`, `qtype`, `rcode` |
+//! | `http` | `method`, `host`, `uri`, `referer`, `user_agent`, `status_code`, `request_len`, `response_len`, `username`, `content_type`, `filenames`, `mime_types` |
+//! | `tls` | `server_name`, `version`, `cipher`, `alpn_protocol`, `ja3`, `ja3s`, `ja4`, `subject_country`, `subject_org_name`, `subject_common_name`, `issuer_country`, `issuer_org_name`, `issuer_org_unit_name`, `issuer_common_name`, `serial`, `validity_not_after` |
+//! | `ssh` | `client`, `server`, `cipher_alg`, `mac_alg`, `compression_alg`, `kex_alg`, `host_key_alg`, `hassh`, `hassh_server` |
+//! | `smb` | `command`, `path`, `service`, `file_name`, `file_size` |
+//! | `rdp` | `cookie` (the name of the user who connects) |
+//! | `ldap` | `version`, `result`, `diagnostic_message`, `object` |
+//! | `kerberos` | `msg_type`, `error_code`, `client_realm`, `cname`, `realm`, `sname`, `ticket_etype` |
+//! | `ntlm` | `username`, `hostname`, `domainname`, `success` |
+//! | `dce_rpc` | `operation` |
+//! | `ftp` | `user`, `commands.command`, `commands.reply_code`, `commands.file`, `commands.file_size` |
+//!
+//! `value_sum` takes `orig_pkts`, `resp_pkts`, `orig_l2_bytes` and
+//! `resp_l2_bytes` of every record, `orig_bytes` and `resp_bytes` of `conn`,
+//! `request_len` and `response_len` of `http`, `file_size` of `smb` and
+//! `commands.file_size` of `ftp`.
+//!
+//! These fields hold passwords or content, and are refused as sensitive:
+//! `password`, `cookie`, `body`, `body.request` and `body.response` of
+//! `http`, `password` of `ftp`, and `argument` of `ldap`.
+//!
+//! ## Supplied fields
+//!
+//! Two fields are in no record. The caller passes their values with the
+//! record, as [`SuppliedValues`], and nothing else gives them a value;
+//! without any, they have none.
+//!
+//! | Field | Values | Records |
+//! | --- | --- | --- |
+//! | `signature.source` | the sources ([`Source`]) of the signature rules the record matched | `conn`, `dns`, `http`, `tls`, `ssh` |
+//! | `indicator.list` | the ids of the indicator lists the record matched | all twelve |
+//!
+//! They take equality and `exists: true`, so
+//! `signature.source|exists: true` holds if any rule matched. A value
+//! compared with `signature.source` has to be the name of a [`Source`].
+//! Only conditions of scenarios take these fields: they cannot be counted,
+//! and they are not in the field catalog, so to a signature rule they are
+//! unknown.
+//!
+//! ## Errors of scenarios
+//!
+//! [`ScenarioError::UnknownField`] tells a field the tables above lack from
+//! every other error, and holds its name. Where two programs with different
+//! versions of this crate read the same scenario, it says that the older
+//! one does not know the field yet. A sensitive field, and a supplied one
+//! where it is not taken, are not unknown.
+//!
+//! The text of an error names the part at fault and the reason, and
+//! [`ScenarioError::location`] gives the part alone:
+//! `detection.<identifier>` for a condition, and the path of the key, such
+//! as `correlation.condition.gte`, for anything else.
+//!
+//! [`compile_scenarios`] leaves out every scenario with a regular
+//! expression vectorscan rejects and compiles the rest.
+//! [`CompiledScenarios::excluded`] lists those left out, each with its
+//! position and the same kind of error.
+//!
+//! [`Scenario::eq_ignoring_name_and_threshold`] says whether a scenario
+//! edited to another can go on with the same count.
+//!
 //! # Host field catalog and value forms
 //!
 //! [`catalog_fields`] also covers every Sysmon kind from
@@ -806,6 +1010,7 @@ mod network;
 mod normalize;
 pub mod reason;
 mod rule;
+mod scenario;
 mod sigma_hq;
 mod sigma_hq_mapping;
 mod summary;
@@ -836,6 +1041,10 @@ pub use event::{Event, FieldValue};
 pub use matcher::{MatchError, Matcher, RuleMatch};
 pub use normalize::{normalize_host, normalize_uri};
 pub use rule::{ReadError, Rule, read_rules};
+pub use scenario::{
+    CompiledScenarios, CountMethod, CountedValues, ExcludedScenario, GroupBy, Scenario,
+    ScenarioError, ScenarioMatch, ScenarioMatcher, SuppliedValues, compile_scenarios,
+};
 pub use sigma_hq::{
     SigmaHqError, convert_sigma_hq, convert_sigma_hq_emerging, read_sigma_hq_emerging_version,
     read_sigma_hq_version,

@@ -44,6 +44,16 @@ Network records and host records (Sysmon, Windows event logs, journald,
 auditd, AMSI and macOS endpoint records) implement the event interface,
 so the engine matches `giganto-client` records as they are.
 
+The crate also reads detection scenarios, the detections customers
+write: two YAML documents holding conditions on one kind of network
+record and, in the form of a Sigma correlation rule, how to count the
+records that match. `Scenario::from_yaml` checks one,
+`compile_scenarios` compiles any number of them, and a
+`ScenarioMatcher` tells which scenarios a record matches. Counting is up
+to the caller. Scenarios are not signature rules: `Rule::from_yaml`
+still rejects correlation rules. The crate documentation describes the
+format and the fields it takes.
+
 The separate [offline indicator API](docs/indicators.md) extracts, stores
 and matches IP networks, domains, URLs, JA3, SHA-256 and User-Agent
 indicators. It includes eight saved feed definitions and embedded
