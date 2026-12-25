@@ -4,6 +4,13 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0](https://github.com/aicers/rulec/compare/0.5.0...0.6.0) - 2026-12-25
+
+### Other
+
+- *(deps)* [**breaking**] require giganto-client 0.41.0 and its new record format ([#73](https://github.com/aicers/rulec/pull/73))
+- update shared instruction blocks to 0.7.4 ([#70](https://github.com/aicers/rulec/pull/70))
+
 ## [0.5.0](https://github.com/aicers/rulec/compare/0.4.2...0.5.0) - 2026-12-24
 
 ### Other
