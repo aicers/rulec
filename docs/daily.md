@@ -217,6 +217,7 @@ never counted among the unavailable fields.
 | `Conn` | `continued` | `false` |
 | `Conn` | `orig_missed_bytes`, `resp_missed_bytes` | `0` |
 | `Http` | `file_sha256` | `[]`, because `filenames` is always empty |
+| `Http` | `omitted_files` | `0` |
 | `Tls` | `ja4` | `""` |
 | all five | `origin` | `input_port` `""`, `channel_vlan` and `vlan` `null` |
 

@@ -17,7 +17,7 @@ regex = { version = "1", optional = true }
 # Parses quoted, multiline caller-supplied indicator CSV records.
 csv = "1.4"
 flate2 = "1"
-giganto-client = { git = "https://github.com/aicers/giganto-client.git", tag = "0.39.0" }
+giganto-client = { git = "https://github.com/aicers/giganto-client.git", tag = "0.41.0" }
 jiff = { version = "1", features = ["serde"] }
 # Evaluates the vendored ICANN and PRIVATE PSL, including wildcard exceptions.
 publicsuffix = "2.3"

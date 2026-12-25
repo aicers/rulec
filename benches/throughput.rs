@@ -263,6 +263,7 @@ fn synthetic_http(j: usize) -> Http {
         accept_language: String::new(),
         pragma: String::new(),
         file_sha256: Vec::new(),
+        omitted_files: 0,
         origin: CaptureOrigin::default(),
     }
 }
