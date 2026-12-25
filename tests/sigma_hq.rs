@@ -615,6 +615,16 @@ fn dropped_reasons_paths_and_priority() {
             reason::NO_INPUT_KIND_MACOS,
         ),
         (
+            "mac-mapped",
+            simple(
+                "mac-mapped",
+                "{product: macos, category: process_creation}",
+                "{Image|minute: 1}",
+                "selection",
+            ),
+            "unsupported_modifier:minute",
+        ),
+        (
             "kube",
             simple(
                 "kube",

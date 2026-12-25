@@ -253,6 +253,10 @@ fn rule_reasons_metadata_and_compilation_accounting() {
         "{category: proxy}",
         "{product: macos, category: process_creation}",
     );
+    let mac_unmapped = SIGMA.replace(
+        "{category: proxy}",
+        "{product: macos, category: file_delete}",
+    );
     let no_input = SIGMA.replace("{category: proxy}", "{product: unsupported}");
     let bad_regex = SIGMA.replace("{c-uri: /probe}", "{c-uri|re: '(?<=a)b'}");
     let modifier = SIGMA.replace("c-uri:", "c-uri|minute:");
@@ -262,6 +266,7 @@ fn rule_reasons_metadata_and_compilation_accounting() {
         ("some/sigma/exp.yml", experimental),
         ("some/sigma/corr.yml", correlation),
         ("other/sigma/mac.yml", &mac),
+        ("other/sigma/mac-unmapped.yml", &mac_unmapped),
         ("other/sigma/no.yml", &no_input),
         ("other/sigma/regex.yml", &bad_regex),
         ("other/sigma/mod.yml", &modifier),
@@ -273,7 +278,7 @@ fn rule_reasons_metadata_and_compilation_accounting() {
             .summary
             .accepted
             .get(&Model::AgenticAttackSignature),
-        Some(&2)
+        Some(&3)
     );
     for why in [
         reason::CORRELATION_RULE,
@@ -298,7 +303,21 @@ fn rule_reasons_metadata_and_compilation_accounting() {
                 .values()
                 .map(Vec::len)
                 .sum::<usize>(),
-        8
+        9
+    );
+    let mac = converted
+        .rules
+        .iter()
+        .find(|r| r.source_rule_path() == Some("other/sigma/mac.yml"))
+        .unwrap();
+    assert_eq!(mac.model(), Model::AgenticAttackSignature);
+    assert_eq!(mac.os(), Some(rulec::Os::Macos));
+    assert_eq!(
+        converted
+            .summary
+            .rules_by_kind
+            .get("endpoint_macos_process_exec"),
+        Some(&1)
     );
     let suricata = converted
         .rules

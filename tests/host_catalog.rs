@@ -1,6 +1,12 @@
 //! Compares host catalog columns with the pinned giganto-client records.
 
-use giganto_client::{RawEventKind, ingest::sysmon};
+use giganto_client::{
+    RawEventKind,
+    ingest::{
+        endpoint::{CollectionMode, EndpointHeader, NetStateSource, OsFamily},
+        sysmon,
+    },
+};
 use rulec::{FieldStatus, catalog_fields, field_status};
 
 /// The derived field every Sysmon kind has.
@@ -9,15 +15,41 @@ const SYSMON_DERIVED: &[&str] = &["event_id"];
 /// The derived fields of the Sysmon kinds that carry an event title.
 const SYSMON_TITLED_DERIVED: &[&str] = &["event_id", "event_title"];
 
+fn header(os_family: OsFamily) -> EndpointHeader {
+    EndpointHeader {
+        endpoint_id: Default::default(),
+        stream: Default::default(),
+        seq: 0,
+        event_time: 0,
+        collected_at: 0,
+        clock_offset: None,
+        hostname: String::new(),
+        ips: Vec::new(),
+        default_route_ip: None,
+        net_state_source: NetStateSource::Unknown,
+        os_family,
+        os_version: String::new(),
+        collection_mode: CollectionMode::Essential,
+        process_key: None,
+        schema: 1,
+    }
+}
+
 /// Checks that the catalog of `kind` is exactly the columns of `record`
-/// other than `endpoint` and `properties`, then `derived`, in that order.
+/// other than `endpoint` and the container its dynamic names read, then
+/// `derived`, in that order.
 fn check(kind: RawEventKind, record: impl serde::Serialize, derived: &[&str]) {
+    let container = match kind {
+        RawEventKind::Etw => Some("properties"),
+        RawEventKind::MacosEvent => Some("fields"),
+        _ => None,
+    };
     let value = serde_json::to_value(record).unwrap();
     let object = value.as_object().unwrap();
     let mut expected: Vec<_> = object
         .keys()
         .map(String::as_str)
-        .filter(|name| !["endpoint", "properties"].contains(name))
+        .filter(|name| *name != "endpoint" && Some(*name) != container)
         .chain(derived.iter().copied())
         .collect();
     let catalog = catalog_fields(kind).unwrap();
@@ -376,30 +408,8 @@ fn sysmon_catalog_columns_are_exactly_the_record_columns_except_endpoint() {
 
 #[test]
 fn new_host_catalogs_match_pinned_record_columns() {
-    use giganto_client::ingest::{
-        endpoint::{CollectionMode, EndpointHeader, NetStateSource, OsFamily},
-        log::{Amsi, Etw},
-    };
+    use giganto_client::ingest::log::{Amsi, Etw};
 
-    fn header() -> EndpointHeader {
-        EndpointHeader {
-            endpoint_id: Default::default(),
-            stream: Default::default(),
-            seq: 0,
-            event_time: 0,
-            collected_at: 0,
-            clock_offset: None,
-            hostname: String::new(),
-            ips: Vec::new(),
-            default_route_ip: None,
-            net_state_source: NetStateSource::Unknown,
-            os_family: OsFamily::Windows,
-            os_version: String::new(),
-            collection_mode: CollectionMode::Essential,
-            process_key: None,
-            schema: 1,
-        }
-    }
     check(
         RawEventKind::Amsi,
         Amsi {
@@ -420,7 +430,7 @@ fn new_host_catalogs_match_pinned_record_columns() {
             stored_sha256: Default::default(),
             suppressed_count: Default::default(),
             provider_dropped: Default::default(),
-            endpoint: header(),
+            endpoint: header(OsFamily::Windows),
         },
         &[],
     );
@@ -440,7 +450,7 @@ fn new_host_catalogs_match_pinned_record_columns() {
             process_start_time: Default::default(),
             process_image: Default::default(),
             properties: Default::default(),
-            endpoint: header(),
+            endpoint: header(OsFamily::Windows),
         },
         &[],
     );
@@ -496,4 +506,123 @@ fn new_host_catalogs_match_pinned_record_columns() {
     for kind in [RawEventKind::HostState, RawEventKind::Arp] {
         assert!(catalog_fields(kind).is_none());
     }
+}
+
+#[test]
+fn macos_catalogs_match_pinned_record_columns() {
+    use giganto_client::ingest::macos;
+
+    check(
+        RawEventKind::MacosProcessExec,
+        macos::MacosProcessExec {
+            action: Default::default(),
+            process_id: Default::default(),
+            image: Default::default(),
+            signing_id: Default::default(),
+            team_id: Default::default(),
+            platform_binary: Default::default(),
+            user_id: Default::default(),
+            user: Default::default(),
+            command_line: Default::default(),
+            args: Default::default(),
+            args_truncated: Default::default(),
+            current_directory: Default::default(),
+            script_path: Default::default(),
+            tty: Default::default(),
+            cdhash: Default::default(),
+            sha256: Default::default(),
+            quarantined: Default::default(),
+            previous_process_key: Default::default(),
+            parent_process_key: Default::default(),
+            parent_process_id: Default::default(),
+            parent_image: Default::default(),
+            parent_command_line: Default::default(),
+            responsible_process_key: Default::default(),
+            responsible_image: Default::default(),
+            endpoint: header(OsFamily::Macos),
+        },
+        &[],
+    );
+    check(
+        RawEventKind::MacosProcessExit,
+        macos::MacosProcessExit {
+            action: Default::default(),
+            process_id: Default::default(),
+            image: Default::default(),
+            signing_id: Default::default(),
+            team_id: Default::default(),
+            platform_binary: Default::default(),
+            user_id: Default::default(),
+            user: Default::default(),
+            exit_code: Default::default(),
+            signal: Default::default(),
+            endpoint: header(OsFamily::Macos),
+        },
+        &[],
+    );
+    check(
+        RawEventKind::MacosFile,
+        macos::MacosFile {
+            action: Default::default(),
+            process_id: Default::default(),
+            image: Default::default(),
+            signing_id: Default::default(),
+            team_id: Default::default(),
+            platform_binary: Default::default(),
+            user_id: Default::default(),
+            user: Default::default(),
+            target_filename: Default::default(),
+            previous_filename: Default::default(),
+            endpoint: header(OsFamily::Macos),
+        },
+        &[],
+    );
+    check(
+        RawEventKind::MacosNetwork,
+        macos::MacosNetwork {
+            action: Default::default(),
+            flow_id: Default::default(),
+            process_id: Default::default(),
+            image: Default::default(),
+            signing_id: Default::default(),
+            team_id: Default::default(),
+            platform_binary: Default::default(),
+            user_id: Default::default(),
+            user: Default::default(),
+            via_process_id: Default::default(),
+            via_image: Default::default(),
+            protocol: Default::default(),
+            initiated: Default::default(),
+            local_ip: Default::default(),
+            local_port: Default::default(),
+            remote_ip: Default::default(),
+            remote_port: Default::default(),
+            remote_hostname: Default::default(),
+            dns_query: Default::default(),
+            dns_count: Default::default(),
+            ended_at: Default::default(),
+            bytes_in: Default::default(),
+            bytes_out: Default::default(),
+            endpoint: header(OsFamily::Macos),
+        },
+        &[],
+    );
+    check(
+        RawEventKind::MacosEvent,
+        macos::MacosEvent {
+            senta_kind: Default::default(),
+            event: Default::default(),
+            process_id: Default::default(),
+            image: Default::default(),
+            signing_id: Default::default(),
+            team_id: Default::default(),
+            platform_binary: Default::default(),
+            user_id: Default::default(),
+            user: Default::default(),
+            submitter_image: Default::default(),
+            fields: Default::default(),
+            endpoint: header(OsFamily::Macos),
+        },
+        &[],
+    );
 }

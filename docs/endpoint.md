@@ -5,7 +5,7 @@ The optional `endpoint` feature exports `rulec::endpoint`. Call
 SigmaHQ release or emerging-threat rules. Other sources and mixed-source input
 return errors. No archive is opened and no network access occurs.
 
-The result contains senta-protocol 0.9.2 `EndpointRule` values and a serializable
+The result contains senta-protocol 0.10.0 `EndpointRule` values and a serializable
 `Summary`. Rules are strictly sorted by source tag, upstream ID and kind;
 summary lists are sorted as well. Every input rule contributes once to either
 `retained` (by Giganto kind name) or `dropped` (by reason, with upstream ID and
@@ -14,7 +14,8 @@ Giganto kind name). `source_version` uses the supplied version string and
 
 Sysmon kinds use their event IDs: 1–17, 22, 23, 25, 26 and 255. Windows and Linux
 share those numbers. Windows event log, AMSI, journald and auditd use 1000, 1001,
-1100 and 1101 respectively. Network kinds and ETW have no endpoint target.
+1100 and 1101 respectively. Network kinds, ETW and the five macOS kinds
+(`endpoint_macos_*`) have no endpoint target.
 Windows event log rules proven to require only event IDs 4688/4689 are excluded;
 uncertain expressions remain eligible.
 
@@ -24,7 +25,8 @@ The public `endpoint::Reason` enum serializes and displays these stable strings.
 Only the first applicable reason is recorded:
 
 1. `endpoint_no_kind`: unsupported kind or exclusively excluded event IDs.
-2. `endpoint_os`: missing OS or macOS.
+   Every rule converted from a macOS logsource has this reason.
+2. `endpoint_os`: missing OS, or macOS on a supported kind.
 3. `endpoint_placeholder`: `%home_net%`, including inside negated conditions.
 4. `endpoint_construct`: invalid/missing severity, duplicate source/ID/kind,
    invalid UTF-8 expanded bytes, or an operation without equivalent semantics.

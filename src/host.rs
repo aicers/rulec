@@ -1,5 +1,6 @@
 //! The [`Event`] trait for `giganto-client`'s host records: the 22 Sysmon
-//! records, `WindowsEventLog`, `Journald`, `Auditd` and `Amsi`.
+//! records, `WindowsEventLog`, `Journald`, `Auditd`, `Amsi` and the five
+//! macOS records.
 
 use std::borrow::Cow;
 
@@ -8,6 +9,7 @@ use giganto_client::{
     ingest::{
         endpoint::{EndpointHeader, OsFamily},
         log::{Amsi, Auditd, Journald, LogField, LogValue, WindowsEventLog},
+        macos::{MacosEvent, MacosFile, MacosNetwork, MacosProcessExec, MacosProcessExit},
         sysmon::{
             CreateRemoteThread, DnsEvent, DriverLoad, FileCreate, FileCreateStreamHash,
             FileCreationTimeChanged, FileDelete, FileDeleteDetected, ImageLoaded,
@@ -27,7 +29,7 @@ use crate::{
 /// The prefix of a Windows event log's `EventData` names.
 const EVENT_DATA_PREFIX: &str = "event_data.";
 
-/// The prefix of a journald or auditd field name.
+/// The prefix of a journald, auditd or `MacosEvent` field name.
 const FIELDS_PREFIX: &str = "fields.";
 
 /// The values of an optional column: none for `None`, else what `values`
@@ -360,8 +362,8 @@ sysmon_event!(SysmonError, SysmonError, |r| {
     "description" => text(&r.description),
 });
 
-/// One value of a journald or auditd field: text as its UTF-8 bytes, bytes
-/// as they are.
+/// One value of a journald, auditd or `MacosEvent` field: text as its UTF-8
+/// bytes, bytes as they are.
 fn log_value(value: &LogValue) -> FieldValue<'_> {
     match value {
         LogValue::Text(text) => FieldValue::Bytes(Cow::Borrowed(text.as_bytes())),
@@ -499,3 +501,106 @@ impl Event for Amsi {
         Some(&self.endpoint.os_family)
     }
 }
+
+/// Implements [`Event`] for a macOS record: its kind, the process columns
+/// every macOS record has, the columns listed (each an expression of the
+/// record bound to `$record`), then the values of any other name, an
+/// expression of the record and the name bound to `$name`.
+macro_rules! macos_event {
+    (
+        $ty:ident, |$record:ident, $name:ident| {
+            $($column:literal => $value:expr,)*
+            _ => $other:expr $(,)?
+        }
+    ) => {
+        impl Event for $ty {
+            fn kind(&self) -> RawEventKind {
+                RawEventKind::$ty
+            }
+
+            fn field(&self, $name: &str) -> Vec<FieldValue<'_>> {
+                let $record = self;
+                match $name {
+                    "process_id" => opt($record.process_id, int),
+                    "image" => opt($record.image.as_deref(), text),
+                    "signing_id" => opt($record.signing_id.as_deref(), text),
+                    "team_id" => opt($record.team_id.as_deref(), text),
+                    "platform_binary" => opt($record.platform_binary, flag),
+                    "user_id" => opt($record.user_id, int),
+                    "user" => opt($record.user.as_deref(), text),
+                    $($column => $value,)*
+                    _ => $other,
+                }
+            }
+
+            fn os_family(&self) -> Option<&OsFamily> {
+                Some(&self.endpoint.os_family)
+            }
+        }
+    };
+}
+
+macos_event!(MacosProcessExec, |r, name| {
+    "action" => text(&r.action),
+    "command_line" => opt(r.command_line.as_deref(), text),
+    "args" => texts(&r.args),
+    "args_truncated" => opt(r.args_truncated, flag),
+    "current_directory" => opt(r.current_directory.as_deref(), text),
+    "script_path" => opt(r.script_path.as_deref(), text),
+    "tty" => opt(r.tty.as_deref(), text),
+    "cdhash" => opt(r.cdhash.as_deref(), text),
+    "sha256" => opt(r.sha256.as_deref(), text),
+    "quarantined" => opt(r.quarantined, flag),
+    "previous_process_key" => opt(r.previous_process_key.as_deref(), bytes),
+    "parent_process_key" => opt(r.parent_process_key.as_deref(), bytes),
+    "parent_process_id" => opt(r.parent_process_id, int),
+    "parent_image" => opt(r.parent_image.as_deref(), text),
+    "parent_command_line" => opt(r.parent_command_line.as_deref(), text),
+    "responsible_process_key" => opt(r.responsible_process_key.as_deref(), bytes),
+    "responsible_image" => opt(r.responsible_image.as_deref(), text),
+    _ => Vec::new(),
+});
+
+macos_event!(MacosProcessExit, |r, name| {
+    "action" => text(&r.action),
+    "exit_code" => opt(r.exit_code, int),
+    "signal" => opt(r.signal, int),
+    _ => Vec::new(),
+});
+
+macos_event!(MacosFile, |r, name| {
+    "action" => text(&r.action),
+    "target_filename" => opt(r.target_filename.as_deref(), text),
+    "previous_filename" => opt(r.previous_filename.as_deref(), text),
+    _ => Vec::new(),
+});
+
+macos_event!(MacosNetwork, |r, name| {
+    "action" => text(&r.action),
+    // A `Uuid` displays as lowercase hexadecimal with hyphens.
+    "flow_id" => vec![FieldValue::from(r.flow_id.to_string().into_bytes())],
+    "via_process_id" => opt(r.via_process_id, int),
+    "via_image" => opt(r.via_image.as_deref(), text),
+    "protocol" => opt(r.protocol, int),
+    "initiated" => opt(r.initiated, flag),
+    "local_ip" => opt(r.local_ip, addr),
+    "local_port" => opt(r.local_port, int),
+    "remote_ip" => opt(r.remote_ip, addr),
+    "remote_port" => opt(r.remote_port, int),
+    "remote_hostname" => opt(r.remote_hostname.as_deref(), text),
+    "dns_query" => opt(r.dns_query.as_deref(), text),
+    "dns_count" => opt(r.dns_count, int),
+    "ended_at" => opt(r.ended_at, int),
+    "bytes_in" => opt(r.bytes_in, wide),
+    "bytes_out" => opt(r.bytes_out, wide),
+    _ => Vec::new(),
+});
+
+macos_event!(MacosEvent, |r, name| {
+    "senta_kind" => int(r.senta_kind),
+    "event" => text(&r.event),
+    "submitter_image" => opt(r.submitter_image.as_deref(), text),
+    _ => opt(dynamic_name(name, FIELDS_PREFIX), |field_name| {
+        log_fields(&r.fields, field_name).collect()
+    }),
+});
