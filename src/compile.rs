@@ -274,6 +274,7 @@ impl CompiledRules {
 }
 
 /// Collects the distinct patterns of one database.
+#[derive(Debug)]
 struct DbBuilder {
     kind: RawEventKind,
     field: String,
@@ -364,7 +365,7 @@ pub(crate) fn regex_expression(pattern: &RegexPattern) -> (Vec<u8>, Flag) {
 
 /// Returns the vectorscan expression and flags of a test, if it is matched
 /// by vectorscan.
-fn expression(test: &Test) -> Option<(Vec<u8>, Flag)> {
+pub(crate) fn expression(test: &Test) -> Option<(Vec<u8>, Flag)> {
     match test {
         Test::Str(p) => Some(str_expression(p)),
         Test::Regex(r) => Some(regex_expression(r)),
@@ -392,7 +393,15 @@ fn compile_message(error: vectorscan_rs::Error) -> String {
 /// Returns vectorscan's message if it rejects the patterns of a rule
 /// compiled together in one database. A rule without patterns passes.
 fn check_alone(rule: &Rule) -> Result<(), String> {
-    let patterns: Vec<Pattern> = rule_expressions(&rule.detection)
+    check_expressions(rule_expressions(&rule.detection))
+}
+
+/// Returns vectorscan's message if it rejects `expressions` compiled
+/// together in one database. No expressions pass.
+pub(crate) fn check_expressions(
+    expressions: impl IntoIterator<Item = (Vec<u8>, Flag)>,
+) -> Result<(), String> {
+    let patterns: Vec<Pattern> = expressions
         .into_iter()
         .map(|(expr, flags)| Pattern::new(expr, flags, None))
         .collect();
@@ -492,8 +501,7 @@ struct Built {
 /// Builds the database of each field from the patterns of all `rules`.
 fn build(rules: &[Rule]) -> Result<Built, CompileError> {
     let mut stats = CompileStats::default();
-    let mut builders: Vec<DbBuilder> = Vec::new();
-    let mut builder_index: HashMap<(RawEventKind, String), usize> = HashMap::new();
+    let mut builders = DbBuilders::default();
     let mut kinds: HashMap<RawEventKind, KindIndex> = HashMap::new();
     let mut exprs = Vec::with_capacity(rules.len());
     for (index, rule) in rules.iter().enumerate() {
@@ -505,7 +513,6 @@ fn build(rules: &[Rule]) -> Result<Built, CompileError> {
             kind: rule.kind(),
             rule: rule_index,
             builders: &mut builders,
-            builder_index: &mut builder_index,
             fields: Vec::new(),
         };
         let expr = cx.expr(&rule.detection)?;
@@ -540,24 +547,15 @@ fn build(rules: &[Rule]) -> Result<Built, CompileError> {
         exprs.push((expr, fields));
     }
 
-    let mut dbs = Vec::with_capacity(builders.len());
-    for (index, builder) in builders.into_iter().enumerate() {
-        let db = BlockDatabase::new(builder.patterns).map_err(|e| CompileError::Database {
-            kind: builder.kind,
-            field: builder.field.clone(),
+    let mut dbs = Vec::new();
+    for (kind, db) in builders.build()? {
+        stats.db_size += db.db.size().map_err(|e| CompileError::Database {
+            kind,
+            field: db.field.clone(),
             message: compile_message(e),
         })?;
-        stats.db_size += db.size().map_err(|e| CompileError::Database {
-            kind: builder.kind,
-            field: builder.field.clone(),
-            message: compile_message(e),
-        })?;
-        kinds.entry(builder.kind).or_default().dbs.push(index);
-        dbs.push(FieldDb {
-            field: builder.field,
-            db,
-            owners: builder.owners,
-        });
+        kinds.entry(kind).or_default().dbs.push(dbs.len());
+        dbs.push(db);
     }
     Ok(Built {
         exprs,
@@ -567,12 +565,47 @@ fn build(rules: &[Rule]) -> Result<Built, CompileError> {
     })
 }
 
-struct ExprCompiler<'b> {
-    kind: RawEventKind,
-    rule: u32,
-    builders: &'b mut Vec<DbBuilder>,
-    builder_index: &'b mut HashMap<(RawEventKind, String), usize>,
-    fields: Vec<String>,
+/// The databases being collected, one per field of each kind.
+#[derive(Debug, Default)]
+pub(crate) struct DbBuilders {
+    builders: Vec<DbBuilder>,
+    index: HashMap<(RawEventKind, String), usize>,
+}
+
+impl DbBuilders {
+    /// Builds every database, in the order the `db` of a
+    /// [`CTest::Pattern`] numbers them.
+    pub(crate) fn build(self) -> Result<Vec<(RawEventKind, FieldDb)>, CompileError> {
+        self.builders
+            .into_iter()
+            .map(|builder| {
+                let db =
+                    BlockDatabase::new(builder.patterns).map_err(|e| CompileError::Database {
+                        kind: builder.kind,
+                        field: builder.field.clone(),
+                        message: compile_message(e),
+                    })?;
+                Ok((
+                    builder.kind,
+                    FieldDb {
+                        field: builder.field,
+                        db,
+                        owners: builder.owners,
+                    },
+                ))
+            })
+            .collect()
+    }
+}
+
+/// Resolves the tests of one rule, or of one scenario, whose number is
+/// `rule`, collecting their patterns in `builders`.
+pub(crate) struct ExprCompiler<'b> {
+    pub(crate) kind: RawEventKind,
+    pub(crate) rule: u32,
+    pub(crate) builders: &'b mut DbBuilders,
+    /// The fields the expression reads.
+    pub(crate) fields: Vec<String>,
 }
 
 impl ExprCompiler<'_> {
@@ -596,7 +629,7 @@ impl ExprCompiler<'_> {
         items.iter().map(|item| self.expr(item)).collect()
     }
 
-    fn test(&mut self, field: &str, test: &Test) -> Result<CTest, CompileError> {
+    pub(crate) fn test(&mut self, field: &str, test: &Test) -> Result<CTest, CompileError> {
         Ok(match test {
             Test::Str(p) => {
                 let (expr, flags) = str_expression(p);
@@ -639,18 +672,18 @@ impl ExprCompiler<'_> {
         check: Option<StrPattern>,
     ) -> Result<CTest, CompileError> {
         let key = (self.kind, field.to_string());
-        let db = match self.builder_index.get(&key) {
+        let db = match self.builders.index.get(&key) {
             Some(db) => *db,
             None => {
-                let db = self.builders.len();
-                self.builders.push(DbBuilder {
+                let db = self.builders.builders.len();
+                self.builders.builders.push(DbBuilder {
                     kind: self.kind,
                     field: field.to_string(),
                     patterns: Vec::new(),
                     ids: HashMap::new(),
                     owners: Vec::new(),
                 });
-                self.builder_index.insert(key, db);
+                self.builders.index.insert(key, db);
                 db
             }
         };
@@ -658,7 +691,7 @@ impl ExprCompiler<'_> {
             kind: self.kind,
             field: field.to_string(),
         };
-        let builder = self.builders.get_mut(db).ok_or_else(too_many)?;
+        let builder = self.builders.builders.get_mut(db).ok_or_else(too_many)?;
         let id = match builder.ids.get(&(expr.clone(), flags.bits())) {
             Some(id) => *id,
             None => {

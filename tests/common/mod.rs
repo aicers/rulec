@@ -3,6 +3,8 @@
 
 #![allow(dead_code)] // Each test crate uses a different part of the helpers.
 
+pub mod network;
+
 use std::{borrow::Cow, collections::HashMap, net::IpAddr};
 
 use giganto_client::{RawEventKind, ingest::endpoint::OsFamily};
