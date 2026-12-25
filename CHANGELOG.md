@@ -4,6 +4,13 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1](https://github.com/aicers/rulec/compare/0.7.0...0.7.1) - 2026-12-25
+
+### Added
+
+- read detection scenarios from YAML and match network records against their conditions ([#82](https://github.com/aicers/rulec/pull/82))
+- match seven more network record kinds and JA4, and accept ET rules with ip6 and icmpv6 headers ([#79](https://github.com/aicers/rulec/pull/79))
+
 ## [0.7.0](https://github.com/aicers/rulec/compare/0.6.0...0.7.0) - 2026-12-25
 
 ### Added
