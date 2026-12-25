@@ -171,6 +171,11 @@ pub(crate) fn kind_name(kind: giganto_client::RawEventKind) -> String {
         RawEventKind::HostState => "endpoint_host_state".into(),
         RawEventKind::Amsi => "endpoint_amsi".into(),
         RawEventKind::Etw => "endpoint_etw".into(),
+        RawEventKind::MacosProcessExec => "endpoint_macos_process_exec".into(),
+        RawEventKind::MacosProcessExit => "endpoint_macos_process_exit".into(),
+        RawEventKind::MacosFile => "endpoint_macos_file".into(),
+        RawEventKind::MacosNetwork => "endpoint_macos_network".into(),
+        RawEventKind::MacosEvent => "endpoint_macos_event".into(),
         _ => {
             let mut name = String::new();
             for c in format!("{kind:?}").chars() {

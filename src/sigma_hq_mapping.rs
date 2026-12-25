@@ -327,7 +327,7 @@ mod tests {
     #[test]
     fn table_loads_and_has_unique_logsource_kind_pairs() {
         let mappings = load().unwrap();
-        assert_eq!(mappings.len(), 89);
+        assert_eq!(mappings.len(), 91);
         for (i, mapping) in mappings.iter().enumerate() {
             assert_eq!(crate::attrs::kind_name(mapping.kind), mapping.kind_name);
             assert!(
@@ -396,7 +396,7 @@ mod contract_tests {
         assert_eq!(mapping.kind_name, kind);
         assert_eq!(
             mapping.os.as_deref(),
-            product.filter(|p| matches!(*p, "windows" | "linux"))
+            product.filter(|p| matches!(*p, "windows" | "linux" | "macos"))
         );
         mapping
     }
@@ -1035,7 +1035,50 @@ mod contract_tests {
         add(mapping, None);
         // Network, Windows Sysmon categories, Sysmon status and error,
         // Sysmon service, Linux Sysmon categories, Windows event logs and
-        // AMSI, journald, auditd.
-        assert_eq!(MAPPINGS.len(), 8 + 20 + 3 + 22 + 6 + 21 + 8 + 1);
+        // AMSI, journald, auditd, macOS.
+        assert_eq!(MAPPINGS.len(), 8 + 20 + 3 + 22 + 6 + 21 + 8 + 1 + 2);
+    }
+
+    #[test]
+    fn macos_mappings_have_exact_contracts() {
+        for (category, kind, expected, condition) in [
+            (
+                "process_creation",
+                "endpoint_macos_process_exec",
+                &[
+                    ("Image", "image"),
+                    ("CommandLine", "command_line"),
+                    ("ParentImage", "parent_image"),
+                    ("ParentCommandLine", "parent_command_line"),
+                    ("CurrentDirectory", "current_directory"),
+                    ("User", "user"),
+                ][..],
+                "action: exec",
+            ),
+            (
+                "file_event",
+                "endpoint_macos_file",
+                &[
+                    ("Image", "image"),
+                    ("TargetFilename", "target_filename"),
+                    ("User", "user"),
+                ][..],
+                "action: [create, rename]",
+            ),
+        ] {
+            let mapping = entry(Some("macos"), Some(category), None, kind);
+            fields(mapping, expected);
+            add(mapping, Some(condition));
+            assert!(matches!(mapping.other, Other::None));
+            assert!(mapping.unmapped.is_empty());
+            assert!(mapping.keywords.is_none());
+            for name in ["OriginalFileName", "Hashes", "action", "image"] {
+                assert_eq!(mapping.field(name), None);
+            }
+        }
+        let macos = MAPPINGS
+            .iter()
+            .filter(|m| get(&m.logsource, "product").and_then(text) == Some("macos"));
+        assert_eq!(macos.count(), 2);
     }
 }

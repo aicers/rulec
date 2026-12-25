@@ -21,6 +21,19 @@ use crate::{
 const MAX_MEMBER_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// The `os` of the macOS mapping entries and the `product` of macOS rules.
+const MACOS: &str = "macos";
+/// The macOS directories that are links to the same name under
+/// [`PRIVATE_DIR`]. Records hold the path the link leads to.
+const PRIVATE_LINKS: [&str; 3] = ["/tmp", "/var", "/etc"];
+/// Where the [`PRIVATE_LINKS`] lead.
+const PRIVATE_DIR: &str = "/private";
+/// The mapped fields holding such a path as a whole.
+const PRIVATE_PATH_FIELDS: [&str; 3] = ["image", "parent_image", "target_filename"];
+/// The modifiers under which a condition still compares the start of the
+/// path, by equality or `startswith`.
+const PRIVATE_PATH_MODIFIERS: [&str; 5] = ["startswith", "all", "neq", "cased", "expand"];
+
 /// An archive-level error converting or inspecting a SigmaHQ source.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -431,9 +444,6 @@ fn convert_rule(
     }) {
         return Err(reason::FORMAT_ERROR.into());
     }
-    if get(logsource, "product").and_then(text) == Some("macos") {
-        return Err(reason::NO_INPUT_KIND_MACOS.into());
-    }
     let mut selected = Vec::new();
     for mapping in mappings.iter().filter(|mapping| mapping.matches(logsource)) {
         if mapping.selects(detection)? {
@@ -442,7 +452,13 @@ fn convert_rule(
     }
     let mappings = selected;
     if mappings.is_empty() {
-        return Err(reason::NO_INPUT_KIND.into());
+        let macos = get(logsource, "product").and_then(text) == Some(MACOS);
+        return Err(if macos {
+            reason::NO_INPUT_KIND_MACOS
+        } else {
+            reason::NO_INPUT_KIND
+        }
+        .into());
     }
     if let Some(why) = deferred {
         return Err(why);
@@ -469,6 +485,10 @@ fn convert_mapping(
     let prefilter = prefilter(&converted);
     if let Some(bytes) = prefilter {
         attributes.push(("prefilter".into(), Node::Bytes(bytes)))
+    }
+    if mapping.os.as_deref() == Some(MACOS) {
+        // After the prefilter, so it stays a fragment of both forms.
+        accept_private_paths(&mut converted);
     }
     if let Some(os) = &mapping.os {
         attributes.push(("os".into(), Node::Str(os.clone())))
@@ -653,6 +673,105 @@ fn transform_fields(
             *key = format!("{target}{suffix}");
         }
     }
+}
+
+/// Makes the conditions of a mapped macOS `detection` that compare the start
+/// of a path accept a `/tmp`, `/var` or `/etc` value under `/private` too.
+fn accept_private_paths(detection: &mut Node) {
+    let Node::Map(entries) = detection else {
+        return;
+    };
+    for (name, body) in entries {
+        if name == "condition" {
+            continue;
+        }
+        let maps = match body {
+            Node::Seq(items) => items.as_mut_slice(),
+            other => std::slice::from_mut(other),
+        };
+        for map in maps {
+            if let Node::Map(conditions) = map {
+                *conditions = std::mem::take(conditions)
+                    .into_iter()
+                    .flat_map(|(key, value)| with_private_forms(key, value))
+                    .collect();
+            }
+        }
+    }
+}
+
+/// Returns the conditions of one map that stand for `key: value`, with the
+/// `/private` form of each value that has one listed beside it.
+///
+/// Listing both forms is right for a plain list, where either matches, and
+/// for `neq`, where neither may. Under `all` each value needs one of its own
+/// forms, so each becomes a condition of its own without `all`; the
+/// conditions of a map are an AND.
+fn with_private_forms(key: String, value: Node) -> Vec<(String, Node)> {
+    let mut parts = key.split('|');
+    let field = parts.next().unwrap_or_default();
+    let modifiers: Vec<_> = parts.collect();
+    if !PRIVATE_PATH_FIELDS.contains(&field)
+        || modifiers
+            .iter()
+            .any(|name| !PRIVATE_PATH_MODIFIERS.contains(name))
+    {
+        return vec![(key, value)];
+    }
+    let cased = modifiers.contains(&"cased");
+    let values = match &value {
+        Node::Seq(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let forms: Vec<Vec<Node>> = values
+        .iter()
+        .map(|value| {
+            std::iter::once(value.clone())
+                .chain(private_form(value, cased))
+                .collect()
+        })
+        .collect();
+    if forms.iter().all(|forms| forms.len() == 1) {
+        return vec![(key, value)];
+    }
+    if modifiers.contains(&"all") {
+        let key = std::iter::once(field)
+            .chain(modifiers.into_iter().filter(|name| *name != "all"))
+            .collect::<Vec<_>>()
+            .join("|");
+        return forms
+            .into_iter()
+            .map(|forms| (key.clone(), Node::Seq(forms)))
+            .collect();
+    }
+    vec![(key, Node::Seq(forms.into_iter().flatten().collect()))]
+}
+
+/// Returns `value` under `/private`, if it starts with one of the
+/// [`PRIVATE_LINKS`] followed by `/`, a wildcard or its end.
+fn private_form(value: &Node, cased: bool) -> Option<Node> {
+    // An escaped wildcard starts with its backslash, so it is no boundary.
+    let (bytes, boundaries): (_, &[u8]) = match value {
+        Node::Str(text) => (text.as_bytes(), b"/*?"),
+        Node::Bytes(bytes) => (bytes.as_slice(), b"/"),
+        _ => return None,
+    };
+    let linked = PRIVATE_LINKS.iter().any(|link| {
+        bytes
+            .split_at_checked(link.len())
+            .is_some_and(|(start, rest)| {
+                let same = if cased {
+                    start == link.as_bytes()
+                } else {
+                    start.eq_ignore_ascii_case(link.as_bytes())
+                };
+                same && rest.first().is_none_or(|next| boundaries.contains(next))
+            })
+    });
+    linked.then(|| match value {
+        Node::Str(text) => Node::Str(format!("{PRIVATE_DIR}{text}")),
+        _ => Node::Bytes([PRIVATE_DIR.as_bytes(), bytes].concat()),
+    })
 }
 
 fn add_logsource(detection: &mut Node, add: &Node) -> Result<(), String> {
@@ -1064,6 +1183,109 @@ mod tests {
             assert!(crate::unknown_fields(&rule).unwrap().is_empty());
             let compiled = compile(vec![rule]).unwrap();
             assert!(compiled.stats().excluded().is_empty());
+        }
+    }
+
+    #[test]
+    fn private_forms_are_listed_only_for_whole_path_conditions() {
+        let expand = |condition: &str| {
+            let mut node =
+                yaml::load(&format!("selection: {{{condition}}}\ncondition: selection")).unwrap();
+            accept_private_paths(&mut node);
+            get(&node, "selection").cloned().unwrap()
+        };
+        let map = |entries: &[(&str, &[&str])]| {
+            Node::Map(
+                entries
+                    .iter()
+                    .map(|(key, values)| {
+                        let values = values.iter().map(|v| Node::Str((*v).into())).collect();
+                        ((*key).into(), Node::Seq(values))
+                    })
+                    .collect(),
+            )
+        };
+        for (condition, expected) in [
+            (
+                "image: /tmp/a",
+                map(&[("image", &["/tmp/a", "/private/tmp/a"])]),
+            ),
+            (
+                "parent_image|startswith|neq: [/var/a, /opt]",
+                map(&[(
+                    "parent_image|startswith|neq",
+                    &["/var/a", "/private/var/a", "/opt"],
+                )]),
+            ),
+            (
+                "target_filename|all|cased|startswith: [/etc, /opt]",
+                map(&[
+                    (
+                        "target_filename|cased|startswith",
+                        &["/etc", "/private/etc"],
+                    ),
+                    ("target_filename|cased|startswith", &["/opt"]),
+                ]),
+            ),
+            (
+                "image|expand: '/tmp/100\\%'",
+                map(&[("image|expand", &["/tmp/100\\%", "/private/tmp/100\\%"])]),
+            ),
+        ] {
+            assert_eq!(expand(condition), expected, "{condition}");
+        }
+        for condition in [
+            "image|contains: /tmp/a",
+            "image|endswith: /tmp/a",
+            "image|re: /tmp/a",
+            "image|windash: /tmp/a",
+            "image|windash|startswith: /tmp/a",
+            "image|base64: /tmp/a",
+            "image|base64offset: /tmp/a",
+            "image|utf16: /tmp/a",
+            "image|utf16le: /tmp/a",
+            "image|utf16be: /tmp/a",
+            "image|wide|startswith: /tmp/a",
+            "image|fieldref: /tmp/a",
+            "image|exists: true",
+            "image: null",
+            "image: 5",
+            "image: !never ''",
+            "image: ''",
+            "image: /tm",
+            "image|cased: /Tmp/a",
+            "image|startswith|all: [/variable, /opt]",
+            "command_line: /tmp/a",
+            "current_directory: /tmp/a",
+            "previous_filename: /tmp/a",
+            "user: /tmp/a",
+        ] {
+            let node = yaml::load(&format!("{{{condition}}}")).unwrap();
+            assert_eq!(expand(condition), node, "{condition}");
+        }
+    }
+
+    #[test]
+    fn private_forms_are_for_macos_entries_alone() {
+        for (product, expanded) in [("macos", true), ("linux", false), ("windows", false)] {
+            for (category, field) in [
+                ("process_creation", "Image|startswith"),
+                ("process_creation", "ParentImage"),
+                ("file_event", "TargetFilename"),
+            ] {
+                let rule = yaml::load(&format!("id: x\ntitle: x\nlogsource: {{product: {product}, category: {category}}}\ndetection:\n  selection: {{{field}: /tmp/a}}\n  condition: selection")).unwrap();
+                let (rule, _) = convert_rule(&rule, Source::SigmaHq, &MAPPINGS)
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .1
+                    .unwrap();
+                let mut leaves = 0;
+                rule.detection.for_each_leaf(&mut |leaf| {
+                    leaves += usize::from(leaf.field != "action");
+                });
+                assert_eq!(leaves, if expanded { 2 } else { 1 }, "{product} {field}");
+            }
         }
     }
 

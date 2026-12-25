@@ -25,6 +25,24 @@ macro_rules! connection_fields {
     };
 }
 
+/// The fields of a macOS record: its own leading fields, then the process
+/// fields every macOS record has, then the rest of its own.
+macro_rules! macos_fields {
+    ([$($first:literal),*], [$($rest:literal),* $(,)?]) => {
+        &[
+            $($first,)*
+            "process_id",
+            "image",
+            "signing_id",
+            "team_id",
+            "platform_binary",
+            "user_id",
+            "user",
+            $($rest),*
+        ]
+    };
+}
+
 /// The fields of a `Conn` record.
 const CONN: &[&str] = connection_fields!["conn_state", "service", "orig_bytes", "resp_bytes",];
 
@@ -476,6 +494,56 @@ const SYSMON_ERROR: &[&str] = &[
     "event_title",
 ];
 
+const MACOS_PROCESS_EXEC: &[&str] = macos_fields!(
+    ["action"],
+    [
+        "command_line",
+        "args",
+        "args_truncated",
+        "current_directory",
+        "script_path",
+        "tty",
+        "cdhash",
+        "sha256",
+        "quarantined",
+        "previous_process_key",
+        "parent_process_key",
+        "parent_process_id",
+        "parent_image",
+        "parent_command_line",
+        "responsible_process_key",
+        "responsible_image",
+    ]
+);
+
+const MACOS_PROCESS_EXIT: &[&str] = macos_fields!(["action"], ["exit_code", "signal"]);
+
+const MACOS_FILE: &[&str] = macos_fields!(["action"], ["target_filename", "previous_filename"]);
+
+const MACOS_NETWORK: &[&str] = macos_fields!(
+    ["action", "flow_id"],
+    [
+        "via_process_id",
+        "via_image",
+        "protocol",
+        "initiated",
+        "local_ip",
+        "local_port",
+        "remote_ip",
+        "remote_port",
+        "remote_hostname",
+        "dns_query",
+        "dns_count",
+        "ended_at",
+        "bytes_in",
+        "bytes_out",
+    ]
+);
+
+/// The fixed fields of a `MacosEvent` record; its own `fields` are read by
+/// the `fields.` prefix.
+const MACOS_EVENT: &[&str] = macos_fields!(["senta_kind", "event"], ["submitter_image"]);
+
 /// Returns the Sysmon event ID of a Sysmon `kind`, or `None` if the kind is
 /// not one of the 22 Sysmon kinds.
 ///
@@ -539,9 +607,10 @@ pub(crate) fn sysmon_event_title(kind: RawEventKind) -> Option<&'static str> {
 /// Every Sysmon kind's derived field is `event_id`; the service state,
 /// config change and error kinds also have `event_title`.
 /// The catalog covers the five network kinds, every Sysmon
-/// kind, Windows event logs, journald, auditd, AMSI and ETW. Dynamic names are
-/// described by [`catalog_field_prefixes`]. Host columns exclude `endpoint`;
-/// ETW also excludes its `properties` container from the fixed columns.
+/// kind, Windows event logs, journald, auditd, AMSI, ETW and the five macOS
+/// kinds. Dynamic names are described by [`catalog_field_prefixes`]. Host
+/// columns exclude `endpoint`; ETW also excludes its `properties` container
+/// from the fixed columns, and `MacosEvent` its `fields` container.
 #[must_use]
 pub fn catalog_fields(kind: RawEventKind) -> Option<&'static [&'static str]> {
     match kind {
@@ -577,21 +646,26 @@ pub fn catalog_fields(kind: RawEventKind) -> Option<&'static [&'static str]> {
         RawEventKind::WindowsEventLog => Some(WINDOWS_EVENT_LOG),
         RawEventKind::Journald => Some(&[]),
         RawEventKind::Auditd => Some(&["serial", "record_type"]),
+        RawEventKind::MacosProcessExec => Some(MACOS_PROCESS_EXEC),
+        RawEventKind::MacosProcessExit => Some(MACOS_PROCESS_EXIT),
+        RawEventKind::MacosFile => Some(MACOS_FILE),
+        RawEventKind::MacosNetwork => Some(MACOS_NETWORK),
+        RawEventKind::MacosEvent => Some(MACOS_EVENT),
         _ => None,
     }
 }
 
 /// Returns the prefixes of dynamic field names for `kind`.
 ///
-/// Windows event logs use `event_data.`, journald and auditd use `fields.`,
-/// and ETW uses `properties.` for the value of the named property.
-/// A prefix must be followed by a nonempty, case-preserved source name.
+/// Windows event logs use `event_data.`, journald, auditd and `MacosEvent`
+/// use `fields.`, and ETW uses `properties.` for the value of the named
+/// property. A prefix must be followed by a nonempty, case-preserved source name.
 #[must_use]
 pub fn catalog_field_prefixes(kind: RawEventKind) -> &'static [&'static str] {
     match kind {
         RawEventKind::WindowsEventLog => &["event_data."],
         RawEventKind::Etw => &["properties."],
-        RawEventKind::Journald | RawEventKind::Auditd => &["fields."],
+        RawEventKind::Journald | RawEventKind::Auditd | RawEventKind::MacosEvent => &["fields."],
         _ => &[],
     }
 }

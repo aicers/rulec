@@ -13,7 +13,12 @@
 # plain values and lists by equality, gt/gte/lt/lte numerically. Any other
 # modifier on that field drops the rule as unsupported_event_id_modifier.
 # Every matching entry produces a rule, in table order. Each (logsource, kind)
-# pair must be unique. YAML aliases share data only.
+# pair must be unique. A rule no entry matches is dropped, as
+# no_input_kind_macos if its product is macos and as no_input_kind otherwise.
+# In entries with os macos, equality and startswith conditions on image,
+# parent_image and target_filename also accept a /tmp, /var or /etc value
+# under /private; the converter does this, not the table.
+# YAML aliases share data only.
 
 - logsource: {"category": "proxy"}
   kind: "http"
@@ -617,3 +622,17 @@
   os: "linux"
   fields: {"type": "record_type"}
   other: {"prefix": "fields."}
+
+- logsource: {"product": "macos", "category": "process_creation"}
+  kind: "endpoint_macos_process_exec"
+  os: "macos"
+  fields: {"Image": "image", "CommandLine": "command_line", "ParentImage": "parent_image", "ParentCommandLine": "parent_command_line", "CurrentDirectory": "current_directory", "User": "user"}
+  other: "none"
+  add: {"action": "exec"}
+
+- logsource: {"product": "macos", "category": "file_event"}
+  kind: "endpoint_macos_file"
+  os: "macos"
+  fields: {"Image": "image", "TargetFilename": "target_filename", "User": "user"}
+  other: "none"
+  add: {"action": ["create", "rename"]}

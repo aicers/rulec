@@ -226,16 +226,44 @@
 //! `fields.SYSLOG_IDENTIFIER: [sshd, sshd-session]`: from OpenSSH 9.8 the
 //! authentication lines are logged as `sshd-session`.
 //!
+//! Two macOS logsources have an entry. `{product: macos, category:
+//! process_creation}` produces an `endpoint_macos_process_exec` rule and adds
+//! `action: exec`, so a `fork` record never matches; it maps `Image`,
+//! `CommandLine`, `ParentImage`, `ParentCommandLine`, `CurrentDirectory` and
+//! `User`. `{product: macos, category: file_event}` produces an
+//! `endpoint_macos_file` rule and adds `action: [create, rename]`, so a
+//! `delete` record never matches; it maps `Image`, `TargetFilename` and
+//! `User`. Any other field, `OriginalFileName` say, is unmapped (below).
+//!
+//! On macOS `/tmp`, `/var` and `/etc` are links to the same names under
+//! `/private`, and a record holds the path the link leads to, such as
+//! `/private/tmp/x`. So in a rule converted by an entry with `os: macos`, an
+//! equality or `startswith` condition on `image`, `parent_image` or
+//! `target_filename` takes a value as matched if the value, or the value with
+//! `/private` before it, matches:
+//!
+//! - It applies to a value starting with `/tmp`, `/var` or `/etc` followed by
+//!   `/`, a wildcard (`*` or `?`) or the end of the value, one with wildcards
+//!   included: `/tmp`, `/tmp/*` and `/etc/hosts`, but not `/variable/x`. The
+//!   case of the three names counts only under `cased`.
+//! - It applies to each value of a list on its own. With `all`, each value
+//!   has to match in one of its two forms; `neq` and `not` hold only if
+//!   neither form matches.
+//! - Conditions with `contains`, `endswith`, `re` or an encoding modifier
+//!   (`windash`, `base64`, `base64offset`, `utf16le`, `utf16be`, `utf16`,
+//!   `wide`), and conditions on other fields, `command_line` say, are left as
+//!   they are, as are the rules of Windows, Linux and network entries.
+//!
 //! The converter maps field names and `fieldref` targets, preserving values,
-//! modifiers and conditions. Unmapped field conditions retain their original
-//! key and become `!never ''`; unknown modifier names are checked before this
-//! replacement. Journald maps keyword lists to
-//! `fields.MESSAGE|contains: [values]`, and `sysmon_status` and
-//! `sysmon_error` map them to `event_title|contains: [values]`; other
-//! entries have no keyword field. The output `logsource` contains only
+//! modifiers and conditions, except for the `/private` paths above. Unmapped
+//! field conditions retain their original key and become `!never ''`; unknown
+//! modifier names are checked before this replacement. Journald maps keyword
+//! lists to `fields.MESSAGE|contains: [values]`, and `sysmon_status` and
+//! `sysmon_error` map them to `event_title|contains: [values]`; other entries
+//! have no keyword field. The output `logsource` contains only
 //! `category: <kind>`. Network mappings use raw `uri` and `host`, without
-//! normalization. Host records implement [`Event`] following the value
-//! forms below, so a converted rule matches the records as they are.
+//! normalization. Host records implement [`Event`] following the value forms
+//! below, so a converted rule matches the records as they are.
 //!
 //! An `add` condition is named `rulec_logsource`. All original identifiers
 //! are renamed with `s_`; condition names and patterns receive the same
@@ -259,7 +287,8 @@
 //! literal byte fragment between unescaped `*` and `?` in converted string
 //! condition values, with Sigma escapes decoded and the first fragment
 //! winning ties; regex, numeric, CIDR, fieldref, never and added conditions
-//! are excluded. It is absent if no nonempty fragment exists.
+//! are excluded. It is taken from the values before `/private` forms are
+//! added, and is absent if no nonempty fragment exists.
 //!
 //! ## Dropped rules and partial conditions
 //!
@@ -268,9 +297,9 @@
 //! 1. `blocklist` (only when an id can be read).
 //! 2. `format_error` or `missing_attribute` (missing Sigma `id` or `title`).
 //! 3. `correlation_rule`.
-//! 4. `no_input_kind_macos`, then `unsupported_event_id_modifier:<name>`
-//!    (only for `select_by` entries, above), then `no_input_kind` for other
-//!    unmapped logsources.
+//! 4. `no_input_kind_macos` (a `product: macos` logsource with no entry),
+//!    then `unsupported_event_id_modifier:<name>` (only for `select_by`
+//!    entries, above), then `no_input_kind` for other unmapped logsources.
 //! 5. `unsupported_modifier:<name>` (one colon, no spaces; the first name
 //!    in source order).
 //! 6. `placeholder_value_missing` (only `%home_net%` has a value).
@@ -613,13 +642,20 @@
 //! `giganto-client::ingest::sysmon` (the exact struct columns except
 //! `endpoint`, including `logon_id_full`, then the derived Sysmon fields
 //! below), `endpoint_windows_event_log`, `endpoint_journald`,
-//! `endpoint_auditd`, `endpoint_amsi`, and `endpoint_etw`. AMSI exposes all
-//! `Amsi` columns except `endpoint`; ETW exposes all `Etw` columns except
-//! `endpoint` and `properties`. Other raw kinds remain uncataloged.
+//! `endpoint_auditd`, `endpoint_amsi`, `endpoint_etw`, and the five macOS
+//! kinds `endpoint_macos_process_exec`, `endpoint_macos_process_exit`,
+//! `endpoint_macos_file`, `endpoint_macos_network` and
+//! `endpoint_macos_event`. AMSI exposes all `Amsi` columns except `endpoint`;
+//! ETW exposes all `Etw` columns except `endpoint` and `properties`; the
+//! macOS kinds expose all columns of their records except `endpoint`, and
+//! `endpoint_macos_event` also excludes `fields`. Other raw kinds remain
+//! uncataloged.
 //!
-//! The 22 Sysmon records (`giganto_client::ingest::sysmon`) and
+//! The 22 Sysmon records (`giganto_client::ingest::sysmon`),
 //! `WindowsEventLog`, `Journald`, `Auditd` and `Amsi`
-//! (`giganto_client::ingest::log`) implement [`Event`] as they are, so a
+//! (`giganto_client::ingest::log`), and `MacosProcessExec`,
+//! `MacosProcessExit`, `MacosFile`, `MacosNetwork` and `MacosEvent`
+//! (`giganto_client::ingest::macos`) implement [`Event`] as they are, so a
 //! record is passed to [`Matcher::matches`] directly. [`Event::kind`] is the
 //! record's kind (`sysmon::FileCreate` is `file_create`, `WindowsEventLog`
 //! is `endpoint_windows_event_log`), and [`Event::os_family`] is the
@@ -640,14 +676,27 @@
 //! Windows event log fixed columns are `channel`, `provider`, `event_id`,
 //! `version`, `level`, `task`, `opcode`, `keywords`, `record_id`, `computer`,
 //! `user_sid`, `user_data_xml`; auditd fixed columns are `serial` and
-//! `record_type`; journald has no fixed columns. [`catalog_field_prefixes`]
-//! returns `["event_data."]` for Windows event logs, `["fields."]` for
-//! journald and auditd, `["properties."]` for ETW, and an empty slice for other
-//! kinds. `properties.<name>` gives that named ETW property value. Prefixes require
+//! `record_type`; journald has no fixed columns. Every macOS kind has
+//! `process_id`, `image`, `signing_id`, `team_id`, `platform_binary`,
+//! `user_id` and `user`, and besides them:
+//!
+//! | Kind | Columns |
+//! | --- | --- |
+//! | `endpoint_macos_process_exec` | `action`, `command_line`, `args`, `args_truncated`, `current_directory`, `script_path`, `tty`, `cdhash`, `sha256`, `quarantined`, `previous_process_key`, `parent_process_key`, `parent_process_id`, `parent_image`, `parent_command_line`, `responsible_process_key`, `responsible_image` |
+//! | `endpoint_macos_process_exit` | `action`, `exit_code`, `signal` |
+//! | `endpoint_macos_file` | `action`, `target_filename`, `previous_filename` |
+//! | `endpoint_macos_network` | `action`, `flow_id`, `via_process_id`, `via_image`, `protocol`, `initiated`, `local_ip`, `local_port`, `remote_ip`, `remote_port`, `remote_hostname`, `dns_query`, `dns_count`, `ended_at`, `bytes_in`, `bytes_out` |
+//! | `endpoint_macos_event` | `senta_kind`, `event`, `submitter_image` |
+//!
+//! [`catalog_field_prefixes`] returns `["event_data."]` for Windows event
+//! logs, `["fields."]` for journald, auditd and `endpoint_macos_event`,
+//! `["properties."]` for ETW, and an empty slice for other kinds.
+//! `properties.<name>` gives that named ETW property value. Prefixes require
 //! a nonempty, case-preserved suffix: `event_data.CommandLine`,
 //! `fields.MESSAGE`, `fields.a0`, and `properties.CommandLine` are known,
 //! while `event_data.`, `fields.`, `properties.`, and `endpoint` are not.
-//! [`field_status`] and [`unknown_fields`] check both fixed and dynamic names; [`catalog_fields`] returns fixed columns only.
+//! [`field_status`] and [`unknown_fields`] check both fixed and dynamic
+//! names; [`catalog_fields`] returns fixed columns only.
 //!
 //! Fixed columns use the network [value forms](#value-forms): strings give
 //! one UTF-8 [`FieldValue::Bytes`] (including one zero-length value for an
@@ -655,16 +704,21 @@
 //! gives decimal bytes), booleans `true`/`false` bytes, and addresses one
 //! [`FieldValue::Addr`]. Vectors give one such value per element in stored
 //! order (Sysmon `hashes`, say); an empty vector or `Option::None` gives no
-//! values. `Amsi::content_bytes` gives one byte value, the bytes as they
-//! are. The one exception is the Windows event log's `user_data_xml`: it is
-//! a cataloged column, but never has a value, and its XML is not parsed, so
-//! no `event_data.` name reads anything inside it either.
+//! values. `Amsi::content_bytes` and the process keys of `MacosProcessExec`
+//! (`previous_process_key`, `parent_process_key` and
+//! `responsible_process_key`) give one byte value, the bytes as they are.
+//! `MacosNetwork::flow_id` gives one byte value, the UUID as lowercase
+//! hexadecimal text with hyphens. The one exception is the Windows event
+//! log's `user_data_xml`: it is a cataloged column, but never has a value,
+//! and its XML is not parsed, so no `event_data.` name reads anything inside
+//! it either.
 //!
 //! `event_data.X` gives each `EventData` value whose name is exactly `X`, in
 //! stored order; unnamed `EventData` contributes to no field. `fields.x`
 //! gives each `LogField` with the exact name `x`, text as UTF-8 bytes and
-//! `Bytes` unchanged; auditd uses record order and stored order within each
-//! record. `record_type` gives one value per auditd record, in record order.
+//! `Bytes` unchanged, in stored order; auditd uses record order and stored
+//! order within each record. `record_type` gives one value per auditd record,
+//! in record order.
 //!
 //! # Endpoint target
 //!

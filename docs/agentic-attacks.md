@@ -38,8 +38,10 @@ the same digest. Changing only the CSV changes the digest. Selected
 members and CSV share a 512 MiB expansion budget. Damaged zip members are
 archive errors, including a CSV whose bytes cannot be decompressed.
 
-Sigma correlations report `correlation_rule`, unmapped logsources
-`no_input_kind`, and macOS `no_input_kind_macos`. Suricata flowbits report
+Sigma rules use the SigmaHQ mapping, which includes macOS
+`process_creation` and `file_event`. Sigma correlations report
+`correlation_rule`, unmapped macOS logsources `no_input_kind_macos`, and
+other unmapped logsources `no_input_kind`. Suricata flowbits report
 `needs_state`; thresholds and detection filters use the existing ET
 output-limit contract. Other conversion and compilation exclusions keep
 the existing reason keys. Accounting keys are Sigma repository paths or
