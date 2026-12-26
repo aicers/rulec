@@ -84,6 +84,8 @@ const HTTP: &[&str] = connection_fields![
     "accept_language",
     "pragma",
     "uri.normalized",
+    "uri.path",
+    "uri.query",
     "host.normalized",
     "body.request",
     "body.response",

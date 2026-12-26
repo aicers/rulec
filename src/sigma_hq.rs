@@ -588,6 +588,7 @@ fn convert_mapping(
     mut attributes: Vec<(String, Node)>,
     mapping: &Mapping,
 ) -> MappedRule {
+    let mapping = &*mapping.for_detection(detection);
     let mut converted = detection.clone();
     let mut unmapped = BTreeSet::new();
     let mut never = Vec::new();

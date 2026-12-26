@@ -1,9 +1,12 @@
-//! Derived field values: certificate names, request header strings, SSH
-//! banner parts and DCE/RPC operations.
+//! Derived field values: the path and query of a request target, certificate
+//! names, request header strings, SSH banner parts and DCE/RPC operations.
 
 use std::collections::HashMap;
 
 use giganto_client::ingest::network::DceRpc;
+
+/// What separates the scheme of an absolute request target from its host.
+const SCHEME_SEPARATOR: &str = "://";
 
 /// The request headers whose values a [`header_block`] fills in from an
 /// `Http` record, by the names Suricata's `http.header` buffer shows.
@@ -27,6 +30,40 @@ pub const HEADER_BLOCK_HEADERS: [&str; 11] = [
 
 /// The request header [`header_block`] leaves out, as Suricata 7.0.3 does.
 const EXCLUDED_HEADER: &[u8] = b"cookie";
+
+/// Returns the path of a request target: what precedes its first `?`, less
+/// the scheme and host of an absolute target (`http://host/path`).
+///
+/// The path is as the request line has it, with no escape decoded, and is
+/// empty for an absolute target without one. A target of another form, such
+/// as `*` or the `host:port` of `CONNECT`, is kept whole. Returns `None` for
+/// an empty target.
+pub(crate) fn uri_path(uri: &str) -> Option<&str> {
+    if uri.is_empty() {
+        return None;
+    }
+    let target = uri.split_once('?').map_or(uri, |(target, _)| target);
+    let Some((scheme, rest)) = target.split_once(SCHEME_SEPARATOR) else {
+        return Some(target);
+    };
+    // Anything else before the separator, a `/` above all, is itself path.
+    let absolute = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    if !absolute {
+        return Some(target);
+    }
+    let host_len = rest.find(['/', '#']).unwrap_or(rest.len());
+    rest.get(host_len..)
+}
+
+/// Returns the query of a request target: what follows its first `?`, as the
+/// request line has it. It is empty if nothing follows the `?`. Returns
+/// `None` for a target without a `?`.
+pub(crate) fn uri_query(uri: &str) -> Option<&str> {
+    uri.split_once('?').map(|(_, query)| query)
+}
 
 /// Joins the parts of a certificate's distinguished name as
 /// `C=…, O=…, OU=…, CN=…`, in that order, skipping empty parts.
@@ -251,6 +288,59 @@ fn interface_uuid(abstract_syntax: u128) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_targets_split_at_the_first_question_mark() {
+        for (uri, path, query) in [
+            ("", None, None),
+            ("/a/b", Some("/a/b"), None),
+            ("/a?", Some("/a"), Some("")),
+            ("?", Some(""), Some("")),
+            ("?a=1", Some(""), Some("a=1")),
+            ("/a?b=1?c=2", Some("/a"), Some("b=1?c=2")),
+            ("/a#b?c", Some("/a#b"), Some("c")),
+            (
+                "/a%2fb%3fc?d=%252f%00",
+                Some("/a%2fb%3fc"),
+                Some("d=%252f%00"),
+            ),
+            ("/가/나?다=라", Some("/가/나"), Some("다=라")),
+            ("*", Some("*"), None),
+            ("example.com:443", Some("example.com:443"), None),
+        ] {
+            assert_eq!((uri_path(uri), uri_query(uri)), (path, query), "{uri}");
+        }
+    }
+
+    #[test]
+    fn absolute_request_targets_lose_their_scheme_and_host() {
+        for (uri, path, query) in [
+            ("http://example.com/a/b?c=1", "/a/b", Some("c=1")),
+            ("HTTPS://user@[2001:db8::1]:8443/a", "/a", None),
+            ("http://예시.example/가?나", "/가", Some("나")),
+            ("http://example.com", "", None),
+            ("http://example.com/", "/", None),
+            ("http://example.com?c=/d", "", Some("c=/d")),
+            ("http://example.com#f", "#f", None),
+            ("http:///a", "/a", None),
+            ("http://", "", None),
+            // These are not absolute, so all before the `?` is the path.
+            ("/go/http://example.com/a", "/go/http://example.com/a", None),
+            ("://example.com/a", "://example.com/a", None),
+            ("//example.com/a", "//example.com/a", None),
+            (
+                "/go?to=http://example.com/a",
+                "/go",
+                Some("to=http://example.com/a"),
+            ),
+        ] {
+            assert_eq!(
+                (uri_path(uri), uri_query(uri)),
+                (Some(path), query),
+                "{uri}"
+            );
+        }
+    }
 
     #[test]
     fn cert_names() {

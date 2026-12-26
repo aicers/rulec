@@ -2073,3 +2073,143 @@ fn endpoint_powershell_script_preserves_two_kinds_and_metadata() {
     assert_eq!(summary.retained.values().sum::<usize>(), 2);
     assert!(summary.dropped.is_empty());
 }
+
+/// Converts one rule for each web logsource and checks whether it matches a
+/// request for each target.
+fn check_targets(detection: &str, targets: &[(&str, bool)]) {
+    for logsource in ["{category: webserver}", "{category: proxy}"] {
+        let c = convert_one(&source_rule("web", logsource, detection));
+        assert!(c.summary.unmapped_fields.is_empty(), "{detection}");
+        assert_eq!(c.summary.partly_never_true, 0, "{detection}");
+        for (uri, expected) in targets {
+            let request = Http {
+                uri: (*uri).to_string(),
+                ..http()
+            };
+            assert_eq!(matches(&c, &request), *expected, "{detection} {uri}");
+        }
+    }
+}
+
+#[test]
+fn a_query_without_a_stem_is_the_whole_request_target() {
+    check_targets(
+        "  s: {cs-method: POST, cs-uri-query|endswith: /mgmt/tm/util/bash}\n  condition: s\n",
+        &[
+            ("/mgmt/tm/util/bash", true),
+            ("http://example.com/mgmt/tm/util/bash", true),
+            ("/x?next=/mgmt/tm/util/bash", true),
+            ("/mgmt/tm/util/bash?a=1", false),
+        ],
+    );
+    check_targets(
+        "  s: {cs-uri-query|contains|all: ['/debug/dump\\?', 'cmd=']}\n  condition: s\n",
+        &[
+            ("/debug/dump?cmd=1", true),
+            ("/x/debug/dump?a=1&cmd=1", true),
+            ("/debug/dump/cmd=1", false),
+        ],
+    );
+    // `uri` always has a value.
+    check_targets(
+        "  s: {c-uri|startswith: /a}\n  none: {cs-uri-query: null}\n  condition: s and not none\n",
+        &[("/a", true), ("/a?b", true)],
+    );
+}
+
+#[test]
+fn a_query_beside_a_stem_is_what_follows_the_question_mark() {
+    let starts = "cs-uri-query|startswith: cmd=";
+    let targets = [
+        ("/irj/helper.jsp?cmd=whoami", true),
+        ("http://example.com/irj/helper.jsp?cmd=whoami", true),
+        ("/irj/cmd=/helper.jsp", false),
+        ("cmd=/helper.jsp", false),
+        ("/irj/helper.jsp?a=1&cmd=whoami", false),
+        ("/irj/helper.jsp?a=1?cmd=whoami", false),
+        ("/irj/helper.jsp?", false),
+    ];
+    for detection in [
+        format!("  s: {{cs-uri-stem|endswith: .jsp, {starts}}}\n  condition: s\n"),
+        // In another search identifier, in a list of maps, or in one that
+        // the condition leaves out, the stem is used all the same.
+        format!("  p: {{cs-uri-stem|contains: .jsp}}\n  q: {{{starts}}}\n  condition: p and q\n"),
+        format!("  s: [{{cs-uri-stem: /none}}, {{{starts}}}]\n  condition: s\n"),
+        format!("  p: {{cs-uri-stem: /none}}\n  q: {{{starts}}}\n  condition: q\n"),
+    ] {
+        check_targets(&detection, &targets);
+    }
+    // Under `not`, the two fields are the same parts.
+    check_targets(
+        "  s: {cs-method: POST}\n  path: {cs-uri-stem|startswith: /static/}\n  query: {cs-uri-query|startswith: v=}\n  condition: s and not path and not query\n",
+        &[
+            ("/a", true),
+            ("/a?next=/static/", true),
+            ("/v=?a", true),
+            ("/static/a?a", false),
+            ("http://example.com/static/a", false),
+            ("/a?v=1", false),
+        ],
+    );
+}
+
+#[test]
+fn a_null_query_beside_a_stem_is_a_target_without_a_question_mark() {
+    check_targets(
+        "  s: {cs-uri-stem|endswith: .jsp, cs-uri-query: null}\n  condition: s\n",
+        &[
+            ("/a.jsp", true),
+            ("http://example.com/a.jsp", true),
+            ("/a.jsp?", false),
+            ("/a.jsp?b=1", false),
+        ],
+    );
+    check_targets(
+        "  s: {cs-uri-stem|endswith: .jsp}\n  none: {cs-uri-query: null}\n  condition: s and not none\n",
+        &[("/a.jsp", false), ("/a.jsp?", true), ("/a.jsp?b=1", true)],
+    );
+}
+
+#[test]
+fn a_stem_is_the_path_whatever_the_query() {
+    check_targets(
+        "  s: {cs-uri-stem: /+CSCOL+/csvrloader.jar}\n  condition: s\n",
+        &[
+            ("/+CSCOL+/csvrloader.jar", true),
+            ("/+CSCOL+/csvrloader.jar?v=1", true),
+            ("https://example.com:8443/+CSCOL+/csvrloader.jar?v=1", true),
+            ("/a/+CSCOL+/csvrloader.jar", false),
+            ("/a?/+CSCOL+/csvrloader.jar", false),
+        ],
+    );
+    check_targets(
+        "  s: {cs-uri-stem|endswith: loader.jar}\n  condition: s\n",
+        &[
+            ("/+CSCOL+/csvrloader.jar?v=1", true),
+            ("/a?f=loader.jar", false),
+            ("http://example.com", false),
+            ("http://example.com?loader.jar", false),
+            ("", false),
+        ],
+    );
+}
+
+#[test]
+fn escapes_in_request_targets_are_compared_as_written() {
+    for field in ["cs-uri-stem", "cs-uri-query"] {
+        check_targets(
+            &format!("  s: {{{field}|contains: '..%2f'}}\n  condition: s\n"),
+            &[
+                ("/a/..%2fb", true),
+                ("/a/..%2Fb", true),
+                ("/a/../b", false),
+                ("/a/..%252fb", false),
+            ],
+        );
+        // The limit the source rules have too.
+        check_targets(
+            &format!("  s: {{{field}|contains: /ecp/}}\n  condition: s\n"),
+            &[("/ecp/a", true), ("/%65cp/a", false)],
+        );
+    }
+}

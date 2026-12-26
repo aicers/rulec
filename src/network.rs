@@ -16,7 +16,7 @@ use crate::{
     body::decode_body,
     derived::{
         HEADER_BLOCK_HEADERS, dce_rpc_operations, header_block, join_cert_name, join_header_names,
-        split_ssh_banner,
+        split_ssh_banner, uri_path, uri_query,
     },
     event::{Event, FieldValue},
     normalize::{normalize_host, normalize_uri},
@@ -181,6 +181,8 @@ impl Event for Http {
             "uri.normalized" => {
                 derived((!self.uri.is_empty()).then(|| normalize_uri(self.uri.as_bytes())))
             }
+            "uri.path" => uri_path(&self.uri).map(text).unwrap_or_default(),
+            "uri.query" => uri_query(&self.uri).map(text).unwrap_or_default(),
             "host.normalized" => {
                 derived((!self.host.is_empty()).then(|| normalize_host(self.host.as_bytes())))
             }

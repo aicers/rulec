@@ -185,6 +185,8 @@ fn catalog_covers_every_column() {
         &http(),
         &[
             "uri.normalized",
+            "uri.path",
+            "uri.query",
             "host.normalized",
             "body.request",
             "body.response",
@@ -405,6 +407,8 @@ fn value_shapes() {
 fn http_derived_fields() {
     let h = http();
     assert_eq!(h.field("uri.normalized"), vec![b("/a/c/Admin.php?x=..")]);
+    assert_eq!(h.field("uri.path"), vec![b("/a/./b/../c//%41dmin.php")]);
+    assert_eq!(h.field("uri.query"), vec![b("x=%2e%2e")]);
     assert_eq!(h.field("host.normalized"), vec![b("example.com")]);
     assert_eq!(h.field("body.request"), vec![b("cmd=whoami&token=abc")]);
     assert!(h.field("body.response").is_empty());
@@ -451,12 +455,22 @@ fn http_derived_fields() {
     for name in [
         "body.request",
         "uri.normalized",
+        "uri.path",
+        "uri.query",
         "host.normalized",
         "header_names.joined",
         "header_block",
     ] {
         assert!(empty.field(name).is_empty(), "{name}");
     }
+    // No `?` is no query, and nothing after it an empty one.
+    let mut target = http();
+    target.uri = "http://example.com".to_string();
+    assert_eq!(target.field("uri.path"), vec![b("")]);
+    assert!(target.field("uri.query").is_empty());
+    target.uri = "/가?".to_string();
+    assert_eq!(target.field("uri.path"), vec![b("/가")]);
+    assert_eq!(target.field("uri.query"), vec![b("")]);
     // A plain body is returned as it is.
     let mut plain = http();
     plain.body = b"{\"a\": [1, 2]}".to_vec();
