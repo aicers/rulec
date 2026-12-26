@@ -387,6 +387,8 @@ pub(super) fn make(eve: &Value, flow: &Value) -> Result<Option<Record>> {
     missing.extend(incomplete_fields.iter().cloned());
     for (derived, dependencies) in [
         ("uri.normalized", &["uri"][..]),
+        ("uri.path", &["uri"][..]),
+        ("uri.query", &["uri"][..]),
         ("host.normalized", &["host"][..]),
         ("body.request", &["body"][..]),
         ("body.response", &["body"][..]),

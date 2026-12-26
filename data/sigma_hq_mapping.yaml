@@ -2,9 +2,16 @@
 # in the source rule; other logsource keys are ignored. Each list entry has:
 # logsource: the SigmaHQ keys; kind: the destination RawEventKind name;
 # os: optional OS; fields: explicit source-to-target names; unmapped: names
-# that must never map; other: none, snake_case_column (catalog columns only),
-# or {prefix: ...}. Explicit unmapped wins, then fields, then other.
+# that must never map; fields_with: names whose target depends on another
+# field (below); other: none, snake_case_column (catalog columns only),
+# or {prefix: ...}. Explicit unmapped wins, then fields_with, then fields,
+# then other.
 # snake_case_column also excludes normalized aliases of unmapped names.
+# fields_with: an optional map from a source field to source-to-target names.
+# They take the place of the same names in fields if the rule's detection uses
+# that source field in any search identifier, whether or not the condition uses
+# the identifier, as the field of a condition or as a fieldref value. Both the
+# field and the names must be in fields too.
 # add: an optional AND map of target field conditions (lists are OR values).
 # keywords: an optional target field for keyword lists, with contains.
 # select_by: an optional source field of a Sysmon kind's entry; the entry
@@ -22,12 +29,16 @@
 
 - logsource: {"category": "proxy"}
   kind: "http"
-  fields: {"c-uri": "uri", "cs-uri": "uri", "cs-host": "host", "c-useragent": "user_agent", "cs-user-agent": "user_agent", "cs-method": "method", "cs-referrer": "referer", "cs-referer": "referer", "cs-cookie": "cookie", "sc-status": "status_code", "src_ip": "orig_addr", "c-ip": "orig_addr", "dst_ip": "resp_addr", "s-ip": "resp_addr", "src_port": "orig_port", "dst_port": "resp_port", "s-port": "resp_port"}
+  fields: {"c-uri": "uri", "cs-uri": "uri", "cs-uri-stem": "uri.path", "cs-uri-query": "uri", "cs-host": "host", "c-useragent": "user_agent", "cs-user-agent": "user_agent", "cs-method": "method", "cs-referrer": "referer", "cs-referer": "referer", "cs-cookie": "cookie", "sc-status": "status_code", "src_ip": "orig_addr", "c-ip": "orig_addr", "dst_ip": "resp_addr", "s-ip": "resp_addr", "src_port": "orig_port", "dst_port": "resp_port", "s-port": "resp_port"}
+  # A rule that uses cs-uri-query alone means the whole request target by it;
+  # one that also uses cs-uri-stem, the path, means what follows the "?".
+  fields_with: {"cs-uri-stem": {"cs-uri-query": "uri.query"}}
   other: "none"
 
 - logsource: {"category": "webserver"}
   kind: "http"
-  fields: {"c-uri": "uri", "cs-uri": "uri", "cs-host": "host", "c-useragent": "user_agent", "cs-user-agent": "user_agent", "cs-method": "method", "cs-referrer": "referer", "cs-referer": "referer", "cs-cookie": "cookie", "sc-status": "status_code", "src_ip": "orig_addr", "c-ip": "orig_addr", "dst_ip": "resp_addr", "s-ip": "resp_addr", "src_port": "orig_port", "dst_port": "resp_port", "s-port": "resp_port"}
+  fields: {"c-uri": "uri", "cs-uri": "uri", "cs-uri-stem": "uri.path", "cs-uri-query": "uri", "cs-host": "host", "c-useragent": "user_agent", "cs-user-agent": "user_agent", "cs-method": "method", "cs-referrer": "referer", "cs-referer": "referer", "cs-cookie": "cookie", "sc-status": "status_code", "src_ip": "orig_addr", "c-ip": "orig_addr", "dst_ip": "resp_addr", "s-ip": "resp_addr", "src_port": "orig_port", "dst_port": "resp_port", "s-port": "resp_port"}
+  fields_with: {"cs-uri-stem": {"cs-uri-query": "uri.query"}}
   other: "none"
 
 - logsource: {"product": "zeek", "service": "http"}

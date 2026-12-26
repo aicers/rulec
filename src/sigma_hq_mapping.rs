@@ -1,6 +1,6 @@
 //! The data-driven logsource and field mapping shipped with the converter.
 
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 
 use giganto_client::RawEventKind;
 
@@ -41,6 +41,9 @@ pub(super) struct Mapping {
     pub(super) kind_name: String,
     pub(super) os: Option<String>,
     fields: Vec<(String, String)>,
+    /// For each of these source fields, the names mapped otherwise than in
+    /// `fields` in a rule whose detection uses it.
+    fields_with: Vec<(String, Vec<(String, String)>)>,
     unmapped: Vec<String>,
     other: Other,
     pub(super) add: Option<Node>,
@@ -86,22 +89,8 @@ impl Mapping {
         let Some(event_id) = sysmon_event_id(self.kind).map(i64::from) else {
             return Ok(false);
         };
-        let Node::Map(entries) = detection else {
-            return Ok(false);
-        };
-        let maps = entries
-            .iter()
-            .filter(|(name, _)| name != "condition")
-            .flat_map(|(_, body)| match body {
-                Node::Seq(items) => items.as_slice(),
-                other => std::slice::from_ref(other),
-            })
-            .filter_map(|map| match map {
-                Node::Map(conditions) => Some(conditions),
-                _ => None,
-            });
         let mut selected = false;
-        for conditions in maps {
+        for conditions in condition_maps(detection) {
             // The conditions of one map are an AND, so the map selects the
             // ID only if each of its conditions on the field matches it.
             let mut constrained = false;
@@ -131,6 +120,25 @@ impl Mapping {
         Ok(selected)
     }
 
+    /// Returns the entry as it applies to `detection`: with the targets of
+    /// each `fields_with` source field that `detection` uses in any search
+    /// identifier, by a condition's field or a `fieldref` value, in `fields`.
+    pub(super) fn for_detection(&self, detection: &Node) -> Cow<'_, Self> {
+        let mut mapping = Cow::Borrowed(self);
+        for (used, targets) in &self.fields_with {
+            if !uses_field(detection, used) {
+                continue;
+            }
+            let fields = &mut mapping.to_mut().fields;
+            for (name, target) in targets {
+                if let Some((_, current)) = fields.iter_mut().find(|(n, _)| n == name) {
+                    current.clone_from(target);
+                }
+            }
+        }
+        mapping
+    }
+
     pub(super) fn field(&self, name: &str) -> Option<String> {
         if self.unmapped.iter().any(|n| n == name) {
             return None;
@@ -154,6 +162,42 @@ impl Mapping {
             }
         }
     }
+}
+
+/// Returns the maps of conditions of every search identifier of `detection`.
+fn condition_maps(detection: &Node) -> impl Iterator<Item = &[(String, Node)]> {
+    let entries = match detection {
+        Node::Map(entries) => entries.as_slice(),
+        _ => &[],
+    };
+    entries
+        .iter()
+        .filter(|(name, _)| name != "condition")
+        .flat_map(|(_, body)| match body {
+            Node::Seq(items) => items.as_slice(),
+            other => std::slice::from_ref(other),
+        })
+        .filter_map(|map| match map {
+            Node::Map(conditions) => Some(conditions.as_slice()),
+            _ => None,
+        })
+}
+
+/// Returns whether a condition of `detection`, in any search identifier, is
+/// on the source field `name` or compares a field with it by `fieldref`.
+fn uses_field(detection: &Node, name: &str) -> bool {
+    condition_maps(detection).flatten().any(|(key, value)| {
+        let mut parts = key.split('|');
+        if parts.next() == Some(name) {
+            return true;
+        }
+        let references = match value {
+            Node::Seq(values) => values.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        parts.any(|modifier| modifier == "fieldref")
+            && references.iter().any(|value| text(value) == Some(name))
+    })
 }
 
 fn snake_case(name: &str) -> String {
@@ -219,6 +263,25 @@ fn select_cmp<'a>(mut modifiers: impl Iterator<Item = &'a str>) -> Result<Select
     }
 }
 
+/// Reads a map from source fields to fields of `kind`.
+fn targets(kind: RawEventKind, names: Option<&Node>) -> Result<Vec<(String, String)>, String> {
+    let names = match names {
+        Some(Node::Map(names)) => names.as_slice(),
+        None => &[],
+        Some(_) => return Err("field names must be a map".into()),
+    };
+    names
+        .iter()
+        .map(|(name, target)| {
+            let target = string(Some(target), name)?;
+            if field_status(kind, &target) != FieldStatus::Known {
+                return Err(format!("{kind:?} has no {target}"));
+            }
+            Ok((name.clone(), target))
+        })
+        .collect()
+}
+
 fn load() -> Result<Vec<Mapping>, String> {
     let Node::Seq(entries) = yaml::load(DATA)? else {
         return Err("expected a list".into());
@@ -245,14 +308,21 @@ fn load() -> Result<Vec<Mapping>, String> {
         if catalog_fields(kind).is_none() {
             return Err(format!("uncataloged kind {kind:?}"));
         }
-        let mut fields = Vec::new();
-        if let Some(Node::Map(names)) = get(&entry, "fields") {
-            for (name, target) in names {
-                let target = string(Some(target), name)?;
-                if field_status(kind, &target) != FieldStatus::Known {
-                    return Err(format!("{kind:?} has no {target}"));
+        let fields = targets(kind, get(&entry, "fields"))?;
+        let mut fields_with = Vec::new();
+        if let Some(node) = get(&entry, "fields_with") {
+            let Node::Map(names) = node else {
+                return Err("fields_with must be a map".into());
+            };
+            for (used, replaced) in names {
+                let replaced = targets(kind, Some(replaced))?;
+                if let Some(name) = std::iter::once(used)
+                    .chain(replaced.iter().map(|(name, _)| name))
+                    .find(|name| !fields.iter().any(|(n, _)| n == *name))
+                {
+                    return Err(format!("fields_with names {name}, which is not in fields"));
                 }
-                fields.push((name.clone(), target));
+                fields_with.push((used.clone(), replaced));
             }
         }
         let unmapped = match get(&entry, "unmapped") {
@@ -310,6 +380,7 @@ fn load() -> Result<Vec<Mapping>, String> {
                 .map(|n| string(Some(n), "os"))
                 .transpose()?,
             fields,
+            fields_with,
             unmapped,
             other,
             add,
@@ -418,6 +489,42 @@ mod contract_tests {
     }
 
     #[test]
+    fn only_a_detection_using_the_stem_maps_the_query_to_what_follows_the_mark() {
+        for category in ["proxy", "webserver"] {
+            let mapping = entry(None, Some(category), None, "http");
+            for (detection, query) in [
+                ("{s: {cs-uri-query: x}, condition: s}", "uri"),
+                ("{s: {cs-uri-stem: x}, condition: s}", "uri.query"),
+                (
+                    "{s: {cs-uri-query: x, cs-uri-stem|contains: y}, condition: s}",
+                    "uri.query",
+                ),
+                (
+                    "{s: {cs-uri-query: x}, t: [{c-uri: x}, {cs-uri-stem: null}], condition: s}",
+                    "uri.query",
+                ),
+                (
+                    "{s: {c-uri|fieldref: cs-uri-stem}, condition: s}",
+                    "uri.query",
+                ),
+                // The name as a value, keyword or identifier uses no field.
+                ("{s: {cs-uri-query: cs-uri-stem}, condition: s}", "uri"),
+                ("{s: [cs-uri-stem], condition: s}", "uri"),
+                (
+                    "{cs-uri-stem: {cs-uri-query: x}, condition: cs-uri-stem}",
+                    "uri",
+                ),
+            ] {
+                let detection = yaml::load(detection).unwrap();
+                let mapping = mapping.for_detection(&detection);
+                assert_eq!(mapping.field("cs-uri-query").as_deref(), Some(query));
+                assert_eq!(mapping.field("cs-uri-stem").as_deref(), Some("uri.path"));
+                assert_eq!(mapping.field("cs-uri").as_deref(), Some("uri"));
+            }
+        }
+    }
+
+    #[test]
     fn network_mappings_cover_exact_fields_and_aliases() {
         let addresses = [
             ("src_ip", "orig_addr"),
@@ -440,6 +547,8 @@ mod contract_tests {
             expected.extend([
                 ("c-uri", "uri"),
                 ("cs-uri", "uri"),
+                ("cs-uri-stem", "uri.path"),
+                ("cs-uri-query", "uri"),
                 ("cs-host", "host"),
                 ("c-useragent", "user_agent"),
                 ("cs-user-agent", "user_agent"),
@@ -451,6 +560,13 @@ mod contract_tests {
             ]);
             fields(mapping, &expected);
             add(mapping, None);
+            assert_eq!(
+                mapping.fields_with,
+                [(
+                    "cs-uri-stem".to_string(),
+                    vec![("cs-uri-query".to_string(), "uri.query".to_string())]
+                )]
+            );
         }
         for (service, kind, same, renamed) in [
             (

@@ -255,6 +255,7 @@ never counted among the unavailable fields.
 | `accept`, `connection` | Request `Accept`, `Connection` |
 | `accept_encoding`, `accept_language`, `pragma` | Request `Accept-Encoding`, `Accept-Language`, `Pragma` |
 | `uri.normalized`, `host.normalized` | Existing rulec normalization of `uri`, `host` |
+| `uri.path`, `uri.query` | Existing rulec split of `uri` |
 | `body.request`, `body.response` | Empty, because `body` is empty |
 | `header_names.joined`, `header_block` | Existing rulec derivation from request names and the supported request header values above |
 <!-- markdownlint-enable MD013 -->

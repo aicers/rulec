@@ -198,21 +198,24 @@
 //!
 //! `data/sigma_hq_mapping.yaml`, embedded with `include_str!`, is the complete
 //! mapping data. Each list entry has `logsource`, `kind`, optional `os`,
-//! `fields` (explicit source-to-target names), `unmapped` (names that must
-//! not map), `other` (`none`, `snake_case_column`, or `{prefix: ...}`),
-//! optional `add` (an AND map; list values are OR), optional `keywords`
-//! (the destination of keyword lists, with `contains`), and optional
-//! `select_by` (a source field selecting the entry by Sysmon event ID, below).
-//! `unmapped` wins over `fields`, then `other` applies. `snake_case_column`
-//! inserts `_` before an uppercase character following a lowercase character
-//! or digit, lowercases the result and accepts only fixed catalog columns,
-//! excluding normalized aliases of `unmapped` names too. The table excludes
-//! agent metadata and `logon_id_full`. `product`, `category`, and `service`
-//! match exactly, including absence; other logsource keys are ignored. Every
-//! matching entry produces one rule, in table order, unless `select_by`
-//! leaves it out; each (`logsource`, `kind`) pair must be unique. Rules share
-//! source id and source attributes but use each entry's kind, OS, fields,
-//! added conditions, keywords and prefilter.
+//! `fields` (explicit source-to-target names), optional `fields_with` (other
+//! targets for names in `fields`, for a rule that uses a given source field,
+//! below), `unmapped` (names that must not map), `other` (`none`,
+//! `snake_case_column`, or `{prefix: ...}`), optional `add` (an AND map; list
+//! values are OR), optional `keywords` (the destination of keyword lists, with
+//! `contains`), and optional `select_by` (a source field selecting the entry by
+//! Sysmon event ID, below).
+//! `unmapped` wins over `fields_with`, which wins over `fields`; then `other`
+//! applies. `snake_case_column` inserts `_` before an uppercase character
+//! following a lowercase character or digit, lowercases the result and accepts
+//! only fixed catalog columns, excluding normalized aliases of `unmapped`
+//! names too. The table excludes agent metadata and `logon_id_full`.
+//! `product`, `category`, and `service` match exactly, including absence;
+//! other logsource keys are ignored. Every matching entry produces one rule,
+//! in table order, unless `select_by` leaves it out; each (`logsource`,
+//! `kind`) pair must be unique. Rules share source id and source attributes
+//! but use each entry's kind, OS, fields, added conditions, keywords and
+//! prefilter.
 //! `ps_script` produces both Windows event log (4104) and AMSI rules. AMSI maps
 //! `ScriptBlockText` to `content_text` and adds `app_family: powershell`, without
 //! filtering `content_state`, so truncated `rate_limited` text can match too.
@@ -244,6 +247,27 @@
 //! a Sysmon catalog field. `{product: linux, service: sshd}` adds
 //! `fields.SYSLOG_IDENTIFIER: [sshd, sshd-session]`: from OpenSSH 9.8 the
 //! authentication lines are logged as `sshd-session`.
+//!
+//! `{category: proxy}` and `{category: webserver}` map `cs-uri-stem` to
+//! `uri.path`. SigmaHQ rules mean two things by `cs-uri-query`, so its target
+//! depends on whether the rule's `detection` also uses `cs-uri-stem`:
+//!
+//! - If it does not, `cs-uri-query` is `uri`. Such rules look for paths in it
+//!   too (`cs-uri-query|endswith: /mgmt/tm/util/bash`), meaning the whole
+//!   request target. As `uri` always has a value, a `null` condition is then
+//!   never true.
+//! - If it does, `cs-uri-query` is `uri.query`, as those rules mean by it only
+//!   what follows the `?` (`cs-uri-query|startswith: cmd=`), or, by `null`,
+//!   that there is no `?`.
+//!
+//! `cs-uri-stem` counts as used if a condition of any search identifier is on
+//! it or names it by `fieldref`, even if `condition` leaves that identifier
+//! out. Neither the rule's id nor the values it compares matter. The table
+//! says all this in `fields_with`.
+//!
+//! No escape is decoded in `uri`, `uri.path` or `uri.query`, since these rules
+//! look for `%2f`, `%252f` or `%00` as written. So they miss a request whose
+//! path an attacker escaped, `/%65cp/` for `/ecp/`, as the source rules do.
 //!
 //! `{product: zeek, service: http}` maps `client_header_names` to
 //! `request_header_names`, a field with several values: a condition holds if
@@ -290,9 +314,10 @@
 //! lists to `fields.MESSAGE|contains: [values]`, and `sysmon_status` and
 //! `sysmon_error` map them to `event_title|contains: [values]`; other entries
 //! have no keyword field. The output `logsource` contains only
-//! `category: <kind>`. Network mappings use raw `uri` and `host`, without
-//! normalization. Host records implement [`Event`] following the value forms
-//! below, so a converted rule matches the records as they are.
+//! `category: <kind>`. Network mappings use raw `uri` and `host`, or a part of
+//! raw `uri`, without normalization. Host records implement [`Event`]
+//! following the value forms below, so a converted rule matches the records
+//! as they are.
 //!
 //! An `add` condition is named `rulec_logsource`. All original identifiers
 //! are renamed with `s_`; condition names and patterns receive the same
@@ -621,7 +646,7 @@
 //! | all twelve | `orig_addr`, `orig_port`, `resp_addr`, `resp_port`, `proto`, `start_time`, `duration`, `orig_pkts`, `resp_pkts`, `orig_l2_bytes`, `resp_l2_bytes` | |
 //! | `conn` | `conn_state`, `service`, `orig_bytes`, `resp_bytes` | |
 //! | `dns` | `query`, `trans_id`, `rtt`, `qclass`, `qtype`, `rcode`, `aa_flag`, `tc_flag`, `rd_flag`, `ra_flag` | `answer`: answer section only, from `Dns::answer_texts()`; `ttl`: answer section only, from `Dns::answer_ttls()` |
-//! | `http` | `method`, `host`, `uri`, `referer`, `version`, `user_agent`, `request_len`, `response_len`, `status_code`, `status_msg`, `username`, `password`, `cookie`, `content_encoding`, `content_type`, `cache_control`, `filenames`, `mime_types`, `body`, `state`, `request_header_names`, `accept`, `connection`, `accept_encoding`, `accept_language`, `pragma` | `uri.normalized`, `host.normalized`, `body.request`, `body.response`, `header_names.joined`, `header_block` |
+//! | `http` | `method`, `host`, `uri`, `referer`, `version`, `user_agent`, `request_len`, `response_len`, `status_code`, `status_msg`, `username`, `password`, `cookie`, `content_encoding`, `content_type`, `cache_control`, `filenames`, `mime_types`, `body`, `state`, `request_header_names`, `accept`, `connection`, `accept_encoding`, `accept_language`, `pragma` | `uri.normalized`, `uri.path`, `uri.query`, `host.normalized`, `body.request`, `body.response`, `header_names.joined`, `header_block` |
 //! | `tls` | `server_name`, `alpn_protocol`, `ja3`, `version`, `client_cipher_suites`, `client_extensions`, `cipher`, `extensions`, `ja3s`, `serial`, `subject_country`, `subject_org_name`, `subject_common_name`, `validity_not_before`, `validity_not_after`, `subject_alt_name`, `issuer_country`, `issuer_org_name`, `issuer_org_unit_name`, `issuer_common_name`, `last_alert`, `ja4` | `subject.joined`, `issuer.joined` |
 //! | `ssh` | `client`, `server`, `cipher_alg`, `mac_alg`, `compression_alg`, `kex_alg`, `host_key_alg`, `hassh_algorithms`, `hassh`, `hassh_server_algorithms`, `hassh_server`, `client_shka`, `server_shka` | `client.proto`, `client.software`, `server.proto`, `server.software` |
 //! | `smb` | `command`, `path`, `service`, `file_name`, `file_size` | |
@@ -655,12 +680,19 @@
 //!
 //! DNS `answer` and `ttl` are the lists described above, and the fields of
 //! `dce_rpc` and `ftp` the lists described below. Each other derived
-//! field is one byte value made by the public function named, from the
-//! record's columns, or no value where said:
+//! field is one byte value made from the record's columns, by the public
+//! function where one is named, or no value where said:
 //!
 //! - `uri.normalized`: [`normalize_uri`] of `uri`, as Suricata 7.0.3 builds
 //!   `http.uri` — escapes decoded, dot segments and repeated `/` removed.
 //!   No value if `uri` is empty.
+//! - `uri.path`: what precedes the first `?` of `uri`. If that is an absolute
+//!   address (`http://host/path`), only its path, which may be empty; a
+//!   target of another form, `*` or the `host:port` of `CONNECT`, is kept
+//!   whole. Escapes are not decoded: `%2f` stays `%2f`. No value if `uri` is
+//!   empty.
+//! - `uri.query`: what follows the first `?` of `uri`, an empty value if
+//!   nothing does. Escapes are not decoded. No value if `uri` has no `?`.
 //! - `host.normalized`: [`normalize_host`] of `host` — lowercased, port
 //!   dropped. No value if `host` is empty.
 //! - `body.request`: [`decode_body`] of `body` if `method` is `POST`, byte
