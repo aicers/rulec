@@ -187,6 +187,13 @@
 //! Both order keys have no number. Only releases carry the caller's optional
 //! release name. Use [`Blocklist::builtin`] for the built-in exclusions.
 //!
+//! The built-in blocklist (`data/blocklist.txt`) takes two kinds of rules,
+//! each put there by a person who read the rule: rules whose conversion is
+//! wrong, so that they differ from the original engine, and SigmaHQ rules
+//! that lost their core condition to a field with no counterpart and so
+//! match ordinary records widely. The converter does not decide which
+//! condition is the core one. A rule that only loses an exception stays.
+//!
 //! ## Mapping and added conditions
 //!
 //! `data/sigma_hq_mapping.yaml`, embedded with `include_str!`, is the complete
@@ -237,6 +244,16 @@
 //! a Sysmon catalog field. `{product: linux, service: sshd}` adds
 //! `fields.SYSLOG_IDENTIFIER: [sshd, sshd-session]`: from OpenSSH 9.8 the
 //! authentication lines are logged as `sshd-session`.
+//!
+//! `{product: zeek, service: http}` maps `client_header_names` to
+//! `request_header_names`, a field with several values: a condition holds if
+//! any one name matches, without regard to case unless `cased` is given
+//! (Zeek writes the names in uppercase, a record as they were sent). It maps
+//! `request_body_len` to `request_len`, which differs slightly: Zeek's value
+//! is the length of the body it received, and the record's is what the
+//! sensor read from `Content-Length`, 0 for a request without that header
+//! (a chunked one). So a rule that excludes `request_body_len: 0` misses
+//! requests sent chunked.
 //!
 //! Two macOS logsources have an entry. `{product: macos, category:
 //! process_creation}` produces an `endpoint_macos_process_exec` rule and adds
@@ -316,7 +333,8 @@
 //!    in source order).
 //! 6. `placeholder_value_missing` (only `%home_net%` has a value).
 //! 7. `keywords_without_field`.
-//! 8. `unsupported_regex` (vectorscan rejected a rule's pattern).
+//! 8. `never_matches` (the condition is false for every event, below).
+//! 9. `unsupported_regex` (vectorscan rejected a rule's pattern).
 //!
 //! The corresponding constants live in [`reason`]; `UNSUPPORTED_MODIFIER`
 //! is the prefix, and [`ReadError::reason`] alone does not append the name.
@@ -326,9 +344,16 @@
 //! returned rules exclude every compile failure and pass the catalog check.
 //! Whole-database compilation failure is an error, not a per-rule exclusion.
 //!
+//! A converted rule is dropped as `never_matches` if its condition is false
+//! with every never condition taken as false and every other condition as
+//! unknown, in three-valued logic: a never condition that an `and` requires
+//! decides it, while one in a single branch of an `or`, or only under a
+//! `not`, does not. This applies to the two SigmaHQ sources alone; rules of
+//! other sources are kept.
+//!
 //! Source-wide failures through placeholder validation are recorded once.
-//! Mapping conversion and regex failures are evaluated per kind. `accepted`
-//! counts a source rule once when any kind survives; `dropped` contains only
+//! Mapping conversion, `never_matches` and regex failures are evaluated per kind.
+//! `accepted` counts a source rule once when any kind survives; `dropped` contains only
 //! sources with no retained kind, using the earliest reason above across kinds.
 //! `rules_by_kind` counts retained rules by Giganto kind name for every source.
 //! `partially_dropped` maps each partly retained source file path to dropped kind names
@@ -343,7 +368,13 @@
 //! `partly_never_true` counts retained output rules with a never condition
 //! in identifiers actually used by `condition`; `partly_never_true_under_not` counts those
 //! with one under an odd number of `not`s. If an identifier appears with
-//! both parities it contributes to the latter. `unmapped_fields` counts
+//! both parities it contributes to the latter. `never_true_under_not` lists
+//! the rules the latter counts: the same keys as in `dropped`, then the kind
+//! name of each such output rule, then the original names of the fields its
+//! never conditions under an odd number of `not`s use. A `fieldref`
+//! condition uses its own field and those it refers to, so both are listed
+//! even if only one has no counterpart. Older summaries read it as empty.
+//! `unmapped_fields` counts
 //! retained output rules per original source field, once per rule, including
 //! fields in unused identifiers. `header_values_partly_missing` is zero.
 //!

@@ -49,7 +49,10 @@ count retained output rules, not source rules. Unmapped fields count once
 per rule even in unused identifiers; never-true counts consider only
 identifiers used by `condition`. The under-not count requires an odd number
 of negations (including identifiers used under both parities); `not not`
-does not qualify.
+does not qualify. `never_true_under_not` lists the rules that count covers,
+by source key and kind, with the original names of the fields involved.
+SigmaHQ rules whose condition can never be true are dropped as
+`never_matches` and appear in none of these.
 
 The independent ET reader includes only regular `.rules` files directly
 under `rules/`, allowing leading `./`. It excludes retired and reputation

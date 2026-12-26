@@ -348,7 +348,11 @@ fn fieldref_both_sides_map_and_unmapped_reference_is_never() {
         .text("image", &["same"])
         .text("parent_image", &["different"]);
     assert!(matched_ids(&compiled, &event, &[]).is_empty());
-    let c = convert_one(&good.replace("ParentImage", "NoSuchField"));
+    let missing = good.replace("ParentImage", "NoSuchField").replace(
+        "condition: selection",
+        "other: {Image: x}\n  condition: selection or other",
+    );
+    let c = convert_one(&missing);
     assert_accepted(&c, 1);
     assert_eq!(c.summary.partly_never_true, 1);
     assert_eq!(c.summary.unmapped_fields.get("NoSuchField"), Some(&1));
@@ -491,15 +495,15 @@ fn never_counts_follow_referenced_identifiers_and_not_parity() {
     for (condition, partly, under_not) in [
         ("selection", 0, 0),
         ("selection and not filter", 1, 1),
-        ("selection and not not filter", 1, 0),
+        ("absent or not not filter", 1, 0),
         ("selection or filter or not filter", 1, 1),
-        ("selection and (1 of filter*)", 1, 0),
+        ("absent or (1 of filter*)", 1, 0),
     ] {
         let rule = source_rule(
             "r",
             logsource,
             &format!(
-                "  selection: {{Image: image}}\n  filter: {{NoSuchField: first, NoSuchField|contains: second}}\n  condition: {condition}\n"
+                "  selection: {{Image: image}}\n  absent: {{Image: other}}\n  filter: {{NoSuchField: first, NoSuchField|contains: second}}\n  condition: {condition}\n"
             ),
         );
         let c = convert_one(&rule);
@@ -578,7 +582,13 @@ fn journald_keywords_and_named_fields_and_audit_prefixes() {
             ]),
         ),
     ] {
-        let c = convert_one(&simple("r", logsource, fields, "selection"));
+        // Negated, so the rule with only an unmapped field can match.
+        let condition = if expected.is_some() {
+            "selection"
+        } else {
+            "not selection"
+        };
+        let c = convert_one(&simple("r", logsource, fields, condition));
         assert_accepted(&c, 1);
         let json = serde_json::to_string(&c.rules[0]).unwrap();
         if let Some(fields) = expected {
@@ -1435,10 +1445,10 @@ fn ps_script_emits_both_kinds_with_shared_attributes_and_amsi_guard() {
 #[test]
 fn ps_script_unmapped_counts_only_retained_rules_and_used_negation_parity() {
     for (condition, partly, under_not) in [
-        ("selection", 1, 0),
+        ("selection or other", 1, 0),
         ("other", 0, 0),
         ("not selection", 1, 1),
-        ("not not selection", 1, 0),
+        ("not not selection or other", 1, 0),
         ("selection or not selection", 1, 1),
     ] {
         let text = source_rule(
@@ -1480,7 +1490,8 @@ fn ps_script_partial_and_total_rejections_preserve_source_accounting() {
         let converted = convert_one(&simple(
             "bad-regex",
             "{product: windows, category: ps_script}",
-            &format!("{{{field}|re: '(?<=a)b'}}"),
+            // AMSI has no `Path`, so only the other list item can match there.
+            &format!("[{{ScriptBlockText: needle}}, {{{field}|re: '(?<=a)b'}}]"),
             "selection",
         ));
         assert_accepted(&converted, expected_rules);
@@ -1531,6 +1542,12 @@ fn ps_script_partial_and_total_rejections_preserve_source_accounting() {
         "selection",
     ));
     assert_accepted(&excluded_partial, 0);
+    // AMSI never matches and the Windows event log regex is unsupported; the
+    // earlier reason is kept.
+    assert_eq!(
+        excluded_partial.summary.dropped,
+        [(reason::NEVER_MATCHES.into(), vec!["synthetic.yml".into()])].into()
+    );
     assert!(excluded_partial.summary.unmapped_fields.is_empty());
     assert_eq!(excluded_partial.summary.partly_never_true, 0);
     let keywords = convert_one(&source_rule(
@@ -1575,8 +1592,8 @@ fn duplicate_sigma_ids_are_accounted_for_by_source_file() {
         )
     };
     let mapped = make("{ScriptBlockText: needle}");
-    let unmapped = make("{Path: example}");
-    let partial = make("{Path|re: '(?<=a)b'}");
+    let unmapped = make("[{ScriptBlockText: needle}, {Path: example}]");
+    let partial = make("[{ScriptBlockText: needle}, {Path|re: '(?<=a)b'}]");
     let rejected = make("{ScriptBlockText|re: '(?<=a)b'}");
     let keywords = source_rule(
         "shared",
@@ -1690,6 +1707,339 @@ fn duplicate_sigma_ids_are_accounted_for_by_source_file() {
             assert_eq!(compiled.stats().accepted_for(source), summary.accepted);
         }
     }
+}
+
+const ZEEK_HTTP: &str = "{product: zeek, service: http}";
+
+/// Returns whether the one rule of `conversion` matches `event`.
+fn matches(conversion: &Conversion, event: &dyn rulec::Event) -> bool {
+    assert_accepted(conversion, 1);
+    let compiled = compile(conversion.rules.clone()).unwrap();
+    let mut matcher = compiled.matcher();
+    !matcher.matches(event, &[]).unwrap().is_empty()
+}
+
+#[test]
+fn zeek_http_header_names_and_body_length_match_records() {
+    let header = |condition: &str| {
+        convert_one(&simple(
+            "names",
+            ZEEK_HTTP,
+            &format!("{{{condition}}}"),
+            "selection",
+        ))
+    };
+    let record = |names: &[&str], request_len: usize| Http {
+        request_header_names: names.iter().map(|name| (*name).to_string()).collect(),
+        request_len,
+        ..http()
+    };
+    for (condition, names, expected) in [
+        ("client_header_names: HOST", &["Accept", "hOsT"][..], true),
+        ("client_header_names: HOST", &["Accept", "X-Host"], false),
+        ("client_header_names: HOST", &[], false),
+        (
+            "client_header_names|contains: AUTH",
+            &["Host", "Proxy-Authorization"],
+            true,
+        ),
+        ("client_header_names|cased: HOST", &["Host"], false),
+        ("client_header_names|cased: HOST", &["Accept", "HOST"], true),
+    ] {
+        assert_eq!(
+            matches(&header(condition), &record(names, 0)),
+            expected,
+            "{condition} {names:?}"
+        );
+    }
+    for (condition, request_len, expected) in [
+        ("request_body_len: 0", 0, true),
+        ("request_body_len: 0", 1, false),
+        ("request_body_len|gte: 100", 100, true),
+        ("request_body_len|gte: 100", 99, false),
+    ] {
+        assert_eq!(
+            matches(&header(condition), &record(&[], request_len)),
+            expected,
+            "{condition} {request_len}"
+        );
+    }
+}
+
+#[test]
+fn unauthenticated_request_rule_keeps_its_core_conditions() {
+    let c = convert_one(&source_rule(
+        "no-auth",
+        ZEEK_HTTP,
+        "  request: {status_code: 200, uri: /wsman, method: POST}\n  auth: {client_header_names|contains: AUTHORIZATION}\n  empty: {request_body_len: 0}\n  condition: request and not auth and not empty\n",
+    ));
+    assert_eq!(c.summary.partly_never_true, 0);
+    assert_eq!(c.summary.partly_never_true_under_not, 0);
+    assert!(c.summary.never_true_under_not.is_empty());
+    assert!(c.summary.unmapped_fields.is_empty());
+    let request = |names: &[&str], request_len, status_code| Http {
+        uri: "/wsman".into(),
+        method: "POST".into(),
+        request_header_names: names.iter().map(|name| (*name).to_string()).collect(),
+        request_len,
+        status_code,
+        ..http()
+    };
+    for (names, request_len, status_code, expected) in [
+        (&["Host", "Content-Length"][..], 1, 200, true),
+        (&[], 512, 200, true),
+        (&["Host", "Authorization"], 512, 200, false),
+        (&["AUTHORIZATION"], 512, 200, false),
+        (&["authorization", "Host"], 512, 200, false),
+        (&["Host"], 0, 200, false),
+        (&["Host"], 512, 401, false),
+    ] {
+        assert_eq!(
+            matches(&c, &request(names, request_len, status_code)),
+            expected,
+            "{names:?} {request_len} {status_code}"
+        );
+    }
+}
+
+#[test]
+fn builtin_blocklist_drops_the_dns_z_flag_rule_from_releases() {
+    let text = simple(
+        "ede05abc-2c9e-4624-9944-9ff17fdc0bf5",
+        "{product: zeek, service: dns}",
+        "{Z: 0}",
+        "not selection",
+    );
+    let bytes = release(&[("rules/network/z.yml", &text)]);
+    let c = convert_sigma_hq(&bytes, None, &Blocklist::builtin().unwrap()).unwrap();
+    assert_accepted(&c, 0);
+    assert_eq!(
+        c.summary.dropped,
+        [(reason::BLOCKLIST.into(), vec!["network/z.yml".into()])].into()
+    );
+    // Without the list it is a rule whose core condition is gone.
+    assert_accepted(&convert_one(&text), 1);
+}
+
+#[test]
+fn summary_lists_the_fields_of_never_conditions_under_not() {
+    let logsource = "{product: windows, category: process_creation}";
+    let searches = "  selection: {Image: image}\n  one: {Missing|contains: x, Image: y}\n  two:\n    - {Image: z}\n    - {AgentName: a, Absent|re: b}\n  reference: {Image|fieldref: Elsewhere}\n  _unused: {Unused: x}\n";
+    for (condition, expected) in [
+        ("selection", &[][..]),
+        ("selection or one", &[]),
+        ("selection and not one", &["Missing"]),
+        ("selection and not not one or selection", &[]),
+        ("selection and not not not one", &["Missing"]),
+        (
+            "selection and not (selection and not one) or selection",
+            &[],
+        ),
+        ("selection and not two", &["Absent", "AgentName"]),
+        (
+            "selection and not 1 of t* and not one",
+            &["Absent", "AgentName", "Missing"],
+        ),
+        ("selection and not reference", &["Elsewhere", "Image"]),
+        ("(selection or one) and not two", &["Absent", "AgentName"]),
+        ("selection or one or not one", &["Missing"]),
+        (
+            "not (1 of them)",
+            &["Absent", "AgentName", "Elsewhere", "Image", "Missing"],
+        ),
+    ] {
+        let c = convert_one(&source_rule(
+            "r",
+            logsource,
+            &format!("{searches}  condition: {condition}\n"),
+        ));
+        assert_accepted(&c, 1);
+        let listed = if expected.is_empty() {
+            Default::default()
+        } else {
+            let fields = expected.iter().map(|name| (*name).to_string()).collect();
+            [(
+                "synthetic.yml".to_string(),
+                [("process_create".to_string(), fields)].into(),
+            )]
+            .into()
+        };
+        assert_eq!(c.summary.never_true_under_not, listed, "{condition}");
+        assert_eq!(
+            c.summary.partly_never_true_under_not,
+            usize::from(!expected.is_empty()),
+            "{condition}"
+        );
+    }
+}
+
+#[test]
+fn summary_lists_never_conditions_under_not_by_kind_with_added_conditions() {
+    // Each event log kind of `ps_script` lacks other fields, and both
+    // entries add a condition, which renames the search identifiers.
+    let text = source_rule(
+        "kinds",
+        "{product: windows, category: ps_script}",
+        "  selection: {ScriptBlockText: needle}\n  filter_path: {Path: p}\n  _filter_other: {MessageNumber: 1}\n  condition: selection and not 1 of filter_* and not 1 of _filter*\n",
+    );
+    let c = convert_one(&text);
+    assert_accepted(&c, 2);
+    assert_eq!(
+        c.summary.never_true_under_not,
+        [(
+            "synthetic.yml".to_string(),
+            [(
+                "endpoint_amsi".to_string(),
+                ["MessageNumber".to_string(), "Path".to_string()].into()
+            )]
+            .into()
+        )]
+        .into()
+    );
+    assert_eq!(c.summary.partly_never_true_under_not, 1);
+
+    // One source rule retained for two kinds with such a condition in both.
+    let both = convert_one(&source_rule(
+        "both",
+        "{product: windows, category: sysmon_status}",
+        "  selection: [needle]\n  filter: {NoSuchField: x}\n  condition: selection and not filter\n",
+    ));
+    assert_accepted(&both, 2);
+    let kinds = both
+        .summary
+        .never_true_under_not
+        .get("synthetic.yml")
+        .unwrap();
+    assert_eq!(
+        kinds.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["sysmon_config_change", "sysmon_service_state_change"]
+    );
+    for fields in kinds.values() {
+        assert_eq!(*fields, ["NoSuchField".to_string()].into());
+    }
+    assert_eq!(both.summary.partly_never_true_under_not, 2);
+}
+
+#[test]
+fn rules_that_can_never_match_are_dropped() {
+    let logsource = "{product: windows, category: process_creation}";
+    let searches = "  known: {Image: image}\n  mixed: {Image: image, Missing: x}\n  lost_a: {Missing: x}\n  lost_b: [{Missing: x}, {Absent: y}]\n  half: [{Missing: x}, {Image: image}]\n";
+    for (condition, dropped) in [
+        ("known", false),
+        ("lost_a", true),
+        ("mixed", true),
+        ("known and lost_a", true),
+        ("known and mixed", true),
+        ("known or lost_a", false),
+        ("lost_a or lost_b", true),
+        ("lost_b", true),
+        ("half", false),
+        ("1 of lost_*", true),
+        ("all of lost_*", true),
+        ("1 of them", false),
+        ("all of them", true),
+        ("not lost_a", false),
+        ("known and not lost_a", false),
+        ("known and not not lost_a", true),
+        ("known and not (known or not lost_a)", true),
+        ("known and not (known and not lost_a)", false),
+        ("lost_a and not lost_b", true),
+        // Only never conditions have a known value.
+        ("known and not known", false),
+    ] {
+        let text = source_rule(
+            "r",
+            logsource,
+            &format!("{searches}  condition: {condition}\n"),
+        );
+        let emerging = archive(
+            &[("rules-emerging-threats/synthetic.yml", text.as_bytes())],
+            SHA,
+            &[Some(MTIME)],
+        );
+        for c in [
+            convert_one(&text),
+            convert_sigma_hq_emerging(&emerging, &Blocklist::default()).unwrap(),
+        ] {
+            assert_accepted(&c, usize::from(!dropped));
+            let summary = &c.summary;
+            assert_eq!(
+                summary.accepted.values().sum::<usize>(),
+                usize::from(!dropped)
+            );
+            assert!(summary.partially_dropped.is_empty());
+            if dropped {
+                assert_eq!(
+                    summary.dropped,
+                    [(reason::NEVER_MATCHES.into(), vec!["synthetic.yml".into()])].into(),
+                    "{condition}"
+                );
+                assert!(summary.rules_by_kind.is_empty());
+                assert_eq!(summary.partly_never_true, 0);
+                assert_eq!(summary.partly_never_true_under_not, 0);
+                assert!(summary.never_true_under_not.is_empty());
+                assert!(summary.unmapped_fields.is_empty());
+            } else {
+                assert!(summary.dropped.is_empty(), "{condition}");
+            }
+        }
+    }
+    // Any item of a list of conditions may match.
+    for (conditions, accepted) in [("[lost_a, known]", 1), ("[lost_a, lost_b]", 0)] {
+        let c = convert_one(&source_rule(
+            "r",
+            logsource,
+            &format!("{searches}  condition: {conditions}\n"),
+        ));
+        assert_accepted(&c, accepted);
+        assert_eq!(c.summary.dropped_count(reason::NEVER_MATCHES), 1 - accepted);
+    }
+}
+
+#[test]
+fn a_kind_that_can_never_match_is_dropped_alone() {
+    // AMSI has no `Path`; the Windows event log takes any field name.
+    let c = convert_one(&simple(
+        "kind",
+        "{product: windows, category: ps_script}",
+        "{ScriptBlockText: needle, Path: p}",
+        "selection",
+    ));
+    assert_accepted(&c, 1);
+    assert_eq!(
+        c.rules.first().unwrap().kind(),
+        RawEventKind::WindowsEventLog
+    );
+    assert_eq!(c.summary.accepted, [(Model::SigmaSignature, 1)].into());
+    assert!(c.summary.dropped.is_empty());
+    assert_eq!(
+        c.summary.partially_dropped,
+        [(
+            "synthetic.yml".into(),
+            [("endpoint_amsi".into(), reason::NEVER_MATCHES.into())].into()
+        )]
+        .into()
+    );
+    assert_eq!(
+        c.summary.rules_by_kind,
+        [("endpoint_windows_event_log".into(), 1)].into()
+    );
+    assert_eq!(c.summary.partly_never_true, 0);
+    assert!(c.summary.unmapped_fields.is_empty());
+
+    // Dropped as a whole if it can match for neither kind.
+    let both = convert_one(&simple(
+        "both",
+        "{product: windows, category: sysmon_status}",
+        "{NoSuchField: x}",
+        "selection",
+    ));
+    assert_accepted(&both, 0);
+    assert_eq!(
+        both.summary.dropped,
+        [(reason::NEVER_MATCHES.into(), vec!["synthetic.yml".into()])].into()
+    );
+    assert!(both.summary.partially_dropped.is_empty());
 }
 
 #[cfg(feature = "endpoint")]

@@ -3,7 +3,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt::Write as _,
     time::Duration,
 };
@@ -132,6 +132,12 @@ pub struct ConversionSummary {
     /// How many of `partly_never_true` have such a condition under an odd
     /// number of `not`s in identifiers used by the condition.
     pub partly_never_true_under_not: usize,
+    /// The rules `partly_never_true_under_not` counts: source accounting
+    /// keys, as in `dropped`, to the names of the kinds retained with such a
+    /// condition, to the original names of the source fields those
+    /// conditions use. The count equals the number of kinds over all keys.
+    #[serde(default)]
+    pub never_true_under_not: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     /// The number of rules some of whose header values are missing.
     pub header_values_partly_missing: usize,
     /// Generated-shape address rules not verified against the complete CSV.
@@ -163,6 +169,7 @@ impl ConversionSummary {
             partially_dropped: BTreeMap::new(),
             partly_never_true: 0,
             partly_never_true_under_not: 0,
+            never_true_under_not: BTreeMap::new(),
             header_values_partly_missing: 0,
             address_rules_not_in_indicators: 0,
             unmapped_fields: BTreeMap::new(),
@@ -246,6 +253,7 @@ fn drop_priority(why: &str) -> usize {
         reason::UNSUPPORTED_MODIFIER,
         reason::PLACEHOLDER_VALUE_MISSING,
         reason::KEYWORDS_WITHOUT_FIELD,
+        reason::NEVER_MATCHES,
         reason::UNSUPPORTED_REGEX,
     ]
     .iter()

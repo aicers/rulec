@@ -493,6 +493,12 @@ mod contract_tests {
             let mut expected = zeek.to_vec();
             expected.extend(same.iter().map(|s| (*s, *s)));
             expected.extend(renamed);
+            if service == "http" {
+                expected.extend([
+                    ("client_header_names", "request_header_names"),
+                    ("request_body_len", "request_len"),
+                ]);
+            }
             fields(mapping, &expected);
             add(mapping, None);
         }
