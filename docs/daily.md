@@ -364,6 +364,10 @@ to the rule if any mismatched pair carries them. Alerts on rejected rules
 are separate: counts and distinct SIDs per rejection reason. Repeated
 alerts count individually there; they never become mismatches.
 
+A download that fails with a server error (5xx), a timeout or a broken
+connection is tried up to three times, and each new try is logged. Other
+failures, a 4xx answer among them, count at once.
+
 A source download/conversion/audit failure records that source's error,
 continues the other sources and fails the run at the final status step.
 An ET failure explicitly skips differential checks, records the reason
