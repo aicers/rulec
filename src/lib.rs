@@ -210,11 +210,12 @@
 //! following a lowercase character or digit, lowercases the result and accepts
 //! only fixed catalog columns, excluding normalized aliases of `unmapped`
 //! names too. The table excludes agent metadata and `logon_id_full`.
-//! `product`, `category`, and `service` match exactly, including absence; other logsource keys are ignored. Every
-//! matching entry produces one rule, in table order, unless `select_by`
-//! leaves it out; each (`logsource`, `kind`) pair must be unique. Rules share
-//! source id and source attributes but use each entry's kind, OS, fields,
-//! added conditions, keywords and prefilter.
+//! `product`, `category`, and `service` match exactly, including absence;
+//! other logsource keys are ignored. Every matching entry produces one rule,
+//! in table order, unless `select_by` leaves it out; each (`logsource`,
+//! `kind`) pair must be unique. Rules share source id and source attributes
+//! but use each entry's kind, OS, fields, added conditions, keywords and
+//! prefilter.
 //! `ps_script` produces both Windows event log (4104) and AMSI rules. AMSI maps
 //! `ScriptBlockText` to `content_text` and adds `app_family: powershell`, without
 //! filtering `content_state`, so truncated `rate_limited` text can match too.
