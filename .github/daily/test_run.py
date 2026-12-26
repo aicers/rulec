@@ -1,5 +1,7 @@
 """All network and issue writes are replaced with fakes in this suite."""
+import contextlib
 import hashlib
+import http.client
 import io
 import json
 from pathlib import Path
@@ -14,6 +16,10 @@ from unittest import mock
 import zipfile
 
 import run
+
+
+def http_error(code):
+    return urllib.error.HTTPError("https://downloads.example.test/a/file.pcap?signature=secret", code, "reason", {}, None)
 
 
 class FakeGithub:
@@ -144,6 +150,61 @@ class DailyTests(unittest.TestCase):
         for target, authenticated in [("https://api.github.com/next", True), ("https://storage.example.test/signed", False), ("http://api.github.com/next", False)]:
             redirected = redirect.redirect_request(request, None, 302, "Found", {}, target)
             self.assertEqual(redirected.get_header("Authorization"), "Bearer test-token" if authenticated else None)
+
+    def fetch_with(self, *outcomes):
+        """Fetch while the tries end as `outcomes` say; return the result or the error, the tries, the waits and the log."""
+        url = "https://user:password@downloads.example.test/a/file.pcap?signature=secret"
+        log = io.StringIO()
+        with mock.patch.object(run.urllib.request, "build_opener") as build, mock.patch.object(run.time, "sleep") as sleep, contextlib.redirect_stdout(log):
+            build.return_value.open.side_effect = [io.BytesIO(o) if isinstance(o, bytes) else o for o in outcomes]
+            try:
+                result = run.fetch(url, "test-token")
+            except Exception as error:
+                result = error
+            return result, build.return_value.open.call_count, [c.args[0] for c in sleep.call_args_list], log.getvalue()
+
+    def test_a_download_is_tried_again_after_a_temporary_failure(self):
+        class CutShort(io.BytesIO):
+            def read(self, *args):
+                raise http.client.IncompleteRead(b"down", 4)
+
+        for name, failure in {
+            "overload": http_error(503),
+            "server error": http_error(500),
+            "timeout while reading": TimeoutError("timed out"),
+            "timeout while connecting": urllib.error.URLError(TimeoutError("timed out")),
+            "reset": ConnectionResetError("reset by peer"),
+            "closed without an answer": http.client.RemoteDisconnected("closed"),
+            "refused": urllib.error.URLError(ConnectionRefusedError("refused")),
+            "closed while encrypting": urllib.error.URLError(run.ssl.SSLEOFError("EOF")),
+            "cut short": CutShort(),
+        }.items():
+            with self.subTest(name):
+                result, tries, waits, log = self.fetch_with(failure, b"download")
+                self.assertEqual((result, tries, waits), (b"download", 2, [5]))
+                self.assertEqual(log.count("\n"), 1)
+                self.assertTrue(log.startswith("downloads.example.test/a/file.pcap: "), log)
+                for secret in ["signature", "secret", "password", "test-token"]:
+                    self.assertNotIn(secret, log)
+
+    def test_a_download_is_given_up_after_three_tries(self):
+        last = http_error(502)
+        result, tries, waits, log = self.fetch_with(http_error(503), TimeoutError("timed out"), last)
+        self.assertIs(result, last)
+        self.assertEqual((tries, waits, log.count("\n")), (3, [5, 20], 2))
+        self.assertEqual(self.fetch_with(http_error(503), http_error(503), b"download")[:2], (b"download", 3))
+
+    def test_a_download_is_not_tried_again_after_a_lasting_failure(self):
+        for name, failure in {
+            "missing": http_error(404),
+            "too many requests": http_error(429),
+            "redirect that is not followed": http_error(302),
+            "unknown host": urllib.error.URLError(OSError("name or service not known")),
+            "certificate": urllib.error.URLError(run.ssl.SSLCertVerificationError("expired")),
+            "address": ValueError("unknown url type"),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.fetch_with(failure, b"download"), (failure, 1, [], ""))
 
     def test_sources_fail_independently(self):
         calls = []

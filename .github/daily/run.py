@@ -3,12 +3,15 @@
 import argparse
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import ssl
 import subprocess
 import tarfile
+import time
 import urllib.error
 import urllib.request
 import urllib.parse
@@ -17,6 +20,8 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 HOME_NET = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]
 ARTIFACT = "daily-results"
+# How long to wait, in seconds, before the second and the third try of a download.
+RETRY_WAITS = (5, 20)
 KEY_PATTERN = re.compile(r"<!-- rulec-differential:sid=\d+;rev=(?:\d+|None) -->")
 
 
@@ -48,7 +53,31 @@ class PublicDownloadRedirect(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
+def is_temporary(error):
+    """Whether a download that failed with `error` may succeed if it is tried again."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code >= 500
+    if isinstance(error, urllib.error.URLError):
+        error = error.reason
+    return isinstance(error, (TimeoutError, ConnectionError, ssl.SSLEOFError, http.client.IncompleteRead))
+
+
 def fetch(url, token=None):
+    """Download `url`, in up to three tries as long as the failure is a temporary one."""
+    for wait in RETRY_WAITS:
+        try:
+            return fetch_once(url, token)
+        except Exception as error:
+            if not is_temporary(error):
+                raise
+            # The query is left out: that of a download may carry a signature.
+            address = urllib.parse.urlsplit(url)
+            print(f"{address.hostname}{address.path}: {failure_reason(error)}; trying again in {wait} s", flush=True)
+        time.sleep(wait)
+    return fetch_once(url, token)
+
+
+def fetch_once(url, token=None):
     github_api = urllib.parse.urlsplit(url)[:2] == ("https", "api.github.com")
     headers = {"User-Agent": "rulec-daily", "Accept": "application/vnd.github+json"} if github_api else {"User-Agent": "rulec-daily"}
     if token and github_api:
