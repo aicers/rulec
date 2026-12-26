@@ -8,7 +8,7 @@ use std::{
 use flate2::{Compression, write::GzEncoder};
 use giganto_client::ingest::network::{
     CaptureOrigin, Conn, DceRpc, DceRpcContext, Dns, DnsRecordData, DnsResourceRecord, Ftp,
-    FtpCommand, Http, Kerberos, Ldap, Ntlm, Rdp, Smb, Ssh, Tls,
+    FtpCommand, FtpLogin, Http, Kerberos, Ldap, Ntlm, Rdp, Smb, Ssh, Tls,
 };
 
 pub fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
@@ -387,6 +387,14 @@ pub fn ftp_command(command: &str, reply_code: &str, file: &str, file_size: u64) 
     }
 }
 
+pub fn ftp_login(time: i64, user: &str, reply_code: &str) -> FtpLogin {
+    FtpLogin {
+        time,
+        user: user.to_string(),
+        reply_code: reply_code.to_string(),
+    }
+}
+
 pub fn ftp() -> Ftp {
     network_record!(Ftp {
         user: "carol".to_string(),
@@ -396,5 +404,10 @@ pub fn ftp() -> Ftp {
             ftp_command("STOR", "550", "", u64::MAX),
         ],
         part: 2,
+        logins: vec![
+            ftp_login(16, "login-user", "530"),
+            ftp_login(17, "carol", "230"),
+        ],
+        omitted_logins: 18,
     })
 }

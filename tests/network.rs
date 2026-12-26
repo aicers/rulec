@@ -142,7 +142,14 @@ fn columns_not_exposed(kind: RawEventKind) -> &'static [&'static str] {
             "omitted_requests",
             "origin",
         ],
-        RawEventKind::Ftp => &["password", "commands", "part", "origin"],
+        RawEventKind::Ftp => &[
+            "password",
+            "commands",
+            "part",
+            "logins",
+            "omitted_logins",
+            "origin",
+        ],
         _ => panic!("{kind:?} has no network record in the catalog"),
     }
 }
@@ -884,6 +891,19 @@ fn passwords_are_not_fields() {
             "commands.time",
             "commands.file_sha256",
             "commands.user",
+        ],
+    );
+    // Nor is anything of its login attempts.
+    check(
+        &ftp(),
+        "login-user",
+        &[
+            "logins",
+            "logins.",
+            "logins.time",
+            "logins.user",
+            "logins.reply_code",
+            "omitted_logins",
         ],
     );
 }
