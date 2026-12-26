@@ -330,6 +330,27 @@ fn rule_reasons_metadata_and_compilation_accounting() {
 }
 
 #[test]
+fn rules_that_can_never_match_are_kept_and_never_conditions_listed() {
+    let never = SIGMA.replace("c-uri: /probe", "NoSuchField: x");
+    let negated = never.replace("condition: s\n", "condition: not s\n");
+    assert_ne!(never, negated);
+    let converted = convert(&[("a/sigma/never.yml", &never), ("a/sigma/not.yml", &negated)]);
+    let summary = &converted.summary;
+    assert_eq!(converted.rules.len(), 2);
+    assert!(summary.dropped.is_empty());
+    assert_eq!(summary.partly_never_true, 2);
+    assert_eq!(summary.partly_never_true_under_not, 1);
+    assert_eq!(
+        summary.never_true_under_not,
+        [(
+            "a/sigma/not.yml".into(),
+            [("http".into(), ["NoSuchField".into()].into())].into()
+        )]
+        .into()
+    );
+}
+
+#[test]
 fn generated_ip_elision_is_exact_complete_and_precedes_indicator_filters() {
     let indicators = csv(&[
         "ipv4,8.8.8.8,low,old,,,,,2000-01-01,",

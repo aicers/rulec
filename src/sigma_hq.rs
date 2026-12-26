@@ -326,6 +326,7 @@ pub(crate) fn convert(
     let mut summary = ConversionSummary::new(source, archive.version);
     let mut rules = Vec::new();
     let mut diagnostics = BTreeMap::new();
+    let drops_never_matching = matches!(source, Source::SigmaHq | Source::SigmaHqEmerging);
     for (path, contents) in archive.files {
         let node = std::str::from_utf8(&contents)
             .map_err(|e| e.to_string())
@@ -352,11 +353,16 @@ pub(crate) fn convert(
             Ok(entries) => {
                 for (kind, result) in entries {
                     match result {
-                        Ok((mut rule, unmapped)) => {
+                        Ok((rule, _))
+                            if drops_never_matching && constant(&rule.detection) == Some(false) =>
+                        {
+                            summary.record_kind_dropped(&path, &kind, reason::NEVER_MATCHES);
+                        }
+                        Ok((mut rule, fields)) => {
                             rule.source_rule_path = Some(path.clone());
                             diagnostics.insert(
                                 (path.clone(), crate::attrs::kind_name(rule.kind())),
-                                unmapped,
+                                fields,
                             );
                             rules.push(rule);
                         }
@@ -371,15 +377,23 @@ pub(crate) fn convert(
     summary.apply_compile_stats(compiled.stats());
     let rules: Vec<_> = compiled.rules().cloned().collect();
     for rule in &rules {
-        let (some, under_not) = never_usage(&rule.detection, false);
-        summary.partly_never_true += usize::from(some);
-        summary.partly_never_true_under_not += usize::from(under_not);
-        if let Some(unmapped) = diagnostics.get(&(
+        summary.partly_never_true += usize::from(uses_never(&rule.detection));
+        let key = (
             rule.source_rule_key().to_string(),
             crate::attrs::kind_name(rule.kind()),
-        )) {
-            for name in unmapped {
-                *summary.unmapped_fields.entry(name.clone()).or_default() += 1;
+        );
+        if let Some(fields) = diagnostics.remove(&key) {
+            for name in fields.unmapped {
+                *summary.unmapped_fields.entry(name).or_default() += 1;
+            }
+            if !fields.never_under_not.is_empty() {
+                summary.partly_never_true_under_not += 1;
+                let (path, kind) = key;
+                summary
+                    .never_true_under_not
+                    .entry(path)
+                    .or_default()
+                    .insert(kind, fields.never_under_not);
             }
         }
     }
@@ -394,19 +408,114 @@ fn read_reason(error: ReadError) -> String {
     }
 }
 
-fn never_usage(expr: &Expr, negated: bool) -> (bool, bool) {
+fn uses_never(expr: &Expr) -> bool {
     match expr {
-        Expr::Never => (true, negated),
-        Expr::Leaf(_) => (false, false),
-        Expr::Not(inner) => never_usage(inner, !negated),
-        Expr::And(items) | Expr::Or(items) => items
-            .iter()
-            .map(|e| never_usage(e, negated))
-            .fold((false, false), |(a, b), (c, d)| (a || c, b || d)),
+        Expr::Never => true,
+        Expr::Leaf(_) => false,
+        Expr::Not(inner) => uses_never(inner),
+        Expr::And(items) | Expr::Or(items) => items.iter().any(uses_never),
     }
 }
 
-type MappedRule = Result<(Rule, BTreeSet<String>), String>;
+/// Returns the value `expr` has for every event, taking each never condition
+/// as false and any other condition as unknown, or `None` if that does not
+/// decide it.
+fn constant(expr: &Expr) -> Option<bool> {
+    // `decisive` is the value of one item that decides the whole.
+    let combine = |items: &[Expr], decisive: bool| {
+        let mut all_known = true;
+        for item in items {
+            match constant(item) {
+                Some(value) if value == decisive => return Some(decisive),
+                Some(_) => {}
+                None => all_known = false,
+            }
+        }
+        all_known.then_some(!decisive)
+    };
+    match expr {
+        Expr::Never => Some(false),
+        Expr::Leaf(_) => None,
+        Expr::Not(inner) => constant(inner).map(|value| !value),
+        Expr::And(items) => combine(items, false),
+        Expr::Or(items) => combine(items, true),
+    }
+}
+
+/// Returns the original field names of the never conditions `detection`
+/// uses under an odd number of `not`s. `never` holds the names each never
+/// condition of `detection` uses, in document order.
+fn never_fields_under_not(
+    detection: &Node,
+    never: &[BTreeSet<String>],
+) -> Result<BTreeSet<String>, String> {
+    /// The field standing for every condition that is not a never condition.
+    const OTHER: &str = "other";
+
+    fn visit(expr: &Expr, negated: bool, found: &mut impl FnMut(&str)) {
+        match expr {
+            Expr::Leaf(leaf) if negated => found(&leaf.field),
+            Expr::Leaf(_) | Expr::Never => {}
+            Expr::Not(inner) => visit(inner, !negated, found),
+            Expr::And(items) | Expr::Or(items) => {
+                for item in items {
+                    visit(item, negated, found);
+                }
+            }
+        }
+    }
+
+    let mut names = BTreeSet::new();
+    if never.is_empty() {
+        return Ok(names);
+    }
+    // A parsed never condition no longer names its field, so parse a copy in
+    // which each one is an ordinary condition on its index in `never`.
+    let mut indexed = detection.clone();
+    let Node::Map(entries) = &mut indexed else {
+        return Err(reason::FORMAT_ERROR.into());
+    };
+    let mut indices = 0..never.len();
+    for (name, body) in entries {
+        if name == "condition" {
+            continue;
+        }
+        let maps = match body {
+            Node::Seq(items) => items.as_mut_slice(),
+            other => std::slice::from_mut(other),
+        };
+        for map in maps {
+            let Node::Map(conditions) = map else {
+                continue;
+            };
+            for (key, value) in conditions {
+                *key = matches!(value, Node::Never)
+                    .then(|| indices.next())
+                    .flatten()
+                    .map_or_else(|| OTHER.to_string(), |index| index.to_string());
+                *value = Node::Null;
+            }
+        }
+    }
+    let (expr, _) = detection::parse(&indexed).map_err(read_reason)?;
+    visit(&expr, false, &mut |field| {
+        if let Some(fields) = field.parse::<usize>().ok().and_then(|i| never.get(i)) {
+            names.extend(fields.iter().cloned());
+        }
+    });
+    Ok(names)
+}
+
+/// The original field names a converted rule reports to the summary.
+#[derive(Debug)]
+struct SourceFields {
+    /// The fields with no counterpart, in any search identifier.
+    unmapped: BTreeSet<String>,
+    /// The fields of the never conditions used under an odd number of `not`s.
+    never_under_not: BTreeSet<String>,
+}
+
+type MappedRule = Result<(Rule, SourceFields), String>;
 
 fn convert_rule(
     node: &Node,
@@ -481,7 +590,10 @@ fn convert_mapping(
 ) -> MappedRule {
     let mut converted = detection.clone();
     let mut unmapped = BTreeSet::new();
-    transform_detection(&mut converted, mapping, &mut unmapped)?;
+    let mut never = Vec::new();
+    transform_detection(&mut converted, mapping, &mut unmapped, &mut never)?;
+    // The steps below neither drop nor negate a condition of the source.
+    let never_under_not = never_fields_under_not(&converted, &never)?;
     let prefilter = prefilter(&converted);
     if let Some(bytes) = prefilter {
         attributes.push(("prefilter".into(), Node::Bytes(bytes)))
@@ -506,7 +618,13 @@ fn convert_mapping(
     attributes.push(("detection".into(), converted));
     let rule = Rule::from_node(Node::Map(attributes)).map_err(read_reason)?;
     debug_assert!(crate::unknown_fields(&rule).is_ok_and(|fields| fields.is_empty()));
-    Ok((rule, unmapped))
+    Ok((
+        rule,
+        SourceFields {
+            unmapped,
+            never_under_not,
+        },
+    ))
 }
 
 /// Checks grammar with safe stand-ins for values, then checks each actual
@@ -598,10 +716,14 @@ fn preflight(node: &Node) -> Result<Option<String>, String> {
     Ok(unsupported.or(placeholder))
 }
 
+/// Maps the fields of `node`, adding the original names of those with no
+/// counterpart to `unmapped`, and to `never`, for each never condition in
+/// document order, the original names of the fields it uses.
 fn transform_detection(
     node: &mut Node,
     mapping: &Mapping,
     unmapped: &mut BTreeSet<String>,
+    never: &mut Vec<BTreeSet<String>>,
 ) -> Result<(), String> {
     let Node::Map(entries) = node else {
         return Err(reason::FORMAT_ERROR.into());
@@ -624,11 +746,11 @@ fn transform_detection(
             continue;
         }
         match body {
-            Node::Map(fields) => transform_fields(fields, mapping, unmapped),
+            Node::Map(fields) => transform_fields(fields, mapping, unmapped, never),
             Node::Seq(maps) => {
                 for map in maps {
                     if let Node::Map(fields) = map {
-                        transform_fields(fields, mapping, unmapped);
+                        transform_fields(fields, mapping, unmapped, never);
                     }
                 }
             }
@@ -642,6 +764,7 @@ fn transform_fields(
     fields: &mut [(String, Node)],
     mapping: &Mapping,
     unmapped: &mut BTreeSet<String>,
+    never: &mut Vec<BTreeSet<String>>,
 ) {
     for (key, value) in fields {
         let name = key.split('|').next().unwrap_or_default();
@@ -649,6 +772,7 @@ fn transform_fields(
         if mapped.is_none() {
             unmapped.insert(name.to_string());
         }
+        let mut used = BTreeSet::from([name.to_string()]);
         let mut reference_missing = false;
         if key.split('|').skip(1).any(|m| m == "fieldref") {
             let values = match &mut *value {
@@ -657,6 +781,7 @@ fn transform_fields(
             };
             for value in values {
                 if let Node::Str(other) = value {
+                    used.insert(other.clone());
                     if let Some(target) = mapping.field(other) {
                         *other = target
                     } else {
@@ -671,6 +796,9 @@ fn transform_fields(
         } else if let Some(target) = mapped {
             let suffix = key.find('|').and_then(|i| key.get(i..)).unwrap_or_default();
             *key = format!("{target}{suffix}");
+        }
+        if matches!(value, Node::Never) {
+            never.push(used);
         }
     }
 }
@@ -1156,7 +1284,7 @@ mod tests {
                 ("detection".into(), detection),
             ]);
             let entries = convert_rule(&node, Source::SigmaHq, &MAPPINGS).unwrap();
-            let (rule, unmapped) = entries
+            let (rule, fields) = entries
                 .into_iter()
                 .find(|(kind, _)| kind == &mapping.kind_name)
                 .unwrap()
@@ -1177,7 +1305,7 @@ mod tests {
                 Expr::Not(Box::new(Expr::Never))
             };
             // Windows event log and auditd prefix rules map arbitrary names.
-            if unmapped.contains("RulecUnknownField") {
+            if fields.unmapped.contains("RulecUnknownField") {
                 assert_eq!(rule.detection, expected);
             }
             assert!(crate::unknown_fields(&rule).unwrap().is_empty());

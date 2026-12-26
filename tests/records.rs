@@ -233,7 +233,9 @@ fn order_keys_compare() {
 
 #[test]
 fn blocklist_drops_rules() {
-    assert!(Blocklist::builtin().unwrap().is_empty());
+    let builtin = Blocklist::builtin().unwrap();
+    assert_eq!(builtin.len(), 1);
+    assert!(builtin.contains(Source::SigmaHq, "ede05abc-2c9e-4624-9944-9ff17fdc0bf5"));
     let list = Blocklist::parse("# test list\n\nsigma_hq b\net_open 2001\n").unwrap();
     assert_eq!(list.len(), 2);
     assert!(list.contains(Source::SigmaHq, "b"));
@@ -395,6 +397,10 @@ fn records_round_trip_through_json() {
     summary.record_dropped("unmapped_logsource", "z");
     summary.partly_never_true = 3;
     summary.partly_never_true_under_not = 1;
+    summary.never_true_under_not.insert(
+        "partial".into(),
+        [("endpoint_amsi".into(), ["Path".into()].into())].into(),
+    );
     summary.header_values_partly_missing = 2;
     summary.unmapped_fields.insert("Hashes".to_string(), 4);
     summary.always_check = vec![KindCount {
@@ -451,6 +457,7 @@ fn old_summaries_default_new_kind_fields_to_empty() {
     let object = old.as_object_mut().unwrap();
     object.remove("rules_by_kind");
     object.remove("partially_dropped");
+    object.remove("never_true_under_not");
     assert_eq!(
         serde_json::from_value::<ConversionSummary>(old).unwrap(),
         summary

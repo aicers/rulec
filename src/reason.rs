@@ -57,5 +57,9 @@ pub const NO_INPUT_KIND: &str = "no_input_kind";
 /// The logsource has no field for keyword searches.
 pub const KEYWORDS_WITHOUT_FIELD: &str = "keywords_without_field";
 
+/// A SigmaHQ rule that no event can match: conditions on fields with no
+/// counterpart, which are always false, make its whole condition false.
+pub const NEVER_MATCHES: &str = "never_matches";
+
 /// An address-only rule fully represented in the source indicator CSV.
 pub const GENERATED_FROM_INDICATORS: &str = "generated_from_indicators";

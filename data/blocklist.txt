@@ -1,3 +1,8 @@
 # Rules dropped at conversion, one per line: the source (`et_open`,
 # `sigma_hq` or `sigma_hq_emerging`) and the rule's id in that source,
 # separated by whitespace. Lines starting with `#` are comments.
+
+# Suspicious DNS Z Flag Bit Set. Its core condition, that the DNS Z bit is
+# set, has no counterpart field in `dns` records. Without it the rule
+# matches most ordinary queries for a name with a dot.
+sigma_hq ede05abc-2c9e-4624-9944-9ff17fdc0bf5

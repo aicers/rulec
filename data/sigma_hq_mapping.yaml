@@ -32,7 +32,7 @@
 
 - logsource: {"product": "zeek", "service": "http"}
   kind: "http"
-  fields: {"method": "method", "host": "host", "uri": "uri", "user_agent": "user_agent", "status_code": "status_code", "status_msg": "status_msg", "username": "username", "password": "password", "referrer": "referer", "id.orig_h": "orig_addr", "id.resp_h": "resp_addr", "id.orig_p": "orig_port", "id.resp_p": "resp_port"}
+  fields: {"method": "method", "host": "host", "uri": "uri", "user_agent": "user_agent", "status_code": "status_code", "status_msg": "status_msg", "username": "username", "password": "password", "referrer": "referer", "client_header_names": "request_header_names", "request_body_len": "request_len", "id.orig_h": "orig_addr", "id.resp_h": "resp_addr", "id.orig_p": "orig_port", "id.resp_p": "resp_port"}
   other: "none"
 
 - logsource: {"category": "dns"}
