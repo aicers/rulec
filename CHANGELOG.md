@@ -4,6 +4,18 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0](https://github.com/aicers/rulec/compare/0.8.0...0.9.0) - 2026-12-27
+
+### Added
+
+- convert Snort Community HTTP rules to Clumit Sigma ([#102](https://github.com/aicers/rulec/pull/102))
+
+### Fixed
+
+- accept all supported Snort header actions ([#107](https://github.com/aicers/rulec/pull/107))
+- refuse an ET Open bundle that unpacks to more than 256 MiB ([#98](https://github.com/aicers/rulec/pull/98))
+- distinguish absent request headers in Sigma null conditions ([#95](https://github.com/aicers/rulec/pull/95))
+
 ## [0.8.0](https://github.com/aicers/rulec/compare/0.7.2...0.8.0) - 2026-12-26
 
 ### Other
