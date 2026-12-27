@@ -34,9 +34,9 @@ const STRESS_PATTERNS: usize = 256;
 const BASELINE_RUNS: usize = 5;
 const SLOW_STRIKES: usize = 2;
 const STRESS_TIMEOUT: Duration = Duration::from_secs(2);
-// Release calibration on the 2026-12-27 core: ~49 ms at a ~66 us baseline,
-// twice the slowest eligible public rule (~24 ms).
-const CPU_MULTIPLIER: u32 = 750;
+// Recalibrated with a CPU-bound reference against the 2026-12-27 core.
+// The budget remains about twice the slowest eligible public rule.
+const CPU_MULTIPLIER: u32 = 15;
 const MODULES: &[&str] = &[
     "pe", "dotnet", "elf", "macho", "lnk", "math", "hash", "string",
 ];
@@ -44,7 +44,12 @@ const MODULES: &[&str] = &[
 const MAX_SCORE: u8 = 100;
 const MAJOR_SCORE: u8 = 80;
 const MINOR_SCORE: u8 = 65;
-const BASELINE: &str = r#"rule baseline { strings: $a = "calibration_marker_103" condition: $a }"#;
+// A fixed CPU workload makes the reference scan long enough that scanner setup
+// and timer granularity do not dominate the five calibration measurements.
+const BASELINE: &str = r#"rule baseline {
+    strings: $a = "calibration_marker_103"
+    condition: $a and for all i in (1..1000000): (uint8(i % filesize) > 0)
+}"#;
 const BENIGN: &[&[u8]] = &[
     b"param([string]$Name = 'World')\n$items = 1..10\nforeach ($item in $items) { Write-Output \"Hello $Name $item\" }\n",
     b"Option Explicit\nDim name, i\nname = \"World\"\nFor i = 1 To 10\nWScript.Echo \"Hello \" & name & i\nNext\n",
@@ -1063,6 +1068,29 @@ mod manual {
         for blocklist in [Blocklist::builtin().unwrap(), Blocklist::default()] {
             let start = Instant::now();
             let converted = convert_yara_forge(&zip, &blocklist).unwrap();
+            eprintln!(
+                "blocklist={} accepted={:?} private={} elapsed={:?}",
+                blocklist.len(),
+                converted.summary.accepted,
+                converted.bundle.rules.iter().filter(|r| r.private).count(),
+                start.elapsed()
+            );
+            for (why, ids) in &converted.summary.dropped {
+                eprintln!("{why}: {}", ids.len());
+            }
+            for id in [
+                "SIGNATURE_BASE_EXPL_CVE_2024_21413_Microsoft_Outlook_RCE_Feb24",
+                "SIGNATURE_BASE_EXPL_LOG_Cacti_Commandinjection_CVE_2022_46169_Dec22_1",
+            ] {
+                eprintln!(
+                    "{id}: {:?}",
+                    converted
+                        .summary
+                        .dropped
+                        .iter()
+                        .find_map(|(why, ids)| ids.iter().any(|s| s == id).then_some(why))
+                );
+            }
             assert_eq!(
                 converted.summary.source_version.version,
                 "2026-12-27 9c94e3ef2c83"
@@ -1081,16 +1109,6 @@ mod manual {
                 3
             );
             assert_eq!(converted.summary.dropped_count(reason::NO_LICENSE), 2065);
-            eprintln!(
-                "blocklist={} accepted={:?} private={} elapsed={:?}",
-                blocklist.len(),
-                converted.summary.accepted,
-                converted.bundle.rules.iter().filter(|r| r.private).count(),
-                start.elapsed()
-            );
-            for (why, ids) in &converted.summary.dropped {
-                eprintln!("{why}: {}", ids.len());
-            }
             if blocklist.is_empty() {
                 for id in [
                     "SIGNATURE_BASE_EXPL_CVE_2024_21413_Microsoft_Outlook_RCE_Feb24",
@@ -1187,6 +1205,26 @@ mod boundaries {
         .unwrap()
         .0
     }
+    #[test]
+    fn calibration_exercises_bytes_beyond_pattern_match_cap() {
+        let rules = compile_sources(&[], [("baseline", BASELINE)]).unwrap();
+        let mut scanner = yara_x::Scanner::new(&rules);
+        scanner
+            .max_matches_per_pattern(MAX_MATCHES)
+            .set_timeout(STRESS_TIMEOUT);
+        let mut body: Vec<_> = b"calibration_marker_103 "
+            .iter()
+            .copied()
+            .cycle()
+            .take(STRESS_BYTES)
+            .collect();
+        assert_eq!(scanner.scan(&body).unwrap().matching_rules().count(), 1);
+        // The reference must perform work beyond the first 1,000 matches,
+        // rather than measuring only the short capped pattern search.
+        *body.last_mut().unwrap() = 0;
+        assert_eq!(scanner.scan(&body).unwrap().matching_rules().count(), 0);
+    }
+
     #[test]
     fn archive_failures_and_boundaries() {
         let now = "2026-12-27T00:00:00Z".parse().unwrap();

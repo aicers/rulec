@@ -55,9 +55,11 @@ conditions without patterns are screened too. Wide-only strings use
 UTF-16LE; fullword strings have separating
 spaces. Each rule is compiled with its dependencies. The budget is a named
 multiple of the median of five same-thread baseline scans, measured using
-thread CPU time. The starting multiple is 750, calibrated in a release build
-against the 2026-12-27 core package (about 49 ms against a 66 µs baseline,
-with the slowest eligible public rule near 24 ms). Each body also has a
+thread CPU time. The reference includes a fixed CPU workload so that short
+pattern scans and timer overhead do not dominate calibration. The starting
+multiple is 15, calibrated in a release build against the 2026-12-27 core
+package (about 55 ms against a 3.67 ms baseline, with the slowest eligible
+public rule near 24 ms). Each body also has a
 two-second wall timeout. Benign script scans use the same timeout and
 consecutive-timeout policy, so a rule that times out only on small bodies is
 also rejected as `too_slow`. These limits
