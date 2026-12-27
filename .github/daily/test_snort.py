@@ -108,6 +108,25 @@ class ReductionTests(unittest.TestCase):
                 return {"artifacts": []} if "/artifacts" in path else {"workflow_runs": [{"id": 8, "head_branch": "main", "conclusion": "cancelled"}]}
         self.assertIsNone(run.snort_baseline(Api(), "main", current_id="9"))
 
+    def test_artifact_without_conversion_report_is_skipped(self):
+        class Api:
+            token = "fake-token"
+            def request(self, path):
+                if "/artifacts" in path:
+                    return {"artifacts": [{"name": run.ARTIFACT, "expired": False, "archive_download_url": path.split("/")[3]}]}
+                return {"workflow_runs": [{"id": i, "head_branch": "main", "conclusion": "failure"} for i in (8, 7)]}
+        def fetch(url, token):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as archive:
+                if url == "7":
+                    archive.writestr("conversion.json", json.dumps([archive_report(None, 100, "old")]))
+                else:
+                    archive.writestr("sources.json", "{}")
+            return buffer.getvalue()
+        previous = run.snort_baseline(Api(), "main", fetch, current_id="9")
+        self.assertTrue(run.snort_reduction(archive_report(None, 79), previous)["failed"])
+        self.assertIsNone(run.snort_baseline(Api(), "main", lambda *_: fetch("8", None), current_id="9"))
+
     def test_expired_or_unreadable_artifact_does_not_use_older_result(self):
         for expired in (True, False):
             seen = []
@@ -190,6 +209,40 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(probe["uri"], b"/path00")
         probe = snort.synthesize(source(options='http_header; content:"X-Unknown|3a 20|value";'))
         self.assertIn((b"X-Unknown", b"value"), probe["headers"])
+
+    def test_shared_uri_content_and_completed_length_constraints(self):
+        for constraint, size in [("12", 12), ("<12", 8), (">12", 13)]:
+            for raw_first in (False, True):
+                raw = f'http_raw_uri; bufferlen:{constraint};'
+                normalized = 'http_uri; content:"/fixture";'
+                opts = raw + normalized if raw_first else normalized + raw
+                with self.subTest(constraint=constraint, raw_first=raw_first):
+                    probe = snort.synthesize(source(options=opts))
+                    data = snort.record(probe)
+                    self.assertTrue(probe["uri"].startswith(b"/fixture"))
+                    self.assertEqual(len(probe["uri"]), size)
+                    self.assertEqual(data["uri"].encode(), probe["uri"])
+                    self.assertIn(b"GET " + probe["uri"] + b" HTTP/1.1", b"".join(self.wire(snort.pcap(probe))))
+        probe = snort.synthesize(source(options='http_raw_uri; bufferlen:12; http_uri; content:"/a b";'))
+        self.assertEqual(probe["uri"], b"/a%20bAAAAAA")
+        with self.assertRaisesRegex(ValueError, "incompatible URI length"):
+            snort.synthesize(source(options='http_raw_uri; bufferlen:<4; http_uri; content:"/fixture";'))
+
+    def test_horizontal_whitespace_pcre_witnesses(self):
+        for expression in [r"/^fixture\h+value/", r"/^fixture[\h]+value/"]:
+            probe = snort.synthesize(source(options=f'http_header; pcre:"{expression}";'))
+            self.assertIn(b"fixture value", probe["request"])
+        self.assertEqual(snort.regex_witness(r'"/^fixture\\h/"'), b"fixture\\h")
+
+    def test_wire_header_spacing_and_negative_connection_are_preserved(self):
+        for header, field, value in [("Accept:*/*", "accept", "*/*"), ("Connection:Close;", "connection", "Close;")]:
+            probe = snort.synthesize(source(options=f'http_header; content:"{header}";'))
+            data = snort.record(probe)
+            self.assertIn(header.encode() + b"\r\n", b"".join(self.wire(snort.pcap(probe))))
+            self.assertEqual(data[field], value)
+        probe = snort.synthesize(source(options='http_header; content:!"Connection"; http_uri; content:"/fixture";'))
+        self.assertNotIn(b"Connection", probe["request"])
+        self.assertNotIn("Connection", snort.record(probe)["request_header_names"])
 
     def test_marks_are_possible_alignments_not_presence_heuristics(self):
         probe = snort.synthesize(source(options='http_uri; content:"/a+b"; http_client_body; content:"%41";'))
@@ -483,6 +536,29 @@ class OrchestrationTests(unittest.TestCase):
             pair = next(p for p in result["rules"][0]["pairs"] if p["sid"] == "2")
             self.assertEqual(pair["marks"], ["percent_encoding"])
             self.assertFalse(result["rules"][0]["candidate"])
+
+    def test_file_data_percent_alignment_is_limited_to_other_buffers(self):
+        with tempfile.TemporaryDirectory() as name:
+            work, output, provenance = self.fixture(Path(name), count=2)
+            original = "\n".join([
+                source(sid=1, options='file_data; content:"%41";'),
+                source(sid=2, options='http_header:field user-agent; content:"%41"; file_data; content:"%41";'),
+            ]).encode()
+            with tarfile.open(work / "snort.tar.gz", "w:gz") as tar:
+                member = tarfile.TarInfo(snort.RULE_PATH)
+                member.size = len(original)
+                tar.addfile(member, io.BytesIO(original))
+            provenance["archive"] = snort.digest(work / "snort.tar.gz")
+            run.save(work / "snort-provenance.json", provenance)
+            _, _, _, allowed = snort.prepare(work, run.load(output / "conversion.json")[0], run.save)
+            self.assertNotIn("percent_encoding", allowed["1"])
+            self.assertIn("percent_encoding", allowed["2"])
+            self.assertEqual(run.load(work / "snort-records.json")["file_data_rules"], ["1", "2"])
+            # Even a counterfactual wrong body verdict cannot label a file-only
+            # rule, because its source buffer does not decode percent escapes.
+            result = snort.classify(provenance["rules"], {"1": {"hits": ["1"], "variants": [{"marks": ["percent_encoding"], "hits": []}]}}, {"1": set()}, [], set(), allowed)
+            self.assertEqual(result["rules"][0]["pairs"][0]["marks"], [])
+            self.assertTrue(result["rules"][0]["candidate"])
 
     def test_et_failure_preserves_successful_snort_and_snort_failure_preserves_et(self):
         for et_error, snort_error in [(True, False), (False, True)]:

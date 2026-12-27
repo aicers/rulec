@@ -19,6 +19,7 @@ use super::{Result, compare::HOME_NET, read, write};
 #[derive(Deserialize)]
 struct Inputs {
     raw_cookie_rules: BTreeSet<String>,
+    file_data_rules: BTreeSet<String>,
     probes: BTreeMap<String, Probe>,
 }
 
@@ -29,7 +30,7 @@ struct Probe {
     variants: Vec<Variant>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Variant {
     marks: Vec<String>,
     fields: BTreeMap<String, Option<Vec<u8>>>,
@@ -79,7 +80,7 @@ fn percent_decode(bytes: &[u8]) -> Vec<u8> {
     decoded
 }
 
-fn align_bodies(variant: &mut Variant) {
+fn align_bodies(variant: &mut Variant, decode_percent: bool) {
     for name in ["body.request", "body.response"] {
         let Some(Some(bytes)) = variant.fields.get_mut(name) else {
             continue;
@@ -92,7 +93,7 @@ fn align_bodies(variant: &mut Variant) {
         } else {
             rulec::decode_body(bytes)
         };
-        if variant.marks.iter().any(|m| m == "percent_encoding") {
+        if decode_percent && variant.marks.iter().any(|m| m == "percent_encoding") {
             // The pinned Snort HTTP inspector decodes at most two layers.
             *bytes = percent_decode(&percent_decode(&body));
         } else {
@@ -128,39 +129,45 @@ pub(super) fn run(input: &Path) -> Result<()> {
             .map(|m| m.rule().source_rule_id().to_owned())
             .collect::<Vec<_>>();
         let mut variants = Vec::new();
-        for mut variant in probe.variants {
-            align_bodies(&mut variant);
-            if let Some(Some(uri)) = variant.fields.remove("__uri_plus") {
-                variant.fields.insert(
-                    "uri.normalized".to_owned(),
-                    Some(rulec::normalize_uri(&uri)),
-                );
-            }
-            let event = Aligned {
-                record: &probe.record,
-                fields: &variant.fields,
-            };
-            let mut hits = matcher
-                .matches(&event, &home)?
-                .iter()
-                .map(|m| m.rule().source_rule_id().to_owned())
-                .collect::<Vec<_>>();
-            if !inputs.raw_cookie_rules.is_empty() && variant.fields.remove("cookie").is_some() {
-                // A raw-cookie condition must retain the record's cookie while
-                // normalized headers and bodies receive the same alignments.
-                let event = Aligned {
-                    record: &probe.record,
-                    fields: &variant.fields,
-                };
-                hits.retain(|sid| !inputs.raw_cookie_rules.contains(sid));
-                hits.extend(
-                    matcher
-                        .matches(&event, &home)?
-                        .iter()
-                        .map(|m| m.rule().source_rule_id())
-                        .filter(|sid| inputs.raw_cookie_rules.contains(*sid))
-                        .map(str::to_owned),
-                );
+        for variant in probe.variants {
+            let mut hits = Vec::new();
+            for file_data in [false, true] {
+                if file_data && inputs.file_data_rules.is_empty() {
+                    continue;
+                }
+                let mut aligned = variant.clone();
+                // Snort file_data never percent-decodes the body, even when a
+                // header in the same rule requires percent alignment.
+                align_bodies(&mut aligned, !file_data);
+                if let Some(Some(uri)) = aligned.fields.remove("__uri_plus") {
+                    aligned.fields.insert(
+                        "uri.normalized".to_owned(),
+                        Some(rulec::normalize_uri(&uri)),
+                    );
+                }
+                for raw_cookie in [false, true] {
+                    if raw_cookie {
+                        if inputs.raw_cookie_rules.is_empty() {
+                            continue;
+                        }
+                        aligned.fields.remove("cookie");
+                    }
+                    let event = Aligned {
+                        record: &probe.record,
+                        fields: &aligned.fields,
+                    };
+                    hits.extend(
+                        matcher
+                            .matches(&event, &home)?
+                            .iter()
+                            .map(|m| m.rule().source_rule_id())
+                            .filter(|sid| {
+                                inputs.file_data_rules.contains(*sid) == file_data
+                                    && inputs.raw_cookie_rules.contains(*sid) == raw_cookie
+                            })
+                            .map(str::to_owned),
+                    );
+                }
             }
             variants.push(json!({"marks": variant.marks, "hits": hits}));
         }
@@ -334,7 +341,7 @@ mod tests {
         record.body = vec![b'x'; 40_000];
         write(
             &root.path().join("snort-records.json"),
-            &json!({"raw_cookie_rules": [], "probes": {"1": {
+            &json!({"raw_cookie_rules": [], "file_data_rules": [], "probes": {"1": {
                 "record": record,
                 "variants": [{"marks": ["uri_plus"], "fields": {"__uri_plus": b"/a b"}}]
             }}}),
@@ -375,7 +382,7 @@ mod tests {
         record.body = b"3\r\n%41\r\n0\r\n\r\n".to_vec();
         write(
             &root.path().join("snort-records.json"),
-            &json!({"raw_cookie_rules": [], "probes": {"1": {
+            &json!({"raw_cookie_rules": [], "file_data_rules": [], "probes": {"1": {
                 "record": record,
                 "variants": [
                     {"marks": ["percent_encoding"], "fields": {"body.request": record.body}},
@@ -417,7 +424,7 @@ mod tests {
         record.request_header_names = vec!["X-Unknown".to_owned()];
         write(
             &root.path().join("snort-records.json"),
-            &json!({"raw_cookie_rules": [], "probes": {"1": {
+            &json!({"raw_cookie_rules": [], "file_data_rules": [], "probes": {"1": {
                 "record": record,
                 "variants": [
                     {"marks": ["percent_encoding"], "fields": {"body.request": record.body}},
@@ -458,7 +465,7 @@ mod tests {
                         marks,
                         fields: [(field.to_owned(), Some(body.clone()))].into(),
                     };
-                    align_bodies(&mut variant);
+                    align_bodies(&mut variant, true);
                     assert_eq!(
                         variant.fields.get(field).unwrap().as_deref(),
                         Some(if percent {
@@ -478,10 +485,10 @@ mod tests {
             )]
             .into(),
         };
-        align_bodies(&mut variant);
+        align_bodies(&mut variant, false);
         assert_eq!(
             variant.fields.get("body.request").unwrap().as_deref(),
-            Some(b"3\r\nA\r\n0\r\n\r\n".as_slice())
+            Some(b"3\r\n%41\r\n0\r\n\r\n".as_slice())
         );
     }
 
@@ -510,7 +517,7 @@ mod tests {
             record.cookie = "%41".to_owned();
             write(
                 &root.path().join("snort-records.json"),
-                &json!({"raw_cookie_rules": ["1", "2"], "probes": {"1": {
+                &json!({"raw_cookie_rules": ["1", "2"], "file_data_rules": [], "probes": {"1": {
                     "record": record,
                     "variants": [
                         {"marks": ["percent_encoding"], "fields": {"cookie": b"A", field: b"B"}},
@@ -533,6 +540,81 @@ mod tests {
                 // rule 3 uses a normalized cookie and must still be decoded.
                 assert_eq!(hits, BTreeSet::from(["1", "3"]), "{field}");
             }
+        }
+    }
+
+    #[test]
+    fn file_data_keeps_percent_bytes_while_headers_and_client_body_align() {
+        for (field, method, extra) in [
+            ("body.request", "POST", None),
+            ("body.response", "GET", None),
+            ("body.request", "PUT", Some("missing_record_body")),
+            ("body.response", "POST", Some("missing_record_body")),
+            ("body.request", "POST", Some("multipart_file")),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let rules = [
+                ("1", "%41", Some("A"), None),
+                ("2", "A", Some("A"), None),
+                ("3", "%41", None, None),
+                ("4", "A", Some("A"), None),
+                ("5", "%41", Some("A"), Some("%41")),
+                ("6", "%41", Some("A"), Some("A")),
+            ]
+            .into_iter()
+            .map(|(sid, body, header, cookie)| {
+                let mut conditions = format!("    {field}: '{body}'\n");
+                if let Some(header) = header {
+                    conditions.push_str(&format!("    user_agent: '{header}'\n"));
+                }
+                if let Some(cookie) = cookie {
+                    conditions.push_str(&format!("    cookie: '{cookie}'\n"));
+                }
+                rulec::Rule::from_yaml(&format!(
+                    "title: handwritten\nsource: snort_community\nmodel: SnortSignature\nsource_rule_id: '{sid}'\nlogsource: {{category: http}}\ndetection:\n  s:\n{conditions}  condition: s\n"
+                ))
+                .unwrap()
+            })
+            .collect();
+            let bundle = RuleBundle::new(rulec::Source::SnortCommunity, rules)
+                .unwrap()
+                .to_bytes()
+                .unwrap();
+            fs::write(root.path().join("snort.bundle"), bundle).unwrap();
+            let mut record = record();
+            record.method = method.to_owned();
+            record.body = b"%41".to_vec();
+            record.user_agent = "%41".to_owned();
+            record.cookie = "%41".to_owned();
+            let mut marks = vec!["percent_encoding"];
+            if let Some(extra) = extra {
+                marks.push(extra);
+            }
+            write(
+                &root.path().join("snort-records.json"),
+                &json!({
+                    "raw_cookie_rules": ["5", "6"],
+                    "file_data_rules": ["1", "2", "3", "5", "6"],
+                    "probes": {"1": {
+                        "record": record,
+                        "variants": [{"marks": marks, "fields": {
+                            field: record.body, "user_agent": b"A", "cookie": b"A"
+                        }}]
+                    }}
+                }),
+            )
+            .unwrap();
+            run(root.path()).unwrap();
+            let result: serde_json::Value = read(&root.path().join("snort-rulec.json")).unwrap();
+            let hits: BTreeSet<_> = result["probes"]["1"]["variants"][0]["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hit| hit.as_str().unwrap())
+                .collect();
+            // File-only rule 3 must not lose its hit and acquire a false percent
+            // explanation. Rule 2 must not gain one through body decoding.
+            assert_eq!(hits, BTreeSet::from(["1", "3", "4", "5"]));
         }
     }
 }

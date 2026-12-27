@@ -114,8 +114,9 @@ No hybrid-only compatibility verdict is claimed for these connections.
 scheduled run on the default branch with successful Snort Community conversion
 and audit. The overall workflow conclusion does not matter. Failed conversions
 are skipped; all result pages are searched. Runs with no `daily-results`
-artifact are skipped too: setup failures and cancellations cannot establish a
-successful conversion. An existing artifact that is expired or unreadable stops
+artifact or without `conversion.json` are skipped too: setup failures,
+cancellations and interrupted conversion tools cannot establish a successful
+conversion. An existing artifact that is expired or unreadable stops
 the lookup and reports an unavailable comparison without failing this check.
 PR and manual runs never supply the baseline.
 
@@ -172,6 +173,11 @@ are counted as generation failures by SID. The generator does not change the
 original rule, and a generated witness is not assumed to match: both actual
 engines decide that.
 
+Raw and normalized URI constraints share one request target: normalized content
+is preserved and exact, upper and lower `bufferlen` bounds are applied to the
+completed URI. PCRE `\h` uses space/tab witnesses, including inside character
+classes; neither engine's matching semantics are changed by witness synthesis.
+
 Every generated transaction has one pcap and one complete `Http` record. The
 pcap writer segments long data without truncating it. Request method, raw URI,
 status, ordered request header names and supported header values, actual body
@@ -179,8 +185,11 @@ lengths and complete body bytes populate the record directly from the same
 transaction. The record carries the response body for response probes and the
 request body otherwise. Unknown request header values cannot be stored in this
 record type. No EVE decoder or record size limit is used for these probes.
-The generator adds `Connection: close` only when the rule supplies no
-`Connection` header. Duplicate request header names, ignoring ASCII case,
+Source header spacing is preserved on the wire, including a colon with no
+following space. Record values keep their normal parsed representation, so a
+header-spacing mismatch remains visible. The generator adds no optional request
+`Connection` header that could violate a negative condition. Duplicate request
+header names, ignoring ASCII case,
 cannot be preserved by the scalar record and count as generation failures.
 
 Both engines load **all accepted rules**, including rules without a generated
@@ -208,7 +217,7 @@ The following marks describe representation differences:
 <!-- markdownlint-disable MD013 -->
 | Mark | Alignment used to re-evaluate rulec against the reference verdict |
 | --- | --- |
-| `percent_encoding` | Decode percent escapes twice in normalized header/body buffers, matching the pinned inspector; leave deeper encodings intact |
+| `percent_encoding` | Decode percent escapes twice in `http_header`, `http_cookie` and `http_client_body`, matching the pinned inspector; preserve `file_data` and deeper encodings |
 | `uri_plus` | Replace literal URI `+` with space, then use rulec URI normalization |
 | `multipart_file` | Project the single uploaded file instead of the full multipart body |
 | `unknown_header_value` | Fill unknown `header_block` values from the actual request |
@@ -233,9 +242,12 @@ Percent alignment preserves the original cookie for rules using
 Rules without a raw-cookie condition receive the decoded cookie. A raw-cookie condition
 does not disable explanations for other buffers in the same rule.
 Body alignments preserve rulec's existing chunk/compression decoding before
-decoding percent escapes. A percent mark cannot restore framing bytes and hide
-an unrelated body-decoding mismatch. Multipart alignment supplies the extracted
-file buffer; a combined percent alignment then decodes that buffer's escapes.
+decoding percent escapes for `http_client_body`. A percent mark cannot restore
+framing bytes and hide an unrelated body-decoding mismatch. Rules using
+`file_data` preserve their body's percent escapes on both requests and
+responses, even when a header or cookie in that rule needs percent alignment.
+Multipart alignment supplies the extracted file buffer and preserves its
+percent escapes too.
 
 Disagreement alone does not fail. Wrong Snort version, any unloaded rule,
 nonzero engine exit, missing output, changed archive/rules/bundle/networks or

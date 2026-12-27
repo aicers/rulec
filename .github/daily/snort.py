@@ -77,6 +77,21 @@ def regex_witness(value):
     text = text[1:-1].replace('\\"', '"')
     end = text.rindex("/")
     expression = text[1:end]
+    # PCRE horizontal whitespace has no Python equivalent. Space/tab are
+    # sufficient witnesses; keep escaped backslashes and character classes.
+    translated, index, in_class = [], 0, False
+    while index < len(expression):
+        char = expression[index]
+        if char == "\\" and index + 1 < len(expression):
+            escaped = expression[index + 1]
+            translated.append(r" \t" if in_class and escaped == "h" else r"[ \t]" if escaped == "h" else expression[index:index + 2])
+            index += 2
+            continue
+        if char in "[]":
+            in_class = char == "["
+        translated.append(char)
+        index += 1
+    expression = "".join(translated)
     # Python's parser is used only for synthesis, never for either engine's verdict.
     try:
         from re import _parser, _constants as c
@@ -195,7 +210,7 @@ def synthesize(line):
     else:
         src, sport, dst, dport = choose_address(head[2]), choose_port(head[3], 80 if response else 40000), choose_address(head[5]), choose_port(head[6], 40000 if response else 80)
     client, server, client_port, server_port = (dst, src, dport, sport) if response else (src, dst, sport, dport)
-    buffers, sticky = {}, None
+    buffers, lengths, sticky = {}, {}, None
     for key, value in opts:
         if key.startswith("http_") or key == "file_data":
             sticky = key + (":" + value if value else "")
@@ -220,6 +235,9 @@ def synthesize(line):
             elif key != "pcre" or data not in current:
                 current.extend(data)
         elif key == "bufferlen" and sticky:
+            if sticky in ("http_raw_uri", "http_uri"):
+                lengths.setdefault(sticky, []).append(value)
+                continue
             # Satisfy simple length lower bounds; the reference verdict verifies it.
             match = re.fullmatch(r"\s*([>=]*)\s*(\d+)\s*", value)
             if match:
@@ -228,16 +246,40 @@ def synthesize(line):
                     raise ValueError("buffer size")
                 buffers[sticky].extend(b"A" * max(0, length - len(buffers[sticky])))
     method = bytes(buffers.get("http_method", b"GET")) or b"GET"
-    uri = bytes(buffers.get("http_raw_uri", buffers.get("http_uri", b"/"))) or b"/"
+    raw_uri, normalized_uri = bytes(buffers.get("http_raw_uri", b"")), bytes(buffers.get("http_uri", b""))
+    if raw_uri and normalized_uri and normalized_uri not in urllib.parse.unquote_to_bytes(raw_uri):
+        raise ValueError("incompatible URI witnesses")
+    uri = raw_uri or normalized_uri or b"/"
     if not uri.startswith((b"/", b"http://", b"https://")):
         uri = b"/" + uri
     # A space can only occur encoded in a request target. The record keeps the raw target.
     uri = uri.replace(b" ", b"%20")
+    # Raw and normalized URI buffers describe the same request target. Apply
+    # their bounds to the completed target, never to a separate padding buffer.
+    bounds = []
+    for buffer, constraints in lengths.items():
+        for value in constraints:
+            match = re.fullmatch(r"\s*(<=|>=|<|>|=)?\s*(\d+)\s*", value)
+            if not match:
+                raise ValueError("unsupported URI length")
+            operator, size = match[1] or "=", int(match[2])
+            low = size + int(operator == ">") if operator in ("=", ">", ">=") else 0
+            high = size - int(operator == "<") if operator in ("=", "<", "<=") else 16384
+            bounds.append((buffer, low, high))
+    for buffer, low, _ in bounds:
+        current = uri if buffer == "http_raw_uri" else urllib.parse.unquote_to_bytes(uri)
+        if low > 16384:
+            raise ValueError("URI size")
+        uri += b"A" * max(0, low - len(current))
+    for buffer, low, high in bounds:
+        current = uri if buffer == "http_raw_uri" else urllib.parse.unquote_to_bytes(uri)
+        if not low <= len(current) <= high:
+            raise ValueError("incompatible URI length")
     body = bytes(buffers.get("http_client_body", buffers.get("file_data", b"")))
     if body and not response and "http_method" not in buffers:
         method = b"POST"
     request_body, response_body = (b"", body) if response else (body, b"")
-    headers = []
+    headers, wire_headers = [], {}
     mapping = {"http_cookie": "Cookie", "http_raw_cookie": "Cookie"}
     for key, data in buffers.items():
         if key.startswith("http_header:field "):
@@ -250,6 +292,8 @@ def synthesize(line):
                 name, colon, value = header.partition(b":")
                 if not colon:
                     name, value = b"X-Probe", header
+                else:
+                    wire_headers[name] = header
                 headers.append((name, value.lstrip()))
     if not any(name.lower() == b"host" for name, _ in headers):
         headers.insert(0, (b"Host", b"probe.invalid"))
@@ -261,17 +305,17 @@ def synthesize(line):
             boundary = (found[1] or found[2]) if found else b"rulec-probe-boundary"
             if not found:
                 headers[index] = (name, content_type + b"; boundary=" + boundary)
+                if name in wire_headers:
+                    wire_headers[name] += b"; boundary=" + boundary
             request_body = b"--" + boundary + b'\r\nContent-Disposition: form-data; name="file"; filename="probe.bin"\r\nContent-Type: application/octet-stream\r\n\r\n' + bytes(buffers["file_data"]) + b"\r\n--" + boundary + b"--\r\n"
             break
     if request_body:
         headers.append((b"Content-Length", str(len(request_body)).encode()))
-    if not any(name.lower() == b"connection" for name, _ in headers):
-        headers.append((b"Connection", b"close"))
     code = bytes(buffers.get("http_stat_code", b"200")) or b"200"
     message = bytes(buffers.get("http_stat_msg", b"OK")) or b"OK"
     if not code.isdigit() or len(code) != 3 or any(c in method + uri + code + message for c in (10, 13)):
         raise ValueError("invalid HTTP witness")
-    request = method + b" " + uri + b" HTTP/1.1\r\n" + b"".join(k + b": " + v + b"\r\n" for k, v in headers) + b"\r\n" + request_body
+    request = method + b" " + uri + b" HTTP/1.1\r\n" + b"".join(wire_headers.get(k, k + b": " + v) + b"\r\n" for k, v in headers) + b"\r\n" + request_body
     reply = b"HTTP/1.1 " + code + b" " + message + b"\r\nContent-Length: " + str(len(response_body)).encode() + b"\r\nConnection: close\r\n\r\n" + response_body
     return {"client": client, "server": server, "client_port": client_port, "server_port": server_port, "request": request, "response": reply, "method": method, "uri": uri, "code": int(code), "message": message, "headers": headers, "request_body": request_body, "response_body": response_body, "response_rule": response}
 
@@ -451,7 +495,7 @@ def prepare(work, conversion, save):
         raise ValueError("missing accepted rule")
     # All accepted originals, unchanged, including rules without a generated probe.
     (work / "snort.rules").write_bytes(b"".join(raw if raw.endswith(b"\n") else raw + b"\n" for raw in originals.values()))
-    probes, failed, filters, allowed_marks, raw_cookie_rules = {}, [], set(), {}, []
+    probes, failed, filters, allowed_marks, raw_cookie_rules, file_data_rules = {}, [], set(), {}, [], []
     for sid, raw in originals.items():
         keys = {k for k, _ in options(raw.decode("latin1"))}
         allowed = set()
@@ -463,8 +507,10 @@ def prepare(work, conversion, save):
             allowed.add("missing_record_body")
         if "file_data" in keys and "http_client_body" not in keys:
             allowed.add("multipart_file")
-        if keys & {"http_header", "http_cookie", "http_client_body", "file_data"}:
+        if keys & {"http_header", "http_cookie", "http_client_body"}:
             allowed.add("percent_encoding")
+        if "file_data" in keys:
+            file_data_rules.append(sid)
         if "http_raw_cookie" in keys:
             raw_cookie_rules.append(sid)
         allowed_marks[sid] = allowed
@@ -477,7 +523,7 @@ def prepare(work, conversion, save):
             probes[sid] = {"record": data, "variants": variants(probe, data)}
         except Exception:
             failed.append(sid)  # Do not publish synthesis diagnostics or input.
-    save(work / "snort-records.json", {"raw_cookie_rules": raw_cookie_rules, "probes": probes})
+    save(work / "snort-records.json", {"raw_cookie_rules": raw_cookie_rules, "file_data_rules": file_data_rules, "probes": probes})
     return provenance, failed, filters, allowed_marks
 
 

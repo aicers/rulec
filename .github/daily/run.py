@@ -433,6 +433,9 @@ def snort_baseline(api, default_branch, get=fetch, current_id=None):
             if artifact["expired"]:
                 raise ValueError("previous scheduled conversion artifact unavailable")
             with zipfile.ZipFile(io.BytesIO(get(artifact["archive_download_url"], api.token))) as archive:
+                if "conversion.json" not in archive.namelist():
+                    # The tool may have stopped before writing its report.
+                    continue
                 reports = json.loads(archive.read("conversion.json"))
             report = next((r for r in reports if r["source"] == "snort_community"), None)
             if report and not report["error"]:
