@@ -1,11 +1,11 @@
 # rulec
 
 rulec is the rule compiler for public signature rules: one Rust library
-crate that unpacks the ET Open and SigmaHQ rule sets, converts them into
-one Sigma-based rule format, compiles them with vectorscan and matches
-them against raw events. REview uses it to convert and check rules, and
-Hog uses the same crate to compile and match them, so a rule REview
-accepts runs the same way in Hog.
+crate that unpacks the ET Open, Snort Community and SigmaHQ rule sets,
+converts them into one Sigma-based rule format, compiles them with
+vectorscan and matches them against raw events. REview uses it to convert
+and check rules, and Hog uses the same crate to compile and match them,
+so a rule REview accepts runs the same way in Hog.
 
 ## Status
 
@@ -28,6 +28,32 @@ rejections and compilation statistics. For a local archive:
 
 ```sh
 cargo run --example et_open_summary -- emerging.rules.tar.gz 11342
+```
+
+Snort 3 Community bundles use `read_snort_community_version(bundle, now)`
+and `convert_snort_community(bundle, blocklist)`, without network or disk I/O.
+The source `snort_community` and model `SnortSignature` pair exclusively.
+Only the exact regular file `snort3-community-rules/snort3-community.rules`
+is included, with a 32 MiB decompressed archive limit and 50,000 rule limit.
+Versions combine its UTC tar timestamp and a bundle hash; content digests
+ignore packaging timestamps. Only version reading rejects future versions.
+
+Selection requires connectivity-ips or balanced-ips policy and HTTP service.
+Conversion maps supported HTTP buffers to existing record fields, shares ET
+literal, position and address conditions, resets cursors on buffer selection,
+and ignores header ports. Rejection precedence is line length (8 KiB),
+unreadable syntax, blocklist, policy, service, ET semantic reasons, then
+pattern/position/repetition limits (64/2,048/2,048). Compilation failures are
+`unsupported_regex`; ambiguous repeats and extended-mode line comments use
+that reason too. Mixed absolute/relative or duplicate content position
+modifiers are format errors. Only URL references to the exact MITRE host
+supply techniques. A bundle with no retained rules fails. The crate's
+Snort Community documentation details buffers, syntax, attributes and reasons.
+The built-in blocklist also excludes rules alerting on legitimate traffic,
+including sid 26576. To summarize a local archive:
+
+```sh
+cargo run --example snort_community_summary -- snort3-community-rules.tar.gz
 ```
 
 SigmaHQ release and emerging-threats zip converters are available, with

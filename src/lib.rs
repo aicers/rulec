@@ -26,7 +26,8 @@
 //! ([`normalize_uri`], [`normalize_host`], [`decode_body`],
 //! [`join_cert_name`], [`join_header_names`], [`header_block`],
 //! [`split_ssh_banner`]). It converts ET Open bundles ([`convert_et_open`])
-//! and SigmaHQ releases and emerging threats ([`convert_sigma_hq`],
+//! and Snort Community bundles ([`convert_snort_community`]),
+//! SigmaHQ releases and emerging threats ([`convert_sigma_hq`],
 //! [`convert_sigma_hq_emerging`]), and agentic attack source zips
 //! ([`convert_agentic_attack_detections`], [`read_agentic_attack_version`]).
 //!
@@ -36,6 +37,91 @@
 //! and User-Agent indicators, stores versioned bundles and matches normalized
 //! observations. It includes portable extraction definitions and embedded
 //! product policy without collecting feeds or making network requests.
+//!
+//! # Snort Community conversion
+//!
+//! [`read_snort_community_version`] and [`convert_snort_community`] accept
+//! caller-supplied Snort 3 Community tar.gz bytes entirely in memory. Only the
+//! exact regular file `snort3-community-rules/snort3-community.rules` is read;
+//! missing and duplicate files are distinct errors. Decompression stops above
+//! 32 MiB, counting the entire tar and every gzip member. At most 50,000 active
+//! physical lines are allowed; blank and comment lines are ignored.
+//!
+//! The version is the file's UTC tar timestamp plus the first 12 hex digits
+//! of the received bundle's SHA-256. Its order key holds the UTC date and Unix
+//! seconds; there is no release name. The content digest hashes the path and
+//! contents, independently of archive timestamps. Both functions reject zero
+//! or unreadable timestamps. Only version reading rejects timestamps more
+//! than one day beyond its explicit `now`; stored bundles remain convertible.
+//! Conversion fails if no rule survives conversion and compilation.
+//!
+//! The source `snort_community` pairs exclusively with `SnortSignature`.
+//! Every converted rule has kind `http` and license `GPL-2.0`. Selection needs
+//! `policy connectivity-ips` or `policy balanced-ips` metadata, irrespective
+//! of its trailing action. The header protocol or the `service` list must
+//! identify `http`. Ports and transport protocol are ignored, including unknown
+//! port variables. HOME_NET and EXTERNAL_NET have the ET meaning. The Snort
+//! HTTP, SMTP, SQL, DNS, TELNET, FTP, SIP and SSH server address variables all
+//! mean HOME_NET; other address variables are rejected.
+//!
+//! Snort comma-separated content modifiers preserve commas and escaped quotes
+//! inside strings. Matches are case-sensitive unless `nocase` is specified.
+//! Selecting any buffer resets its cursor, even when selecting it again:
+//! initial distance/within become offset/depth, and initial PCRE R is ignored.
+//! Mixing absolute and relative content positions, or repeating a position
+//! modifier, is a format error even at the start of a buffer.
+//! `bufferlen` tests the current buffer, with exclusive `a<>b` and inclusive
+//! `a<=>b` bounds (including empty intervals). Relative buffer lengths, byte
+//! tests, and every `isdataat` are unavailable packet conditions. PCRE accepts
+//! only i, m, s, R and O; extra comma-separated PCRE arguments are format errors.
+//! Repetition checks distinguish PCRE comments, quoted text, character classes
+//! and character-code escapes. Extended-mode line comments, uncertain regex
+//! syntax and ambiguous repeats such as `{,n}` or `{ n,m }` are unsupported.
+//! Fast-pattern offsets and lengths, detection_filter,
+//! gid and rem do not affect matching. Unknown options are never discarded.
+//!
+//! Supported buffers map to existing record fields: http_method to method,
+//! http_uri to uri.normalized, http_raw_uri to uri, http_header to header_block,
+//! http_cookie and http_raw_cookie to cookie, http_client_body to body.request,
+//! http_stat_code and http_stat_msg to status_code and status_msg. file_data
+//! selects body.request or body.response by direction. http_header:field accepts
+//! user-agent, content-type, host (unnormalized), referer, accept,
+//! accept-encoding, accept-language and connection, case-insensitively. Other
+//! buffers and subselectors are unsupported. Flow and inferred buffer
+//! directions, partial-header counting, literal and position chains, and
+//! address conditions share the ET definitions; record values are unchanged.
+//!
+//! Rejections record one reason per physical rule, using sid when readable
+//! and otherwise `snort3-community.rules:<line>`. The precedence is:
+//!
+//! 1. `limit_exceeded` for a line over 8 KiB, excluding its newline.
+//! 2. `format_error` for invalid UTF-8 or inseparable header/options.
+//! 3. `blocklist`.
+//! 4. `not_selected` for absent selected policy.
+//! 5. `other_service` for non-HTTP rules.
+//! 6. ET semantic precedence: format_error, missing_attribute, needs_state,
+//!    payload_or_packet_condition, unsupported_keyword, unsupported_buffer,
+//!    raw_payload, mixed_kinds, mixed_directions, no_response_value,
+//!    direction_mismatch, placeholder_value_missing, unsupported_regex.
+//!    Unsupported keyword/buffer keys append `:<Snort option name>`.
+//! 7. `limit_exceeded` for more than 64 content/PCRE conditions, absolute
+//!    position arguments over 2,048, or any explicit PCRE repetition bound over
+//!    2,048. Nested repeats are not multiplied; stars and pluses are uncounted.
+//!
+//! Compilation rejections are `unsupported_regex` under sid. Flowbits,
+//! including set-only rules, require state. No buffer or pkt_data means raw
+//! payload; a rule with no content, PCRE or bufferlen is a packet condition.
+//! Priority 1 means Major, 2 Minor, and 3 or greater Informational. Without
+//! priority, Major classifications are attempted-user, unsuccessful-user,
+//! successful-user, attempted-admin, successful-admin, shellcode-detect,
+//! trojan-activity, web-application-attack, inappropriate-content, file-format,
+//! malware-cnc and client-side-exploit. Informational classifications are
+//! not-suspicious, unknown, string-detect, network-scan, protocol-command-decode,
+//! misc-activity, icmp-event and tcp-connection. Every other classification,
+//! including policy-violation and absent classifications, is Minor. MITRE technique
+//! URL references with the exact host attack.mitre.org and /techniques/ paths
+//! supply validated Tdddd or Tdddd.ddd techniques (HTTP(S) scheme optional); tactics
+//! remain empty. Titles, revisions, classifications and references follow ET.
 //!
 //! # ET Open conversion
 //!
@@ -189,12 +275,14 @@
 //! Both order keys have no number. Only releases carry the caller's optional
 //! release name. Use [`Blocklist::builtin`] for the built-in exclusions.
 //!
-//! The built-in blocklist (`data/blocklist.txt`) takes two kinds of rules,
+//! The built-in blocklist (`data/blocklist.txt`) takes three kinds of rules,
 //! each put there by a person who read the rule: rules whose conversion is
 //! wrong, so that they differ from the original engine, and SigmaHQ rules
 //! that lost their core condition to a field with no counterpart and so
 //! match ordinary records widely. The converter does not decide which
 //! condition is the core one. A rule that only loses an exception stays.
+//! The third kind is a rule that alerts on ordinary legitimate traffic, such
+//! as Snort sid 26576 on WordPress installer downloads.
 //!
 //! ## Mapping and added conditions
 //!
@@ -412,7 +500,8 @@
 //! Sigma source rules are counted per file even when their ids are equal.
 //! Converted rules retain this path as `source_rule_path` through serialization
 //! and recompilation; their original `source_rule_id` is unchanged. Rules without
-//! a path fall back to their id for accounting. ET Open always counts unique SIDs.
+//! a path fall back to their id for accounting. ET Open and Snort Community
+//! always count unique SIDs.
 //!
 //! `partly_never_true` counts retained output rules with a never condition
 //! in identifiers actually used by `condition`; `partly_never_true_under_not` counts those
@@ -454,15 +543,15 @@
 //!
 //! | Key | Meaning | Required |
 //! | --- | --- | --- |
-//! | `source` | `et_open`, `sigma_hq`, `sigma_hq_emerging` or `agentic_attack_detections` ([`Source`]) | yes |
-//! | `source_rule_id` | the rule's id in the source (ET `sid`, Sigma `id`) | yes |
+//! | `source` | `et_open`, `snort_community`, `sigma_hq`, `sigma_hq_emerging` or `agentic_attack_detections` ([`Source`]) | yes |
+//! | `source_rule_id` | the rule's id in the source (ET/Snort `sid`, Sigma `id`) | yes |
 //! | `source_rule_path` | source accounting path ([`Rule::source_rule_path`]) | no |
-//! | `model` | `EtSignature`, `EtPolicySignature`, `SigmaSignature` or `AgenticAttackSignature` ([`Model`]) | yes |
+//! | `model` | `EtSignature`, `EtPolicySignature`, `SnortSignature`, `SigmaSignature` or `AgenticAttackSignature` ([`Model`]) | yes |
 //! | `title` | the title | yes |
-//! | `source_rule_rev` | ET `rev` | no |
+//! | `source_rule_rev` | ET/Snort `rev` | no |
 //! | `license` | the rule's license | no |
 //! | `severity` | the source rule's severity, as text | no |
-//! | `classification` | ET classtype | no |
+//! | `classification` | ET/Snort classtype | no |
 //! | `techniques` | MITRE ATT&CK technique ids (`T1059`, `T1059.001`) | no |
 //! | `tactics` | MITRE ATT&CK tactic ids (`TA0001`) | no |
 //! | `author` | the author | no |
@@ -470,7 +559,8 @@
 //! | `prefilter` | a prefilter literal, kept for information only | no |
 //! | `references` | reference URLs | no |
 //!
-//! The ET models pair only with `et_open`, and `SigmaSignature` only with
+//! The ET models pair only with `et_open`, `SnortSignature` only with
+//! `snort_community`, and `SigmaSignature` only with
 //! the two SigmaHQ sources. `AgenticAttackSignature` pairs only with
 //! `agentic_attack_detections`. Other top-level keys are ignored.
 //!
@@ -1088,6 +1178,10 @@ mod detection;
 #[doc = include_str!("../docs/endpoint.md")]
 pub mod endpoint;
 mod et_open;
+mod snort_community;
+pub use snort_community::{
+    SnortCommunityError, convert_snort_community, read_snort_community_version,
+};
 mod event;
 mod expr;
 mod host;

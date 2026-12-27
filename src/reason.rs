@@ -63,3 +63,10 @@ pub const NEVER_MATCHES: &str = "never_matches";
 
 /// An address-only rule fully represented in the source indicator CSV.
 pub const GENERATED_FROM_INDICATORS: &str = "generated_from_indicators";
+
+/// The rule exceeds a conversion resource limit.
+pub const LIMIT_EXCEEDED: &str = "limit_exceeded";
+/// The rule has no selected Snort IPS policy.
+pub const NOT_SELECTED: &str = "not_selected";
+/// The rule does not select HTTP service.
+pub const OTHER_SERVICE: &str = "other_service";

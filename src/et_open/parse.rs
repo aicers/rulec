@@ -6,14 +6,46 @@ use super::{
 };
 use crate::{Model, Rule, reason};
 
+/// Packet conditions shared by the Suricata and Snort readers.
+pub(crate) fn payload_or_packet_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "byte_test"
+            | "byte_jump"
+            | "byte_extract"
+            | "byte_math"
+            | "dsize"
+            | "base64_decode"
+            | "base64_data"
+            | "asn1"
+            | "stream_size"
+            | "ttl"
+            | "flags"
+            | "ip_proto"
+            | "itype"
+            | "icode"
+            | "window"
+            | "seq"
+            | "ack"
+            | "fragbits"
+            | "fragoffset"
+            | "id"
+            | "sameip"
+            | "ipopts"
+            | "geoip"
+            | "icmp_id"
+            | "icmp_seq"
+    )
+}
+
 #[derive(Clone, Debug)]
-pub(super) enum Value {
+pub(crate) enum Value {
     Content(Vec<u8>),
     Pcre { expression: String, flags: String },
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Pattern {
+pub(crate) struct Pattern {
     pub buffer: Option<String>,
     pub value: Value,
     pub negated: bool,
@@ -28,7 +60,7 @@ pub(super) struct Pattern {
 }
 
 impl Pattern {
-    fn new(buffer: Option<String>, value: Value, negated: bool) -> Self {
+    pub(crate) fn new(buffer: Option<String>, value: Value, negated: bool) -> Self {
         Self {
             buffer,
             value,
@@ -44,7 +76,7 @@ impl Pattern {
         }
     }
 
-    pub(super) fn relative(&self) -> bool {
+    pub(crate) fn relative(&self) -> bool {
         self.distance.is_some()
             || self.within.is_some()
             || matches!(&self.value, Value::Pcre { flags, .. } if flags.contains('R'))
@@ -61,23 +93,23 @@ pub(crate) struct Header<'a> {
 }
 
 #[derive(Default)]
-struct Problems(Vec<String>);
+pub(crate) struct Problems(Vec<String>);
 
 impl Problems {
-    fn add(&mut self, reason: &str) {
+    pub(crate) fn add(&mut self, reason: &str) {
         self.0.push(reason.to_string());
     }
 
-    fn named(&mut self, reason: &str, name: &str) {
+    pub(crate) fn named(&mut self, reason: &str, name: &str) {
         self.0.push(format!("{reason}:{name}"));
     }
 
-    fn first(&self) -> Option<&str> {
+    pub(crate) fn first(&self) -> Option<&str> {
         self.0.iter().min_by_key(|r| rank(r)).map(String::as_str)
     }
 }
 
-fn position_error(value: &str) -> &'static str {
+pub(crate) fn position_error(value: &str) -> &'static str {
     // byte_extract variables are valid Suricata position arguments. Their
     // value needs packet inspection; do not let parsing one as an integer
     // incorrectly outrank the rule's needs_state or packet-condition reason.
@@ -272,7 +304,7 @@ fn quoted(value: &str) -> Option<&str> {
     value.strip_prefix('"')?.strip_suffix('"')
 }
 
-fn unescape(value: &str) -> Option<String> {
+pub(crate) fn unescape(value: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = quoted(value)?.chars();
     while let Some(ch) = chars.next() {
@@ -281,7 +313,7 @@ fn unescape(value: &str) -> Option<String> {
     Some(out)
 }
 
-fn content(value: &str) -> Option<(Vec<u8>, bool)> {
+pub(crate) fn content(value: &str) -> Option<(Vec<u8>, bool)> {
     let (value, negated) = value
         .strip_prefix('!')
         .map_or((value, false), |v| (v.trim(), true));
@@ -326,7 +358,7 @@ fn content(value: &str) -> Option<(Vec<u8>, bool)> {
     Some((bytes, negated))
 }
 
-fn pcre(value: &str) -> Option<(Value, bool)> {
+pub(crate) fn pcre(value: &str) -> Option<(Value, bool)> {
     let (value, negated) = value
         .strip_prefix('!')
         .map_or((value, false), |v| (v.trim(), true));
@@ -558,11 +590,8 @@ pub(crate) fn convert(bytes: &[u8], model: Model) -> Result<(Rule, bool), String
                 sticky = None;
             }
             "flowbits" | "flowint" | "xbits" => problems.add(reason::NEEDS_STATE),
-            "byte_test" | "byte_jump" | "byte_extract" | "byte_math" | "dsize"
-            | "base64_decode" | "base64_data" | "asn1" | "stream_size" | "ttl" | "flags"
-            | "ip_proto" | "itype" | "icode" | "window" | "seq" | "ack" | "fragbits"
-            | "fragoffset" | "id" | "sameip" | "ipopts" | "geoip" | "tcp.mss" | "tcp.flags"
-            | "tcp.hdr" | "ipv4.hdr" | "ipv6.hdr" | "icmp_id" | "icmp_seq" => {
+            k if payload_or_packet_keyword(k) => problems.add(reason::PAYLOAD_OR_PACKET_CONDITION),
+            "tcp.mss" | "tcp.flags" | "tcp.hdr" | "ipv4.hdr" | "ipv6.hdr" => {
                 problems.add(reason::PAYLOAD_OR_PACKET_CONDITION)
             }
             "threshold" | "detection_filter" | "msg" | "sid" | "rev" | "gid" | "classtype"

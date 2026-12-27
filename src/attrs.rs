@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 pub enum Source {
     /// ET Open (`et_open`).
     EtOpen,
+    /// Snort Community (`snort_community`).
+    SnortCommunity,
     /// The SigmaHQ rule set (`sigma_hq`).
     SigmaHq,
     /// The emerging-threats rules of SigmaHQ (`sigma_hq_emerging`).
@@ -28,6 +30,7 @@ impl Source {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::EtOpen => "et_open",
+            Self::SnortCommunity => "snort_community",
             Self::SigmaHq => "sigma_hq",
             Self::SigmaHqEmerging => "sigma_hq_emerging",
             Self::AgenticAttackDetections => "agentic_attack_detections",
@@ -43,6 +46,8 @@ impl Source {
 pub enum Model {
     /// An ET Open signature (`EtSignature`).
     EtSignature,
+    /// A Snort Community signature (`SnortSignature`).
+    SnortSignature,
     /// An ET Open policy signature (`EtPolicySignature`).
     EtPolicySignature,
     /// A Sigma signature (`SigmaSignature`).
@@ -57,6 +62,7 @@ impl Model {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::EtSignature => "EtSignature",
+            Self::SnortSignature => "SnortSignature",
             Self::EtPolicySignature => "EtPolicySignature",
             Self::SigmaSignature => "SigmaSignature",
             Self::AgenticAttackSignature => "AgenticAttackSignature",
@@ -67,6 +73,7 @@ impl Model {
     #[must_use]
     pub fn pairs_with(self, source: Source) -> bool {
         match self {
+            Self::SnortSignature => source == Source::SnortCommunity,
             Self::EtSignature | Self::EtPolicySignature => source == Source::EtOpen,
             Self::AgenticAttackSignature => source == Source::AgenticAttackDetections,
             Self::SigmaSignature => {
@@ -146,7 +153,13 @@ macro_rules! name_impls {
 name_impls!(
     Source,
     "source",
-    [EtOpen, SigmaHq, SigmaHqEmerging, AgenticAttackDetections]
+    [
+        EtOpen,
+        SnortCommunity,
+        SigmaHq,
+        SigmaHqEmerging,
+        AgenticAttackDetections
+    ]
 );
 name_impls!(
     Model,
@@ -154,6 +167,7 @@ name_impls!(
     [
         EtSignature,
         EtPolicySignature,
+        SnortSignature,
         SigmaSignature,
         AgenticAttackSignature
     ]

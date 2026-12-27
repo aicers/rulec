@@ -13,18 +13,18 @@ const ANY_IPV6: &str = "::/0";
 const ANY_BYTE: &str = r"[\x00-\xff]";
 
 #[derive(Default)]
-pub(super) struct Detection {
+pub(crate) struct Detection {
     pub yaml: String,
     next: usize,
     truth: Option<String>,
 }
 
-pub(super) fn quote(value: &str) -> String {
+pub(crate) fn quote(value: &str) -> String {
     // JSON double-quoted strings are also YAML double-quoted scalars.
     serde_json::to_string(value).expect("serializing a string cannot fail")
 }
 
-pub(super) fn byte_value(bytes: &[u8]) -> String {
+pub(crate) fn byte_value(bytes: &[u8]) -> String {
     let mut value = String::from("!bytes '");
     for byte in bytes {
         let _ = write!(value, "\\x{byte:02x}");
@@ -303,7 +303,7 @@ fn endpoints(
     })
 }
 
-pub(super) fn build(
+pub(crate) fn build(
     detection: &mut Detection,
     header: &Header<'_>,
     patterns: &[Pattern],
@@ -345,7 +345,7 @@ pub(super) fn build(
     Ok(or(branches))
 }
 
-pub(super) fn prefilter(patterns: &[Pattern]) -> Option<Vec<u8>> {
+pub(crate) fn prefilter(patterns: &[Pattern]) -> Option<Vec<u8>> {
     let literals: Vec<_> = patterns
         .iter()
         .filter_map(|p| {
@@ -725,7 +725,7 @@ fn pcre_fragment(expr: &str, flags: &str, only: bool) -> Result<(String, bool), 
     Ok((fragment, only && flags.contains('i')))
 }
 
-pub(super) fn partial_header(bytes: &[u8]) -> bool {
+pub(crate) fn partial_header(bytes: &[u8]) -> bool {
     bytes.iter().enumerate().any(|(i, &b)| {
         if b != b':' || i + 1 == bytes.len() {
             return false;
