@@ -1123,14 +1123,6 @@ mod manual {
                             .is_some_and(|ids| ids.iter().any(|s| s == id)),
                         "{id} must be too_slow"
                     );
-                    eprintln!(
-                        "{id}: {:?}",
-                        converted
-                            .summary
-                            .dropped
-                            .iter()
-                            .find_map(|(why, ids)| ids.iter().any(|s| s == id).then_some(why))
-                    );
                 }
             } else {
                 let mut summary = converted.summary.clone();
@@ -1421,10 +1413,8 @@ mod boundaries {
 
     #[test]
     fn wide_and_fullword_independently_activate_slow_conditions() {
-        for (modifier, plain) in [
-            ("wide", b"word".as_slice()),
-            ("fullword", b"word".as_slice()),
-        ] {
+        for modifier in ["wide", "fullword"] {
+            let plain = b"word";
             let text = format!(
                 r#"rule slow {{ meta: author="A" license_url="L"
                 strings: $a="word" {modifier}

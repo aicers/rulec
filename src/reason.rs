@@ -80,7 +80,7 @@ pub const UNSUPPORTED_RULE: &str = "unsupported_rule";
 pub const UNSUPPORTED_MODULE: &str = "unsupported_module";
 /// The rule fails compilation or refers to a rejected rule.
 pub const COMPILE_ERROR: &str = "compile_error";
-/// The rule exceeds the calibrated CPU budget.
+/// The rule exceeds the calibrated CPU budget or repeatedly times out.
 pub const TOO_SLOW: &str = "too_slow";
 /// The rule matches a benign script fixture.
 pub const TOO_BROAD: &str = "too_broad";
