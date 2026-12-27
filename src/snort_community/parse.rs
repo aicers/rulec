@@ -621,6 +621,10 @@ fn repetition_exceeded(expression: &str) -> Result<bool, ()> {
         if c == '\\' {
             match chars.next() {
                 Some('Q') => quoted = true,
+                Some('c') => {
+                    // A control escape includes the following character, even syntax.
+                    chars.next().ok_or(())?;
+                }
                 Some('x' | 'o' | 'g' | 'k' | 'p' | 'P' | 'N') => {
                     if chars.next_if_eq(&'{').is_some() {
                         // Character codes, properties and references are not repeats.
@@ -670,6 +674,13 @@ fn repetition_exceeded(expression: &str) -> Result<bool, ()> {
                         }
                         continue;
                     }
+                    if chars.next_if_eq(&'P').is_some() {
+                        if chars.next_if_eq(&'<').is_none() {
+                            return Err(());
+                        }
+                        groups.push(extended);
+                        continue;
+                    }
                     if chars
                         .peek()
                         .is_some_and(|c| c.is_ascii_alphabetic() || *c == '-')
@@ -698,7 +709,7 @@ fn repetition_exceeded(expression: &str) -> Result<bool, ()> {
                         continue;
                     }
                     // Conditional/branch-reset/recursive syntax is outside this lexer.
-                    if !matches!(chars.peek(), Some(':' | '=' | '!' | '<' | '>')) {
+                    if !matches!(chars.peek(), Some(':' | '=' | '!' | '<' | '>' | '\'')) {
                         return Err(());
                     }
                 }

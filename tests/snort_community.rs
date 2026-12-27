@@ -666,8 +666,7 @@ fn repetition_limits_distinguish_comments_codes_and_ambiguous_braces() {
         r"(?x:a)(?-x:a{2049})",
         r"(?x:(?-x:a))#{2049}",
     ] {
-        // Last pattern has an extended comment outside the scoped groups only
-        // if x leaked out; the outer mode is the default here.
+        // x does not leak out of scoped groups: # is literal and {2049} repeats it.
         dropped(
             &format!(r#"http_uri; pcre:"/{expression}/";"#),
             "limit_exceeded",
@@ -680,6 +679,30 @@ fn repetition_limits_distinguish_comments_codes_and_ambiguous_braces() {
         r"a{,4000}",
         r"a{ 2,4000 }",
     ] {
+        dropped(
+            &format!(r#"http_uri; pcre:"/{expression}/";"#),
+            "unsupported_regex",
+        );
+    }
+}
+
+#[test]
+fn repetition_limits_handle_control_escapes_and_named_groups() {
+    for expression in [r"\c[a{40}", r"\c(a", r"\c)a", r"\c[a{2048}]"] {
+        accepted(&format!(r#"http_uri; pcre:"/{expression}/";"#));
+    }
+    dropped(r#"http_uri; pcre:"/\c[a{2049}]/";"#, "limit_exceeded");
+    dropped(r#"http_uri; pcre:"/\c/";"#, "unsupported_regex");
+    for expression in [r"(?<n>a)", r"(?P<n>a)", r"(?'n'a)"] {
+        let options = format!(r#"http_uri; pcre:"/^{expression}$/";"#);
+        assert!(matches(&options, "uri.normalized", b"a"), "{expression}");
+        assert!(!matches(&options, "uri.normalized", b"b"), "{expression}");
+        dropped(
+            &format!(r#"http_uri; pcre:"/{expression}{{2049}}/";"#),
+            "limit_exceeded",
+        );
+    }
+    for expression in [r"(?P<n>a)(?P=n)", r"(?P<n>a)(?P>n)"] {
         dropped(
             &format!(r#"http_uri; pcre:"/{expression}/";"#),
             "unsupported_regex",
