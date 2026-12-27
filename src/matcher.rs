@@ -28,6 +28,10 @@ impl<'a> RuleMatch<'a> {
 
     /// Returns the names of the fields whose conditions made the rule
     /// match, sorted and without repeats.
+    ///
+    /// These are fields of the converted detection. In converted SigmaHQ
+    /// and Agentic Attack HTTP rules, a header `null` test or its negation
+    /// can report `request_header_names`; see the crate's mapping docs.
     #[must_use]
     pub fn fields(&self) -> &[&'a str] {
         &self.fields

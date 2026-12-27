@@ -637,6 +637,7 @@ fn convert_mapping(
 
 /// Replaces header null tests with name-based absence checks, retaining the
 /// original null test when the record has no header-name information.
+/// Match witnesses report the fields of these converted conditions.
 fn request_header_nulls(expr: &mut Expr) -> bool {
     match expr {
         Expr::And(items) | Expr::Or(items) => {

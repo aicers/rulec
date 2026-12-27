@@ -2231,6 +2231,12 @@ fn regeorg_requires_absent_request_headers() {
         ..http()
     };
     assert!(matches(&c, &request));
+    let compiled = compile(c.rules.clone()).unwrap();
+    let matched = compiled.matcher().matches(&request, &[]).unwrap();
+    assert_eq!(
+        matched.first().unwrap().fields(),
+        ["method", "request_header_names", "uri"]
+    );
     for names in [
         vec!["Host", "rEfErEr"],
         vec!["Host", "uSeR-aGeNt"],
@@ -2268,11 +2274,20 @@ fn fortiweb_excludes_requests_without_a_referer() {
     assert!(!matches(&c, &request));
     request.request_header_names.push("rEfErEr".into());
     assert!(matches(&c, &request));
+    let compiled = compile(c.rules.clone()).unwrap();
+    let mut matcher = compiled.matcher();
+    let matched = matcher.matches(&request, &[]).unwrap();
+    assert_eq!(
+        matched.first().unwrap().fields(),
+        ["method", "request_header_names", "uri"]
+    );
     request.referer = "/root/user/remote-user/saml-user/".into();
     assert!(!matches(&c, &request));
     request.referer.clear();
     request.request_header_names.clear();
     assert!(matches(&c, &request));
+    let matched = matcher.matches(&request, &[]).unwrap();
+    assert_eq!(matched.first().unwrap().fields(), ["method", "uri"]);
 }
 
 /// Exercises the shared Sigma path through all three archive converters.
@@ -2329,11 +2344,9 @@ fn web_header_null_distinguishes_missing_empty_and_unknown_in_all_sources() {
                 for c in web_conversions(&rule) {
                     assert_accepted(&c, 1);
                     let rule = c.rules.first().unwrap();
-                    assert!(
-                        rule.fields()
-                            .iter()
-                            .any(|name| name == "request_header_names")
-                    );
+                    let mut expected_fields = ["request_header_names", *target];
+                    expected_fields.sort_unstable();
+                    assert_eq!(rule.fields(), expected_fields);
                     let bundle = rulec::RuleBundle::new(rule.source(), c.rules).unwrap();
                     let bundle =
                         rulec::RuleBundle::from_bytes(&bundle.to_bytes().unwrap()).unwrap();
@@ -2363,18 +2376,34 @@ fn web_header_null_distinguishes_missing_empty_and_unknown_in_all_sources() {
                             } else {
                                 absent
                             };
+                            let matched = matcher.matches(&request, &[]).unwrap();
                             assert_eq!(
-                                !matcher.matches(&request, &[]).unwrap().is_empty(),
+                                !matched.is_empty(),
                                 expected,
                                 "{logsource} {source_field} {target} {condition} {value:?} {names:?}"
                             );
+                            if let Some(matched) = matched.first() {
+                                let expected_fields: &[&str] = if names.is_empty() {
+                                    &[]
+                                } else {
+                                    &["request_header_names"]
+                                };
+                                assert_eq!(
+                                    matched.fields(),
+                                    expected_fields,
+                                    "{logsource} {source_field} {condition} {names:?}"
+                                );
+                            }
                         }
                     }
                     // Custom events still use the original null semantics when names are unknown.
-                    assert_eq!(
-                        !matcher.matches(&TestEvent::http(), &[]).unwrap().is_empty(),
-                        condition != "not selection"
-                    );
+                    let matched = matcher.matches(&TestEvent::http(), &[]).unwrap();
+                    assert_eq!(!matched.is_empty(), condition != "not selection");
+                    if let Some(matched) = matched.first() {
+                        let mut expected_fields = ["request_header_names", *target];
+                        expected_fields.sort_unstable();
+                        assert_eq!(matched.fields(), expected_fields);
+                    }
                 }
             }
         }

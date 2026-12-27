@@ -207,6 +207,16 @@
 //! stored value even when the header is absent. ET Open rules retain their
 //! existing buffer semantics.
 //!
+//! These header `null` tests become conditions on `request_header_names`.
+//! With a nonempty name list, a matching test or its negation contributes
+//! `request_header_names` to [`RuleMatch::fields`], rather than the header's
+//! value field. Several such tests share that one reported entry. With an
+//! empty name list, a matching positive `null` contributes both
+//! `request_header_names` and the original field; a matching negated `null`
+//! contributes neither. Other conditions can still report their own fields.
+//! [`Rule::fields`] includes `request_header_names` as a field read by these
+//! converted conditions.
+//!
 //! `data/sigma_hq_mapping.yaml`, embedded with `include_str!`, is the complete
 //! mapping data. Each list entry has `logsource`, `kind`, optional `os`,
 //! `fields` (explicit source-to-target names), optional `fields_with` (other
@@ -319,8 +329,9 @@
 //!   they are, as are the rules of Windows, Linux and network entries.
 //!
 //! The converter maps field names and `fieldref` targets, preserving values,
-//! modifiers and conditions, except for the `/private` paths above. Unmapped
-//! field conditions retain their original key and become `!never ''`; unknown
+//! modifiers and conditions, except for the header `null` tests and
+//! `/private` paths above. Unmapped field conditions retain their original
+//! key and become `!never ''`; unknown
 //! modifier names are checked before this replacement. Journald maps keyword
 //! lists to `fields.MESSAGE|contains: [values]`, and `sysmon_status` and
 //! `sysmon_error` map them to `event_title|contains: [values]`; other entries
