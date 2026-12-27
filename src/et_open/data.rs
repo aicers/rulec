@@ -79,7 +79,7 @@ pub(super) fn variable(name: &str, port: bool) -> Option<&'static str> {
 
 // Suricata 7.0.3 etc/reference.config. The first definition wins (secunia
 // occurs twice), as in its configuration loader. Archive copies are ignored.
-pub(super) fn reference(kind: &str) -> Option<&'static str> {
+pub(crate) fn reference(kind: &str) -> Option<&'static str> {
     Some(match kind {
         "bugtraq" | "bid" => "http://www.securityfocus.com/bid/",
         "cve" => "http://cve.mitre.org/cgi-bin/cvename.cgi?name=",
@@ -164,21 +164,21 @@ pub(super) fn pcre_buffer(flag: char) -> Option<&'static str> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Direction {
+pub(crate) enum Direction {
     Request,
     Response,
     Both,
     None,
 }
 
-pub(super) struct Buffer {
+pub(crate) struct Buffer {
     pub kind: &'static str,
     pub field: &'static str,
     pub direction: Direction,
     pub request_value_only: bool,
 }
 
-pub(super) fn lookup(name: &str, response: bool) -> Option<Buffer> {
+pub(crate) fn lookup(name: &str, response: bool) -> Option<Buffer> {
     use Direction::{Both, Request, Response};
     let (kind, field, direction) = match name {
         "http.method" => ("http", "method", Request),

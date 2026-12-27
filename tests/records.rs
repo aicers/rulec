@@ -234,7 +234,8 @@ fn order_keys_compare() {
 #[test]
 fn blocklist_drops_rules() {
     let builtin = Blocklist::builtin().unwrap();
-    assert_eq!(builtin.len(), 1);
+    assert_eq!(builtin.len(), 2);
+    assert!(builtin.contains(Source::SnortCommunity, "26576"));
     assert!(builtin.contains(Source::SigmaHq, "ede05abc-2c9e-4624-9944-9ff17fdc0bf5"));
     let list = Blocklist::parse("# test list\n\nsigma_hq b\net_open 2001\n").unwrap();
     assert_eq!(list.len(), 2);

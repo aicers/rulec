@@ -212,7 +212,7 @@ impl ConversionSummary {
         self.rules_by_kind = stats.rule_counts_for(self.source);
         for excluded in stats.excluded() {
             if excluded.source == self.source {
-                if self.source == Source::EtOpen {
+                if matches!(self.source, Source::EtOpen | Source::SnortCommunity) {
                     self.record_dropped(reason::UNSUPPORTED_REGEX, &excluded.source_rule_id);
                 } else {
                     self.record_kind_dropped(

@@ -11,8 +11,8 @@ use crate::{
     compile, content_digest, reason, unknown_fields,
 };
 
-mod conditions;
-mod data;
+pub(crate) mod conditions;
+pub(crate) mod data;
 pub(crate) mod parse;
 
 /// The most bytes a bundle may unpack to (256 MiB), counting the whole tar and

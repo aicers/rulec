@@ -6,3 +6,6 @@
 # set, has no counterpart field in `dns` records. Without it the rule
 # matches most ordinary queries for a name with a dot.
 sigma_hq ede05abc-2c9e-4624-9944-9ff17fdc0bf5
+
+# Matches ordinary installer downloads from WordPress uploads.
+snort_community 26576

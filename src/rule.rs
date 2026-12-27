@@ -253,7 +253,7 @@ impl Rule {
     /// otherwise the source id. ET Open always uses its SID.
     #[must_use]
     pub fn source_rule_key(&self) -> &str {
-        if self.source == Source::EtOpen {
+        if matches!(self.source, Source::EtOpen | Source::SnortCommunity) {
             self.source_rule_id()
         } else {
             self.source_rule_path()
