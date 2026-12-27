@@ -802,6 +802,20 @@ mod tests {
         );
     }
     #[test]
+    fn digest_tracks_rejected_rule_text_but_not_external_comments() {
+        let now = "2026-12-27T00:00:00Z".parse().unwrap();
+        let text = "rule rejected { condition: false }";
+        let original = read_yara_forge_version(&package(text), now).unwrap();
+        let repackaged =
+            read_yara_forge_version(&package(&format!("// outside\n{text}\n/* outside */")), now)
+                .unwrap();
+        let changed =
+            read_yara_forge_version(&package("rule rejected { condition: true }"), now).unwrap();
+        assert_eq!(original.content_digest, repackaged.content_digest);
+        assert_ne!(original.version, repackaged.version);
+        assert_ne!(original.content_digest, changed.content_digest);
+    }
+    #[test]
     fn selection_dependencies_private_and_scanning() {
         let text = format!(
             r#"import "console"
@@ -1312,6 +1326,34 @@ rule keep { meta: author="A" license_url="L" strings: $a="marker_103_synthetic" 
         assert_eq!(c.summary.dropped_count(reason::COMPILE_ERROR), 3);
         assert_eq!(c.summary.dropped_count(reason::UNSUPPORTED_RULE), 1);
         assert_eq!(c.summary.dropped_count(reason::NO_LICENSE), 1);
+    }
+    #[test]
+    fn local_bindings_do_not_hide_real_dependencies() {
+        let c = convert(
+            r#"
+import "console"
+rule rejected { condition: false }
+rule scoped { meta: author="A" license_url="L" strings: $a="marker_103_synthetic"
+    condition: $a and with rejected = 1: (rejected == 1) }
+rule looped { meta: author="A" license_url="L" strings: $a="marker_103_synthetic"
+    condition: $a and for any rejected in (1..2): (rejected == 1) }
+rule dependent { meta: author="A" license_url="L"
+    condition: with local = rejected: (local) }
+rule indexed { meta: author="A" license_url="L" strings: $a="marker_103_synthetic"
+    condition: @a[rejected] > 0 }
+"#,
+        );
+        assert_eq!(c.summary.dropped_count(reason::NO_LICENSE), 1);
+        assert_eq!(c.summary.dropped_count(reason::COMPILE_ERROR), 2);
+        assert_eq!(c.summary.accepted.get(&Model::YaraSignature), Some(&2));
+        let compiled = c.bundle.compile().unwrap();
+        let mut scanner = compiled.scanner().unwrap();
+        let hits = scanner
+            .scan(b"marker_103_synthetic", Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().any(|hit| hit.rule.id == "scoped"));
+        assert!(hits.iter().any(|hit| hit.rule.id == "looped"));
     }
     #[test]
     fn joined_authors_and_metadata_are_untruncated() {
