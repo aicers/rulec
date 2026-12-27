@@ -7,6 +7,7 @@ import hashlib
 import ipaddress
 import itertools
 import json
+import os
 from pathlib import Path
 import re
 import struct
@@ -532,7 +533,8 @@ def run(work, output, save, execute=subprocess.run, tool=Path("target/release/ex
         image = next((line for line in image.splitlines() if re.fullmatch(r"sha256:[0-9a-f]{64}", line)), "")
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
             raise ValueError("image identity")
-        base = ["docker", "run", "--rm", "--platform", "linux/amd64", "--network", "none", "--cap-drop=ALL", "-v", str(work.resolve()) + ":/work", image]
+        # Without DAC_OVERRIDE, container root cannot write runner-owned log dirs.
+        base = ["docker", "run", "--rm", "--platform", "linux/amd64", "--network", "none", "--cap-drop=ALL", "--user", f"{os.getuid()}:{os.getgid()}", "-v", str(work.resolve()) + ":/work", image]
         stage = "Snort version mismatch"
         version_text = checked([*base, "-V"])
         match = re.search(r"Version\s+([0-9.]+)", version_text)

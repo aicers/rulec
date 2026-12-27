@@ -356,6 +356,25 @@ class OrchestrationTests(unittest.TestCase):
                 for private in ["private fixture", "handwritten", "alert tcp", "signature=", "converted fixture"]:
                     self.assertNotIn(private, text)
 
+    def test_containers_use_runner_identity_with_no_network_or_capabilities(self):
+        with tempfile.TemporaryDirectory() as name:
+            work, output, provenance = self.fixture(Path(name))
+            engine = self.fake_engine(work, provenance)
+            replays = []
+            def execute(command, **kwargs):
+                if command[:2] == ["docker", "run"]:
+                    self.assertEqual(command[command.index("--user") + 1], "1001:1002")
+                    self.assertEqual(command[command.index("--network") + 1], "none")
+                    self.assertIn("--cap-drop=ALL", command)
+                    self.assertIn("--rm", command)
+                    if "-r" in command:
+                        replays.append(command)
+                return engine(command, **kwargs)
+            with mock.patch.object(snort.os, "getuid", return_value=1001), mock.patch.object(snort.os, "getgid", return_value=1002):
+                result = snort.run(work, output, run.save, execute)
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(len(replays), 2)
+
     def test_empty_alert_output_counts_untested_and_keeps_other_probes(self):
         with tempfile.TemporaryDirectory() as name:
             work, output, provenance = self.fixture(Path(name))

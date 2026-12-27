@@ -134,7 +134,9 @@ replaying locally on another architecture. The
 runtime packages by SHA-256. The build verifies every APK before installation.
 A missing pinned image/package or a different `snort -V` version fails; no other
 version or mirror is substituted. All replays use the immutable built image ID
-with `--network none` and `--cap-drop=ALL`. They cannot transmit generated traffic.
+with `--network none` and `--cap-drop=ALL`. They run as the invoking user's
+UID/GID so Snort can write runner-owned log directories without capabilities.
+They cannot transmit generated traffic.
 
 Only configuration overrides are written to the temporary directory. The GPLv2
 source and packaged default configuration stay inside the container. The tool
