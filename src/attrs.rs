@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Source {
+    /// YARA-Forge core (`yara_forge`).
+    YaraForge,
     /// ET Open (`et_open`).
     EtOpen,
     /// Snort Community (`snort_community`).
@@ -29,6 +31,7 @@ impl Source {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::YaraForge => "yara_forge",
             Self::EtOpen => "et_open",
             Self::SnortCommunity => "snort_community",
             Self::SigmaHq => "sigma_hq",
@@ -44,6 +47,8 @@ impl Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Model {
+    /// A byte-oriented YARA signature (`YaraSignature`).
+    YaraSignature,
     /// An ET Open signature (`EtSignature`).
     EtSignature,
     /// A Snort Community signature (`SnortSignature`).
@@ -61,6 +66,7 @@ impl Model {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::YaraSignature => "YaraSignature",
             Self::EtSignature => "EtSignature",
             Self::SnortSignature => "SnortSignature",
             Self::EtPolicySignature => "EtPolicySignature",
@@ -73,6 +79,7 @@ impl Model {
     #[must_use]
     pub fn pairs_with(self, source: Source) -> bool {
         match self {
+            Self::YaraSignature => source == Source::YaraForge,
             Self::SnortSignature => source == Source::SnortCommunity,
             Self::EtSignature | Self::EtPolicySignature => source == Source::EtOpen,
             Self::AgenticAttackSignature => source == Source::AgenticAttackDetections,
@@ -154,6 +161,7 @@ name_impls!(
     Source,
     "source",
     [
+        YaraForge,
         EtOpen,
         SnortCommunity,
         SigmaHq,
@@ -165,6 +173,7 @@ name_impls!(
     Model,
     "model",
     [
+        YaraSignature,
         EtSignature,
         EtPolicySignature,
         SnortSignature,
@@ -209,7 +218,12 @@ mod tests {
 
     #[test]
     fn names_round_trip() {
-        for s in [Source::EtOpen, Source::SigmaHq, Source::SigmaHqEmerging] {
+        for s in [
+            Source::YaraForge,
+            Source::EtOpen,
+            Source::SigmaHq,
+            Source::SigmaHqEmerging,
+        ] {
             assert_eq!(s.as_str().parse::<Source>().unwrap(), s);
             assert_eq!(
                 serde_json::to_string(&s).unwrap(),
@@ -217,6 +231,7 @@ mod tests {
             );
         }
         for m in [
+            Model::YaraSignature,
             Model::EtSignature,
             Model::EtPolicySignature,
             Model::SigmaSignature,
@@ -236,6 +251,9 @@ mod tests {
 
     #[test]
     fn pairs() {
+        assert!(Model::YaraSignature.pairs_with(Source::YaraForge));
+        assert!(!Model::SigmaSignature.pairs_with(Source::YaraForge));
+        assert!(!Model::YaraSignature.pairs_with(Source::EtOpen));
         assert!(Model::EtSignature.pairs_with(Source::EtOpen));
         assert!(Model::EtPolicySignature.pairs_with(Source::EtOpen));
         assert!(!Model::EtSignature.pairs_with(Source::SigmaHq));

@@ -7,9 +7,16 @@ license = "Apache-2.0"
 repository = "https://github.com/aicers/rulec"
 
 [features]
+yara = ["dep:yara-x", "dep:yara-x-parser", "dep:cpu-time", "serde/rc"]
 endpoint = ["dep:senta-protocol", "dep:regex"]
 
 [dependencies]
+# Compiles and scans byte-oriented YARA rules; pinned for bundle compatibility.
+yara-x = { version = "=1.25.0", optional = true }
+# Parses source spans and dependency expressions without rewriting rule text.
+yara-x-parser = { version = "=1.25.0", optional = true }
+# Measures per-thread CPU time for reproducible conversion screening.
+cpu-time = { version = "1", optional = true }
 # Endpoint pack types and the evaluator used to verify translated rules.
 senta-protocol = { git = "https://github.com/aicers/senta-protocol.git", tag = "0.10.0", features = ["rules"], optional = true }
 # Compiles translated PCRE patterns with the endpoint evaluator settings.
@@ -49,3 +56,7 @@ harness = false
 [[example]]
 name = "daily"
 test = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Applies Linux MDWE only inside an isolated test child process.
+libc = "0.2"

@@ -10,3 +10,6 @@ sigma_hq ede05abc-2c9e-4624-9944-9ff17fdc0bf5
 
 # Matches ordinary installer downloads from WordPress uploads.
 snort_community 26576
+
+yara_forge SIGNATURE_BASE_EXPL_CVE_2024_21413_Microsoft_Outlook_RCE_Feb24
+yara_forge SIGNATURE_BASE_EXPL_LOG_Cacti_Commandinjection_CVE_2022_46169_Dec22_1

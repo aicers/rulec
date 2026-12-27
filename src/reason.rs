@@ -71,3 +71,16 @@ pub const LIMIT_EXCEEDED: &str = "limit_exceeded";
 pub const NOT_SELECTED: &str = "not_selected";
 /// The rule does not select HTTP service.
 pub const OTHER_SERVICE: &str = "other_service";
+
+/// The rule lacks usable author or license metadata.
+pub const NO_LICENSE: &str = "no_license";
+/// The rule uses an unsupported construct or duplicates a name.
+pub const UNSUPPORTED_RULE: &str = "unsupported_rule";
+/// The rule uses a module outside the supported set.
+pub const UNSUPPORTED_MODULE: &str = "unsupported_module";
+/// The rule fails compilation or refers to a rejected rule.
+pub const COMPILE_ERROR: &str = "compile_error";
+/// The rule exceeds the calibrated CPU budget.
+pub const TOO_SLOW: &str = "too_slow";
+/// The rule matches a benign script fixture.
+pub const TOO_BROAD: &str = "too_broad";

@@ -187,3 +187,46 @@ terms or conditions.
 
 Enable `endpoint` to translate converted SigmaHQ rules into senta-protocol
 endpoint rules and rejection summaries. See [the endpoint target](docs/endpoint.md).
+
+## YARA-Forge
+
+The optional `yara` feature converts caller-supplied YARA-Forge **core** zip
+bundles, selects licensed rules with ordered exclusions and CPU/broadness
+screening, and stores original YARA source in `YaraBundle`. Shared compiled
+YARA-X programs provide independent scanners for byte bodies, returning
+metadata and string offsets and lengths. Private dependencies remain in the
+bundle but never appear as detections. See the [YARA guide](docs/yara.md) for
+selection reasons and order, resource limits, metadata, and bundle APIs.
+
+YARA-X is pinned to 1.25.0. Version changes require a new `rulec::VERSION` and
+reconversion. Scans cap each pattern at 1,000 matches, so `#a > 1000` cannot
+become true. Timeouts round up to seconds and can stop up to one second
+early; scanners remain reusable afterward. Runtime initialization failures
+are returned as errors, and console output is discarded.
+
+A core zip has exactly one `.yar` file. The first comment supplies its core
+package name and creation date; version text combines that date with the
+first 12 hexadecimal digits of the zip SHA-256. The content digest includes
+every rule's name and text, including rejected rules, independently of
+outside comments and dates.
+
+Selection takes the first applicable reason in this order:
+`limit_exceeded`, `blocklist`, `no_license`, `unsupported_rule`,
+`unsupported_module`, `compile_error`, `too_slow`, then `too_broad`.
+References to rejected rules propagate `compile_error` transitively, even
+when CPU or broadness screening rejected the dependency. Includes are never
+followed, and unused imports do not reject unrelated rules.
+
+CPU screening scans 128 KiB bodies built from up to 256 pattern prefixes,
+including wide and fullword handling. It measures thread CPU time against a
+multiple of the median of five baseline scans on the same thread. Two
+consecutive overruns reject a rule; each body also has a two-second timeout.
+Broadness screening rejects public rules matching any of three original
+benign PowerShell, VBScript, or JScript fixtures.
+
+`YaraBundle` keeps complete source and metadata, with a distinct magic and
+the same versioned gzip JSON format as `RuleBundle`. The two reject each
+other's bytes, and a different crate version requires reconversion. Matching
+returns every public rule's metadata and each matching public string's name,
+first offset, and length, without returning matched bytes or source-bearing
+compiler diagnostics.
