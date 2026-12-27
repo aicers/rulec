@@ -44,9 +44,11 @@
 //! by the caller, and a [`Blocklist`]. It performs no network access and
 //! returns a [`Conversion`]: catalog-checked, compiled rules and a summary.
 //! [`read_et_open_version`] reads the same source version without converting
-//! or compiling. Both APIs validate gzip/tar first, then require included
-//! rule files, then readable `metadata: updated_at YYYY_MM_DD` on an active
-//! rule. The latest such date supplies the order key, even when that rule
+//! or compiling. Both APIs unpack the archive first, up to 256 MiB for the
+//! whole tar. A larger one is [`EtOpenError::TooLarge`], and one damaged before
+//! that limit is [`EtOpenError::NotATarGz`]. Then they validate the tar, require
+//! included rule files, and then readable `metadata: updated_at YYYY_MM_DD` on
+//! an active rule. The latest such date supplies the order key, even when that rule
 //! cannot be converted. A supplied number is the display version; without
 //! one it is `upd-YYYY-MM-DD-<first 12 lowercase hex SHA-256 of the archive>`.
 //! The content digest covers included files' paths relative to `rules/`
