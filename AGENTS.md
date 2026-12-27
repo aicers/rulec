@@ -694,6 +694,36 @@ Where the crate handles key material or secrets:
 - Issue titles: Korean.
 - GitHub issue and pull request bodies, and comments on them: Korean.
 
+## TLS key exchange settings
+
+The library has no network clients. Daily workflow connections use the
+external tools below with public trust roots. These are remaining
+exceptions: Python's `urllib.request` has no supported API for setting
+TLS 1.3 supported groups, and the Docker and packaged `wget` commands
+expose no key-exchange group setting. They retain their TLS library
+defaults; no connection has a hybrid-only acceptance verdict. Certificate
+verification must not be disabled.
+
+- `.github/daily/run.py` owns Python downloads and GitHub API calls.
+  Peers are `rules.emergingthreats.net`, `api.github.com`, `github.com`
+  and its release/archive redirect hosts, and `raw.githubusercontent.com`.
+  Download and baseline failures appear in the daily source reports and
+  summary; issue API failures fail the issue job.
+- Snort Community uses that same downloader toward `www.snort.org` and
+  its signed redirect host, observed as `snort-org-site.s3.amazonaws.com`
+  on 2026-12-28. This observation records routing, not hybrid acceptance.
+  Only a fixed failure category crosses into public source reports and
+  the run summary. It distinguishes TLS handshake, certificate and TCP
+  failures without retaining signed URLs or exception text. Identified
+  handshake refusals are not retried.
+- `.github/daily/snort.py` invokes Docker to obtain the pinned Alpine
+  image from Docker Hub, including registry authentication and content
+  redirects. `.github/daily/snort.Dockerfile` obtains locked APKs from
+  `dl-cdn.alpinelinux.org` using the pinned image's `wget`. Neither tool
+  exposes supported-group selection. Image/package acquisition failures
+  appear as the private-build failure stage in `snort-differential.json`
+  and the run summary. Raw build diagnostics remain private.
+
 ## Validation
 
 - `Markdown` runs `markdownlint-cli2` with no glob of its own, so the

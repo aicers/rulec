@@ -87,11 +87,16 @@ PSL/special-use policy.
 
 ## Daily source checks
 
-The independent [daily workflow](docs/daily.md) audits the latest four
-source conversions and compares ET Open against Suricata 7.0.3 on public
-captures and a fixed synthetic probe. HTTP response coverage still relies
-on that probe, a documented deviation from the requirement for existing
-public captures. The documentation covers field provenance, coverage,
+The independent [daily workflow](docs/daily.md) audits the latest five
+source conversions, compares ET Open against Suricata 7.0.3 on public
+captures and a fixed synthetic probe, and compares Snort Community against
+a hash-pinned Alpine Snort 3 on offline HTTP probes built from accepted rules.
+A Snort accepted-count decrease above 20% fails against the nearest scheduled
+successful conversion, even when that workflow failed for another reason.
+Snort results publish only identifiers, counts, classifications, reasons and
+versions. The two comparisons share the daily issue quota. HTTP response
+coverage still relies on that probe, a documented deviation from the requirement
+for existing public captures. The documentation covers field provenance, coverage,
 artifacts, failure handling, issue filing and local replay.
 
 ## Building

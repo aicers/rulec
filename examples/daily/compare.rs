@@ -520,11 +520,13 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
             return Ok(());
         }
     }
-    let reports: Vec<Report> = read(&output.join("conversion.json"))?;
-    let et = reports
-        .iter()
-        .find(|report| report.source == "et_open")
-        .ok_or("missing ET report")?;
+    let reports: Vec<Value> = read(&output.join("conversion.json"))?;
+    let et: Report = serde_json::from_value(
+        reports
+            .into_iter()
+            .find(|report| report["source"] == "et_open")
+            .ok_or("missing ET report")?,
+    )?;
     if let Some(error) = &et.error {
         return write(
             &output.join("differential.json"),

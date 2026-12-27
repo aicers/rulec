@@ -1,0 +1,522 @@
+"""Handwritten inputs only; no network, Docker or Snort required."""
+import contextlib
+from copy import deepcopy
+import gzip
+import io
+import json
+from pathlib import Path
+import struct
+import socket
+import ssl
+import tarfile
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+import zipfile
+
+import run
+import snort
+from test_run import FakeGithub, report, rule
+
+
+def source(sid=1, rev=1, options='http_uri; content:"/handwritten";', head='alert tcp $EXTERNAL_NET any -> $HOME_NET 80', flow='to_server'):
+    return f'{head} (msg:"private fixture message"; flow:established,{flow}; {options} metadata:policy balanced-ips drop; service:http; sid:{sid}; rev:{rev};)'
+
+
+def snort_rule(sid=1, rev=1, candidate=True):
+    return {"source": "snort_community", "sid": str(sid), "rev": rev, "candidate": candidate, "classification": ["snort_only"], "pairs": [{"sid": "2", "classification": "snort_only", "marks": []}], "msg": "DO NOT PUBLISH", "record": "DO NOT PUBLISH"}
+
+
+def archive_report(output, count, version="v1", error=None):
+    result = report("snort_community", error)
+    result["summary"]["accepted"] = {"SnortSignature": count}
+    result["summary"]["source_version"] = {"version": version}
+    return result
+
+
+class ReductionTests(unittest.TestCase):
+    def test_exact_twenty_larger_and_sustained_drop(self):
+        old = archive_report(None, 100, "old")
+        twenty = archive_report(None, 80, "twenty")
+        lower = archive_report(None, 79, "lower")
+        self.assertFalse(run.snort_reduction(twenty, old)["failed"])
+        result = run.snort_reduction(lower, old)
+        self.assertTrue(result["failed"])
+        self.assertEqual((result["before"], result["after"]), (100, 79))
+        self.assertEqual(result["before_version"], {"version": "old"})
+        self.assertEqual(result["after_version"], {"version": "lower"})
+        self.assertFalse(run.snort_reduction(lower, lower)["failed"])
+
+    def test_missing_failed_or_unreadable_baseline(self):
+        for baseline, error in [(None, None), (archive_report(None, 100, error="failed"), "unavailable"), ({"bad": 1}, None), (archive_report(None, 100), "cannot read")]:
+            current = archive_report(None, 1)
+            result = run.snort_reduction(current, baseline, error)
+            self.assertTrue(result["comparison_unavailable"])
+            self.assertFalse(result["failed"])
+
+    def test_baseline_ignores_overall_failure_but_skips_failed_source(self):
+        reports = {9: archive_report(None, 80, "lower"), 8: archive_report(None, 100, error="conversion"), 7: archive_report(None, 100, "old")}
+        seen = []
+        class Api:
+            token = "fake-token"
+            def request(self, path):
+                seen.append(path)
+                if "/artifacts" in path:
+                    number = int(path.split("/")[3])
+                    return {"artifacts": [{"name": run.ARTIFACT, "expired": False, "archive_download_url": str(number)}]}
+                return {"workflow_runs": [{"id": i, "head_branch": "main", "conclusion": "failure"} for i in (10, 9, 8, 7)]}
+        def fetch(url, token):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as z:
+                z.writestr("conversion.json", json.dumps([reports[int(url)]]))
+            return buffer.getvalue()
+        old = run.snort_baseline(Api(), "main", fetch, current_id="9")
+        self.assertEqual(old["summary"]["source_version"]["version"], "old")
+        self.assertFalse(run.snort_reduction(reports[9], old)["failed"])  # exactly 20%
+        lower = deepcopy(reports[9]); lower["summary"]["accepted"]["SnortSignature"] = 79
+        self.assertTrue(run.snort_reduction(lower, old)["failed"])
+        # The following failed run's successful conversion becomes tomorrow's baseline.
+        self.assertEqual(run.snort_baseline(Api(), "main", fetch, current_id="10"), reports[9])
+        self.assertIn("status=completed", seen[0])
+        self.assertNotIn("status=success", seen[0])
+
+    def test_missing_artifact_does_not_silently_use_older_result(self):
+        class Api:
+            def request(self, path):
+                return {"artifacts": []} if "/artifacts" in path else {"workflow_runs": [{"id": 8, "head_branch": "main"}]}
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            run.snort_baseline(Api(), "main", current_id="9")
+
+    def test_baseline_searches_later_pages_for_successful_source(self):
+        pages = []
+        class Api:
+            token = "fake-token"
+            def request(self, path):
+                if "/artifacts" in path:
+                    number = path.split("/")[3]
+                    return {"artifacts": [{"name": run.ARTIFACT, "expired": False, "archive_download_url": number}]}
+                page = int(path.split("page=")[-1].split("&")[0])
+                pages.append(page)
+                ids = range(200, 100, -1) if page == 1 else [100]
+                return {"workflow_runs": [{"id": n, "head_branch": "main", "conclusion": "failure"} for n in ids]}
+        def fetch(url, token):
+            buffer = io.BytesIO()
+            item = archive_report(None, 42, error=None if url == "100" else "conversion failed")
+            with zipfile.ZipFile(buffer, "w") as archive:
+                archive.writestr("conversion.json", json.dumps([item]))
+            return buffer.getvalue()
+        result = run.snort_baseline(Api(), "main", fetch, current_id="201")
+        self.assertEqual(sum(result["summary"]["accepted"].values()), 42)
+        self.assertEqual(pages, [1, 2])
+
+
+class ProbeTests(unittest.TestCase):
+    def test_request_request_body_response_and_negation(self):
+        for opts, flow, head, expected, body in [
+            ('http_uri; content:"/handwritten"; content:!"absent";', 'to_server', 'alert tcp $EXTERNAL_NET any -> $HOME_NET 80', b'/handwritten', b''),
+            ('http_client_body; content:"body-fixture";', 'to_server', 'alert tcp $EXTERNAL_NET any -> $HTTP_SERVERS 80', b'body-fixture', b'body-fixture'),
+            ('file_data; content:"response-fixture";', 'to_client', 'alert tcp $HOME_NET 80 -> $EXTERNAL_NET any', b'response-fixture', b'response-fixture'),
+        ]:
+            with self.subTest(opts=opts):
+                probe = snort.synthesize(source(options=opts, flow=flow, head=head))
+                data = snort.record(probe)
+                self.assertEqual(bytes(data["body"]), body)
+                self.assertTrue(snort.address_matches("$EXTERNAL_NET", data["orig_addr"]))
+                self.assertTrue(snort.address_matches("$HOME_NET", data["resp_addr"]))
+                wire = self.wire(snort.pcap(probe))
+                self.assertIn(expected, b"".join(wire))
+                self.assertIn(probe["request"], b"".join(wire))
+                self.assertIn(probe["response"], b"".join(wire))
+                self.assertNotIn(b"absent", b"".join(wire))
+
+    @staticmethod
+    def wire(pcap):
+        result, offset = [], 24
+        while offset < len(pcap):
+            _, _, size, original = struct.unpack_from("<IIII", pcap, offset)
+            assert size == original
+            frame = pcap[offset + 16:offset + 16 + size]
+            # Ethernet (14), fixed IP (20), fixed TCP (20).
+            result.append(frame[54:])
+            offset += 16 + size
+        return result
+
+    def test_long_body_complete_segments_and_header_fields(self):
+        probe = snort.synthesize(source(options='http_header:field user-agent; content:"fixture-agent"; http_client_body; content:"body";'))
+        probe["request_body"] = b"payload" * 3000
+        probe["request"] = b"POST / HTTP/1.1\r\nContent-Length: 21000\r\n\r\n" + probe["request_body"]
+        data = snort.record(probe)
+        self.assertEqual(len(data["body"]), 21000)
+        self.assertEqual(data["user_agent"], "fixture-agent")
+        self.assertIn(probe["request"], b"".join(self.wire(snort.pcap(probe))))
+
+    def test_regex_position_and_header_witnesses(self):
+        probe = snort.synthesize(source(options='http_uri; content:"path"; pcre:"/^path[0-9]{2}/";'))
+        self.assertEqual(probe["uri"], b"/path00")
+        probe = snort.synthesize(source(options='http_header; content:"X-Unknown|3a 20|value";'))
+        self.assertIn((b"X-Unknown", b"value"), probe["headers"])
+
+    def test_marks_are_possible_alignments_not_presence_heuristics(self):
+        probe = snort.synthesize(source(options='http_uri; content:"/a+b"; http_client_body; content:"%41";'))
+        data = snort.record(probe)
+        variants = snort.variants(probe, data)
+        combined = next(v for v in variants if v["marks"] == ["percent_encoding", "uri_plus"])
+        self.assertEqual(bytes(combined["fields"]["body.request"]), b"%41")
+        self.assertEqual(bytes(combined["fields"]["__uri_plus"]), b"/a b")
+        self.assertNotIn("multipart_file", {m for v in variants for m in v["marks"]})
+
+
+class ComparisonTests(unittest.TestCase):
+    def test_all_pairs_cross_hits_untested_and_mixed_marks(self):
+        rules = [{"sid": str(s), "rev": 1} for s in (1, 2, 3, 4)]
+        probes = {
+            "1": {"hits": ["1", "2"], "variants": [{"marks": ["uri_plus"], "hits": ["1"]}]},
+            "2": {"hits": ["1"], "variants": []},
+            "3": {"hits": [], "variants": []},
+        }
+        alerts = {"1": {"1"}, "2": {"2"}, "3": set()}
+        result = snort.classify(rules, probes, alerts, ["4"], set())
+        self.assertEqual(result["counts"], {"equal": 1, "snort_only": 1, "rulec_only": 2})
+        self.assertEqual(result["untested"], ["3", "4"])
+        self.assertEqual(result["own_hits"], 2)
+        self.assertEqual(result["errors"], [])
+        two = result["rules"][1]
+        self.assertTrue(two["candidate"])  # marked and unmarked pairs of same rule
+        self.assertEqual(two["pairs"][0]["marks"], ["uri_plus"])
+        self.assertEqual(two["pairs"][1]["marks"], [])
+        self.assertTrue(result["rules"][0]["candidate"])
+
+    def test_each_mark_combined_marks_and_unrelated_shapes(self):
+        for marks in [[m] for m in snort.MARKS] + [["percent_encoding", "multipart_file"]]:
+            for explained in (True, False):
+                with self.subTest(marks=marks, explained=explained):
+                    probes = {"1": {"hits": [], "variants": [{"marks": marks, "hits": ["1"] if explained else []}]}}
+                    result = snort.classify([{"sid": "1", "rev": 1}], probes, {"1": {"1"}}, [], set())
+                    pair = result["rules"][0]["pairs"][0]
+                    self.assertEqual(pair["marks"], marks if explained else [])
+                    self.assertEqual(result["candidate_count"], 0 if explained else 1)
+
+    def test_detection_filter_only_marks_rulec_only(self):
+        probes = {"1": {"hits": ["1"], "variants": []}}
+        result = snort.classify([{"sid": "1", "rev": 1}], probes, {"1": set()}, [], {"1"})
+        self.assertEqual(result["rules"][0]["pairs"][0]["marks"], ["detection_filter"])
+        self.assertEqual(result["candidate_count"], 0)
+        probes["1"]["hits"] = []
+        result = snort.classify([{"sid": "1", "rev": 1}], probes, {"1": {"1"}}, [], {"1"})
+        self.assertTrue(result["rules"][0]["candidate"])
+
+    def test_coverage_denominator_includes_generation_failures(self):
+        rules = [{"sid": str(s), "rev": 1} for s in range(10)]
+        result = snort.classify(rules, {"0": {"hits": ["0"], "variants": []}}, {"0": {"0"}}, [str(s) for s in range(1, 10)], set())
+        self.assertEqual(result["accepted_count"], 10)
+        self.assertEqual(result["own_hits"], 1)
+        self.assertTrue(result["errors"])
+
+
+class IssueTests(unittest.TestCase):
+    def test_source_sid_rev_dedup_and_combined_cap(self):
+        et, community = rule(1), snort_rule(1)
+        existing = [{"body": run.marker(et), "state": "closed"}, {"body": run.marker(community), "state": "open"}]
+        planned, _ = run.issue_plan([et, community, snort_rule(1, 2), rule(1, 2)], existing)
+        self.assertEqual(len(planned), 2)
+        planned, deferred = run.issue_plan([rule(n) for n in range(15)] + [snort_rule(n) for n in range(15)], [])
+        self.assertEqual((len(planned), len(deferred)), (20, 10))
+        self.assertIn("source=snort_community;", run.marker(community))
+        self.assertEqual(run.marker(et), '<!-- rulec-differential:sid=1;rev=1 -->')
+
+    def test_publish_is_fake_preview_and_scheduled_with_private_fields_removed(self):
+        with tempfile.TemporaryDirectory() as name:
+            output = Path(name)
+            run.save(output / "differential.json", {"rules": [rule(n) for n in range(19)]})
+            run.save(output / "snort-differential.json", {"rules": [snort_rule(n) for n in range(3)]})
+            api = FakeGithub()
+            context = {"run_url": "https://example.test/run", "source_version": "ET version", "rulec_version": "0.1", "snort_source_version": "snort version"}
+            result = run.publish(output, api, "preview", "main", "main", context)
+            self.assertEqual(len(result["planned"]), 20)
+            self.assertEqual(len(result["deferred"]), 2)
+            self.assertEqual(api.writes, [])
+            text = (output / "issues.json").read_text()
+            self.assertNotIn("DO NOT PUBLISH", text)
+            self.assertIn("snort version", text)
+            result = run.publish(output, api, "schedule", "main", "main", context)
+            self.assertEqual(len(api.writes), 20)
+            retry = run.publish(output, api, "schedule", "main", "main", context)
+            self.assertEqual(retry["already_created_this_run"], 20)
+            self.assertEqual(len(retry["created"]), 0)
+            self.assertEqual(len(retry["deferred"]), 2)
+
+
+class OrchestrationTests(unittest.TestCase):
+    def test_download_failure_categories_never_publish_exception_text(self):
+        cases = [
+            (ssl.SSLCertVerificationError("PRIVATE signed URL"), "certificate"),
+            (ssl.SSLError("PRIVATE handshake_failure"), "tls"),
+            (ssl.SSLEOFError("PRIVATE signed URL"), "tls"),
+            (socket.gaierror("PRIVATE signed URL"), "tcp"),
+            (ConnectionRefusedError("PRIVATE signed URL"), "tcp"),
+            (TimeoutError("PRIVATE signed URL"), "tcp"),
+            (OSError("PRIVATE opaque socket failure"), "tls"),
+            (run.urllib.error.HTTPError("https://signed.invalid/?PRIVATE", 503, "PRIVATE", {}, None), None),
+        ]
+        for cause, kind in cases:
+            for wrapped in (False, True):
+                if isinstance(cause, run.urllib.error.HTTPError) and wrapped:
+                    continue
+                error = run.urllib.error.URLError(cause) if wrapped else cause
+                with self.subTest(kind=kind, wrapped=wrapped), tempfile.TemporaryDirectory() as name:
+                    def fetch(url):
+                        raise error
+                    result = run.download_sources(Path(name), fetch)[-1]
+                    self.assertEqual(result["snort_download_failure"], kind)
+                    self.assertEqual(result["error"], run.SNORT_DOWNLOAD_FAILURES.get(kind, "Snort Community download failed"))
+                    self.assertNotIn("PRIVATE", json.dumps(result))
+
+    def test_identified_tls_refusals_do_not_retry_but_tcp_timeouts_do(self):
+        url = "https://www.snort.org/downloads/community/snort3-community-rules.tar.gz"
+        opaque = ConnectionResetError("PRIVATE")
+        opaque.__cause__ = ssl.SSLEOFError("PRIVATE")
+        for cause in (ssl.SSLEOFError("PRIVATE"), ssl.SSLError("handshake_failure PRIVATE"), opaque):
+            with mock.patch.object(run, "fetch_once", side_effect=run.urllib.error.URLError(cause)) as get, mock.patch.object(run.time, "sleep") as wait:
+                with self.assertRaises(run.urllib.error.URLError):
+                    run.fetch(url)
+                self.assertEqual(get.call_count, 1)
+                wait.assert_not_called()
+        with mock.patch.object(run, "fetch_once", side_effect=[run.urllib.error.URLError(TimeoutError("PRIVATE")), b"ok"]) as get, mock.patch.object(run.time, "sleep"), contextlib.redirect_stdout(io.StringIO()) as console:
+            self.assertEqual(run.fetch(url), b"ok")
+            self.assertEqual(get.call_count, 2)
+            self.assertNotIn("PRIVATE", console.getvalue())
+
+    def fixture(self, root, count=2):
+        work, output = root / "work", root / "output"
+        work.mkdir(); output.mkdir()
+        data = b"\n".join(source(sid=n).encode() for n in range(1, count + 1))
+        with tarfile.open(work / "snort.tar.gz", "w:gz") as tar:
+            member = tarfile.TarInfo(snort.RULE_PATH); member.size = len(data)
+            tar.addfile(member, io.BytesIO(data))
+        (work / "snort.bundle").write_bytes(b"private converted fixture")
+        rules = [{"sid": str(n), "rev": 1} for n in range(1, count + 1)]
+        provenance = {"archive": snort.digest(work / "snort.tar.gz"), "bundle": snort.digest(work / "snort.bundle"), "home_net": snort.HOME_NET, "external_net": snort.EXTERNAL_NET, "rules": rules}
+        run.save(work / "snort-provenance.json", provenance)
+        conversion = archive_report(None, count)
+        conversion["accepted_ids"] = [r["sid"] for r in rules]
+        conversion["input_count"] = count
+        run.save(output / "conversion.json", [conversion])
+        return work, output, provenance
+
+    def fake_engine(self, work, provenance, fault=None):
+        def execute(command, **kwargs):
+            # Every error includes private text to prove diagnostics cannot leak.
+            result = SimpleNamespace(returncode=0, stdout="", stderr="")
+            if "build" in command:
+                if fault == "package":
+                    raise OSError(source() + "?signature=DO_NOT_PUBLISH")
+                result.stdout = "sha256:" + "a" * 64
+            elif "-V" in command:
+                result.stdout = "Version " + ("3.0.0.0" if fault == "version" else snort.VERSION)
+            elif "-T" in command:
+                result.stdout = "total rules loaded: " + ("1" if fault == "load" else str(len(provenance["rules"])))
+                if fault == "reject":
+                    result.returncode, result.stderr = 1, source()
+            elif "-r" in command:
+                if fault == "crash":
+                    result.returncode, result.stderr = -11, source()
+                elif fault != "missing":
+                    sid = Path(command[command.index("-r") + 1]).stem
+                    path = work / ("snort-" + sid) / "alert_json.txt"
+                    run.save(path, {"sid": int(sid), "rev": 1})
+                    # The real alert file contains one JSON object per line.
+                    path.write_text(json.dumps({"sid": int(sid), "rev": 1}) + "\n")
+            elif "snort-match" in command:
+                data = {**provenance, "probes": {r["sid"]: {"hits": [r["sid"]], "variants": []} for r in provenance["rules"] if r["sid"] in run.load(work / "snort-records.json")["probes"]}}
+                if fault in ("bundle", "home_net", "external_net", "rules"):
+                    data[fault] = "different"
+                if fault == "archive_changed":
+                    (work / "snort.tar.gz").write_bytes(b"changed private archive")
+                if fault == "reference_rules_changed":
+                    (work / "snort.rules").write_text(source(sid=99))
+                run.save(work / "snort-rulec.json", data)
+            else:
+                self.fail("unexpected process boundary")
+            return result
+        return execute
+
+    def test_every_failure_keeps_static_reason_and_other_results(self):
+        for fault in [None, "package", "version", "load", "reject", "crash", "missing", "bundle", "home_net", "external_net", "rules", "archive_changed", "reference_rules_changed"]:
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as name:
+                work, output, provenance = self.fixture(Path(name))
+                et = {"status": "completed", "counts": {"equal": 4}, "errors": []}
+                run.save(output / "differential.json", et)
+                with contextlib.redirect_stdout(io.StringIO()) as console:
+                    result = snort.run(work, output, run.save, self.fake_engine(work, provenance, fault))
+                self.assertEqual(run.load(output / "differential.json"), et)
+                self.assertEqual(result["status"], "failed" if fault else "completed")
+                run.finish(output)
+                text = console.getvalue() + "".join(p.read_text() for p in output.iterdir())
+                for private in ["private fixture", "handwritten", "alert tcp", "signature=", "converted fixture"]:
+                    self.assertNotIn(private, text)
+
+    def test_empty_alert_output_counts_untested_and_keeps_other_probes(self):
+        with tempfile.TemporaryDirectory() as name:
+            work, output, provenance = self.fixture(Path(name))
+            engine = self.fake_engine(work, provenance)
+            def execute(command, **kwargs):
+                result = engine(command, **kwargs)
+                if "-r" in command and command[command.index("-r") + 1] == "/work/2.pcap":
+                    (work / "snort-2" / "alert_json.txt").write_text("")
+                elif "snort-match" in command:
+                    data = run.load(work / "snort-rulec.json")
+                    data["probes"]["2"]["hits"] = []
+                    run.save(work / "snort-rulec.json", data)
+                return result
+            result = snort.run(work, output, run.save, execute)
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["untested"], ["2"])
+            self.assertEqual(result["counts"], {"equal": 1, "snort_only": 0, "rulec_only": 0})
+            self.assertEqual(result["errors"], [])
+
+    def test_source_failure_skips_without_any_engine(self):
+        with tempfile.TemporaryDirectory() as name:
+            work, output, _ = self.fixture(Path(name))
+            conversion = run.load(output / "conversion.json"); conversion[0]["error"] = "conversion failed"
+            run.save(output / "conversion.json", conversion)
+            result = snort.run(work, output, run.save, lambda *a, **k: self.fail("no process when conversion fails"))
+            self.assertEqual(result["status"], "skipped")
+            self.assertIn("conversion failed", result["reason"])
+
+    def test_raw_cookie_does_not_hide_percent_difference_in_request_body(self):
+        with tempfile.TemporaryDirectory() as name:
+            work, output, provenance = self.fixture(Path(name), count=2)
+            # The raw cookie is identical in both engines. Only the normalized
+            # body differs, so its percent alignment must remain available.
+            original = "\n".join(source(sid=sid, options=f'http_raw_cookie; content:"fixture-cookie"; http_client_body; content:"{body}";') for sid, body in [(1, "A"), (2, "%41")]).encode()
+            with tarfile.open(work / "snort.tar.gz", "w:gz") as tar:
+                member = tarfile.TarInfo(snort.RULE_PATH)
+                member.size = len(original)
+                tar.addfile(member, io.BytesIO(original))
+            provenance["archive"] = snort.digest(work / "snort.tar.gz")
+            run.save(work / "snort-provenance.json", provenance)
+            conversion = run.load(output / "conversion.json")[0]
+            _, _, filters, allowed_marks = snort.prepare(work, conversion, run.save)
+
+            inputs = run.load(work / "snort-records.json")
+            self.assertEqual(inputs["raw_cookie_rules"], ["1", "2"])
+            records = inputs["probes"]
+            data = records["2"]["record"]
+            aligned = next(v for v in records["2"]["variants"] if v["marks"] == ["percent_encoding"])
+            self.assertEqual(bytes(data["body"]), b"%41")
+            self.assertEqual(bytes(aligned["fields"]["body.request"]), b"%41")
+            self.assertEqual(bytes(aligned["fields"]["cookie"]), data["cookie"].encode())
+            probes = {"1": {"hits": ["1"], "variants": []}, "2": {"hits": ["2"], "variants": [{"marks": aligned["marks"], "hits": ["1"]}]}}
+            result = snort.classify(provenance["rules"], probes, {"1": {"1"}, "2": {"1"}}, [], filters, allowed_marks)
+            pair = next(p for p in result["rules"][0]["pairs"] if p["sid"] == "2")
+            self.assertEqual(pair["marks"], ["percent_encoding"])
+            self.assertFalse(result["rules"][0]["candidate"])
+
+    def test_et_failure_preserves_successful_snort_and_snort_failure_preserves_et(self):
+        for et_error, snort_error in [(True, False), (False, True)]:
+            with tempfile.TemporaryDirectory() as name:
+                work, output, provenance = self.fixture(Path(name))
+                run.save(output / "differential.json", {"status": "failed" if et_error else "completed", "errors": ["ET failed"] if et_error else [], "counts": {"equal": 10}})
+                snort.run(work, output, run.save, self.fake_engine(work, provenance, "crash" if snort_error else None))
+                self.assertTrue(run.finish(output))
+                self.assertIn("Snort Community", (output / "summary.md").read_text())
+                self.assertEqual(run.load(output / "snort-differential.json")["status"], "failed" if snort_error else "completed")
+
+    def test_unsigned_download_clock_and_retry_redaction(self):
+        calls = []
+        def fetch(url):
+            calls.append(url)
+            if "www.snort.org" in url:
+                return b"bundle bytes"
+            raise ValueError("other source")
+        with tempfile.TemporaryDirectory() as name:
+            items = run.download_sources(Path(name), fetch)
+            community = items[-1]
+            self.assertIsNone(community["error"])
+            self.assertIsNotNone(community["now"])
+            self.assertEqual(community["path"], "snort.tar.gz")
+        with mock.patch.object(run, "fetch_once", side_effect=[run.urllib.error.URLError("https://signed.invalid/?signature=PRIVATE"), b"ok"]), contextlib.redirect_stdout(io.StringIO()) as console:
+            # This lasting failure is never retried and never logged.
+            with self.assertRaises(run.urllib.error.URLError):
+                run.fetch("https://www.snort.org/downloads/community/snort3-community-rules.tar.gz")
+            self.assertNotIn("PRIVATE", console.getvalue())
+
+    def test_generation_failure_still_loads_full_rule_set(self):
+        with tempfile.TemporaryDirectory() as name:
+            work, output, provenance = self.fixture(Path(name))
+            with mock.patch.object(snort, "synthesize", side_effect=ValueError("private source text")):
+                result = snort.run(work, output, run.save, self.fake_engine(work, provenance))
+            self.assertEqual(result["accepted_count"], 2)
+            self.assertEqual(result["generated_count"], 0)
+            self.assertEqual(result["generation_failed"], ["1", "2"])
+            self.assertEqual(result["untested_count"], 2)
+            self.assertTrue(result["errors"])
+            self.assertEqual(len((work / "snort.rules").read_text().splitlines()), 2)
+
+
+class AlignmentTests(unittest.TestCase):
+    def test_percent_body_alignment_defers_decoding_to_the_event_projection(self):
+        probe = snort.synthesize(source(options='http_client_body; content:"3|0d 0a|%41|0d 0a|0|0d 0a 0d 0a|";'))
+        data = snort.record(probe)
+        aligned = next(v for v in snort.variants(probe, data) if v["marks"] == ["percent_encoding"])
+        self.assertEqual(bytes(aligned["fields"]["body.request"]), b"3\r\n%41\r\n0\r\n\r\n")
+        probe["method"] = b"PUT"
+        data = snort.record(probe)
+        aligned = next(v for v in snort.variants(probe, data) if set(v["marks"]) == {"percent_encoding", "missing_record_body"})
+        self.assertEqual(bytes(aligned["fields"]["body.request"]), b"3\r\n%41\r\n0\r\n\r\n")
+        probe["method"] = b"POST"
+        probe["request_body"] = gzip.compress(b"%41", mtime=0)
+        self.assertNotIn(b"%", probe["request_body"])
+        data = snort.record(probe)
+        aligned = next(v for v in snort.variants(probe, data) if v["marks"] == ["percent_encoding"])
+        self.assertEqual(bytes(aligned["fields"]["body.request"]), probe["request_body"])
+
+    def test_newline_alignment_preserves_record_values_for_duplicate_headers(self):
+        probe = snort.synthesize(source(options='http_header; content:"Connection|3a 20|keep-alive";'))
+        data = snort.record(probe)
+        self.assertEqual(data["connection"], "close")
+        aligned = next(v for v in snort.variants(probe, data) if v["marks"] == ["trailing_header_crlf"])
+        block = bytes(aligned["fields"]["header_block"])
+        self.assertEqual(block.count(b"Connection: close"), 2)
+        self.assertNotIn(b"keep-alive", block)
+        self.assertFalse(block.endswith(b"\r\n"))
+
+    def test_actual_multipart_and_hidden_body_projections(self):
+        probe = snort.synthesize(source(options='http_header:field content-type; content:"multipart/form-data"; file_data; content:"uploaded-fixture";'))
+        self.assertEqual(snort.multipart_file(probe), b"uploaded-fixture")
+        data = snort.record(probe)
+        aligned = next(v for v in snort.variants(probe, data) if v["marks"] == ["multipart_file"])
+        self.assertEqual(bytes(aligned["fields"]["body.request"]), b"uploaded-fixture")
+        self.assertIn(b"Content-Disposition", bytes(data["body"]))
+        probe = snort.synthesize(source(options='http_method; content:"PUT"; http_client_body; content:"fixture-body";'))
+        data = snort.record(probe)
+        aligned = next(v for v in snort.variants(probe, data) if v["marks"] == ["missing_record_body"])
+        self.assertEqual(bytes(aligned["fields"]["body.request"]), b"fixture-body")
+        self.assertIsNone(aligned["fields"]["body.response"])
+
+    def test_unknown_header_and_final_newline_align_only_the_named_difference(self):
+        probe = snort.synthesize(source(options='http_header; content:"X-Unknown|3a 20|fixture%41";'))
+        data = snort.record(probe)
+        variants = snort.variants(probe, data)
+        unknown = next(v for v in variants if v["marks"] == ["unknown_header_value"])
+        self.assertIn(b"X-Unknown: fixture%41\r\n", bytes(unknown["fields"]["header_block"]))
+        percent = next(v for v in variants if v["marks"] == ["percent_encoding"])
+        self.assertNotIn(b"fixture", bytes(percent["fields"]["header_block"]))
+        combined = next(v for v in variants if v["marks"] == ["percent_encoding", "unknown_header_value"])
+        self.assertIn(b"X-Unknown: fixtureA\r\n", bytes(combined["fields"]["header_block"]))
+        final = next(v for v in variants if v["marks"] == ["trailing_header_crlf"])
+        self.assertFalse(bytes(final["fields"]["header_block"]).endswith(b"\r\n"))
+
+    def test_source_buffer_restricts_marks_and_unmarked_pair_controls_issue_eligibility(self):
+        rules = [{"sid": "1", "rev": 1}]
+        probes = {"1": {"hits": [], "variants": [{"marks": ["multipart_file"], "hits": ["1"]}]}}
+        result = snort.classify(rules, probes, {"1": {"1"}}, [], set(), {"1": {"percent_encoding"}})
+        self.assertEqual(result["rules"][0]["pairs"][0]["marks"], [])
+        self.assertTrue(result["rules"][0]["candidate"])
+        marked = snort_rule()
+        marked["pairs"][0]["marks"] = ["uri_plus"]
+        self.assertEqual(run.issue_plan([marked], []), ([], []))
+        for state in ("open", "closed"):
+            item = snort_rule()
+            self.assertEqual(run.issue_plan([item], [{"state": state, "body": run.marker(item)}]), ([], []))

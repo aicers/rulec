@@ -27,6 +27,28 @@ struct Input {
     version: Option<String>,
     error: Option<String>,
     utc_date: Option<jiff::civil::Date>,
+    now: Option<jiff::Timestamp>,
+    snort_download_failure: Option<SnortDownloadFailure>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SnortDownloadFailure {
+    Tls,
+    Certificate,
+    Tcp,
+}
+
+impl SnortDownloadFailure {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Tls => {
+                "TLS handshake failed: the peer may not accept TLS 1.3 and the post-quantum key exchange X25519MLKEM768"
+            }
+            Self::Certificate => "Snort Community certificate verification failed",
+            Self::Tcp => "Snort Community TCP connection failed",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -116,6 +138,39 @@ pub(super) fn et_lines(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
         result.extend(logical_lines(&contents).into_iter().map(|(_, line)| line));
     }
     Ok(result)
+}
+
+// Independent physical-line count, including malformed active lines. Never extract paths.
+pub(super) fn snort_lines(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut decoded = Vec::new();
+    MultiGzDecoder::new(bytes)
+        .take(32 * 1024 * 1024 + 1)
+        .read_to_end(&mut decoded)?;
+    if decoded.len() > 32 * 1024 * 1024 {
+        return Err("Snort archive exceeds audit limit".into());
+    }
+    let mut archive = tar::Archive::new(decoded.as_slice());
+    let mut file = None;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if entry.header().entry_type().is_file()
+            && entry.path_bytes().as_ref() == b"snort3-community-rules/snort3-community.rules"
+        {
+            if file.is_some() {
+                return Err("duplicate Snort rule file".into());
+            }
+            let mut contents = Vec::new();
+            entry.read_to_end(&mut contents)?;
+            file = Some(contents);
+        }
+    }
+    Ok(file
+        .ok_or("missing Snort rule file")?
+        .split(|b| *b == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty() && !line.starts_with(b"#"))
+        .map(<[u8]>::to_vec)
+        .collect())
 }
 
 fn sigma_count(bytes: &[u8], emerging: bool) -> Result<usize> {
@@ -293,6 +348,38 @@ fn validate(input_count: usize, summary: &ConversionSummary, rules: &[rulec::Rul
     Ok(())
 }
 
+// Snort has a narrower publication contract than the other sources.
+fn public_report(report: &Report) -> Result<serde_json::Value> {
+    let mut value = serde_json::to_value(report)?;
+    if report.source == "snort_community" {
+        let summary = report.summary.as_ref().map(|summary| {
+            let dropped: BTreeMap<_, Vec<_>> = summary
+                .dropped
+                .iter()
+                .map(|(reason, ids)| {
+                    // A malformed line with no SID contributes a count, not a filename.
+                    (
+                        reason,
+                        ids.iter()
+                            .map(|id| id.parse::<u64>().ok().map(|n| n.to_string()))
+                            .collect(),
+                    )
+                })
+                .collect();
+            serde_json::json!({
+                "source_version": {"version": summary.source_version.version},
+                "rulec_version": summary.rulec_version,
+                "accepted": summary.accepted, "dropped": dropped,
+                "rules_by_kind": summary.rules_by_kind,
+                "header_values_partly_missing": summary.header_values_partly_missing
+            })
+        });
+        value = serde_json::json!({"source": report.source, "error": report.error,
+            "input_count": report.input_count, "summary": summary, "accepted_ids": report.accepted_ids});
+    }
+    Ok(value)
+}
+
 pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
     fs::create_dir_all(output)
         .map_err(|error| format!("creating output directory {}: {error}", output.display()))?;
@@ -304,7 +391,19 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
             #[cfg(feature = "endpoint")]
             endpoint_summary: None,
             source: item.source.clone(),
-            error: item.error,
+            error: item.error.map(|error| {
+                if item.source == "snort_community" {
+                    item.snort_download_failure
+                        .as_ref()
+                        .map_or(
+                            "Snort Community download failed",
+                            SnortDownloadFailure::reason,
+                        )
+                        .to_owned()
+                } else {
+                    error
+                }
+            }),
             input_count: 0,
             summary: None,
             accepted_ids: Vec::new(),
@@ -336,6 +435,18 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
                             item.version.as_deref().map(str::parse).transpose()?,
                             &blocklist,
                         )?
+                    }
+                    "snort_community" => {
+                        let version = rulec::read_snort_community_version(
+                            &bytes,
+                            item.now.ok_or("missing fixed download clock")?,
+                        )?;
+                        report.input_count = snort_lines(&bytes)?.len();
+                        let conversion = rulec::convert_snort_community(&bytes, &blocklist)?;
+                        if conversion.summary.source_version != version {
+                            return Err("version inspection differs from conversion".into());
+                        }
+                        conversion
                     }
                     "sigma_hq" => {
                         report.input_count = sigma_count(&bytes, false)?;
@@ -416,20 +527,49 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
                 if RuleBundle::from_bytes(&stored)? != bundle {
                     return Err("rule bundle round trip changed rules".into());
                 }
-                if item.source == "et_open" {
-                    let path = input.join("et.bundle");
-                    fs::write(&path, bundle.to_bytes()?).map_err(|error| {
-                        format!("writing ephemeral bundle {}: {error}", path.display())
+                if matches!(item.source.as_str(), "et_open" | "snort_community") {
+                    let name = if item.source == "et_open" {
+                        "et.bundle"
+                    } else {
+                        "snort.bundle"
+                    };
+                    let path = input.join(name);
+                    let temporary = path.with_extension("bundle.tmp");
+                    fs::write(&temporary, &stored).map_err(|error| {
+                        format!("writing ephemeral bundle {}: {error}", temporary.display())
                     })?;
+                    fs::rename(&temporary, &path).map_err(|error| {
+                        format!("replacing ephemeral bundle {}: {error}", path.display())
+                    })?;
+                }
+                if item.source == "snort_community" {
+                    write(
+                        &input.join("snort-provenance.json"),
+                        &serde_json::json!({
+                            "archive": super::digest(&bytes),
+                            "bundle": super::digest(&stored),
+                            "home_net": super::compare::HOME_NET,
+                            "external_net": "!$HOME_NET",
+                            "rules": converted.rules.iter().map(|r| serde_json::json!({
+                                "sid": r.source_rule_id(), "rev": r.source_rule_rev()
+                            })).collect::<Vec<_>>()
+                        }),
+                    )?;
                 }
                 Ok(converted)
             })();
             if let Err(error) = result {
-                report.error = Some(error.to_string());
+                report.error = Some(if item.source == "snort_community" {
+                    // Parser/compiler errors can carry signature contents.
+                    "Snort Community version/conversion/audit failed".to_owned()
+                } else {
+                    error.to_string()
+                });
             }
         }
-        write(&output.join(format!("{}.json", item.source)), &report)?;
-        reports.push(report);
+        let public = public_report(&report)?;
+        write(&output.join(format!("{}.json", item.source)), &public)?;
+        reports.push(public);
     }
     write(&output.join("conversion.json"), &reports)
 }
@@ -439,6 +579,104 @@ mod tests {
     use rulec::Source;
 
     use super::*;
+
+    #[test]
+    fn snort_download_categories_survive_the_public_boundary_without_error_text() {
+        let root = tempfile::tempdir().unwrap();
+        for (kind, expected) in [
+            ("tls", "TLS handshake failed:"),
+            ("certificate", "certificate verification failed"),
+            ("tcp", "TCP connection failed"),
+        ] {
+            write(
+                &root.path().join("sources.json"),
+                &serde_json::json!([{
+                    "source": "snort_community", "error": "PRIVATE signed URL or signature",
+                    "snort_download_failure": kind
+                }]),
+            )
+            .unwrap();
+            let output = root.path().join("results");
+            run(root.path(), &output).unwrap();
+            let report: serde_json::Value = read(&output.join("snort_community.json")).unwrap();
+            assert!(report["error"].as_str().unwrap().contains(expected));
+            assert!(
+                !fs::read_to_string(output.join("conversion.json"))
+                    .unwrap()
+                    .contains("PRIVATE")
+            );
+        }
+    }
+
+    #[test]
+    fn snort_inspection_conversion_independent_count_and_public_allowlist() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("work");
+        let output = root.path().join("results");
+        fs::create_dir(&input).unwrap();
+        let text = b"# comment\n\nalert tcp $EXTERNAL_NET any -> $HOME_NET 80 (msg:\"private fixture message\"; flow:to_server; http_uri; content:\"/private-fixture\"; metadata:policy balanced-ips drop; service:http; sid:1; rev:2;)\nmalformed private fixture\n";
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut archive = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(u64::try_from(text.len()).unwrap());
+        header.set_mode(0o644);
+        header.set_mtime(1_700_000_000);
+        archive
+            .append_data(
+                &mut header,
+                "snort3-community-rules/snort3-community.rules",
+                text.as_slice(),
+            )
+            .unwrap();
+        let bytes = archive.into_inner().unwrap().finish().unwrap();
+        assert_eq!(snort_lines(&bytes).unwrap().len(), 2);
+        fs::write(input.join("snort.tar.gz"), &bytes).unwrap();
+        for (now, success, download_error) in [
+            ("2026-01-01T00:00:00Z", true, None),
+            ("1970-01-01T00:00:00Z", false, None),
+            (
+                "2026-01-01T00:00:00Z",
+                false,
+                Some("private fixture download error"),
+            ),
+        ] {
+            write(
+                &input.join("sources.json"),
+                &serde_json::json!([
+                    {"source":"snort_community", "path":"snort.tar.gz", "now":now, "error":download_error},
+                    {"source":"sigma_hq", "path":null, "error":"independent failure"}
+                ]),
+            )
+            .unwrap();
+            run(&input, &output).unwrap();
+            let reports: serde_json::Value = read(&output.join("conversion.json")).unwrap();
+            assert_eq!(reports[0]["error"].is_null(), success);
+            assert_eq!(reports[1]["error"], "independent failure");
+            if success {
+                assert_eq!(reports[0]["input_count"], 2);
+                assert_eq!(reports[0]["summary"]["accepted"]["SnortSignature"], 1);
+                assert_eq!(
+                    reports[0]["summary"]["dropped"]["format_error"],
+                    serde_json::json!([null])
+                );
+                assert!(input.join("snort.bundle").is_file());
+            }
+            for name in ["snort_community.json", "conversion.json"] {
+                let public = fs::read_to_string(output.join(name)).unwrap();
+                for secret in [
+                    "private fixture",
+                    "/private-fixture",
+                    "alert tcp",
+                    "snort3-community.rules",
+                    "compile_time",
+                    "db_size",
+                    "content_digest",
+                ] {
+                    assert!(!public.contains(secret), "{secret}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn agentic_audit_counts_yaml_rejected_by_resource_limits() {

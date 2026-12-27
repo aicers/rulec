@@ -28,16 +28,18 @@ Local source downloads optionally use `GH_TOKEN` for the same purpose.
 
 ## Conversion audit and history
 
-For every source the example writes the unmodified conversion summary,
-its independently counted input total, accepted IDs, and an optional
-failure reason. It checks that accepted model counts plus dropped reason
-counts equal the input total, that model counts match distinct retained source
-keys (Sigma file paths or ET Open SIDs), that the sum of `rules_by_kind` equals
-the returned rule count and its per-kind breakdown, that a dropped key has exactly
-one entry/reason, and that recompilation of the complete returned list
-excludes no rules. `accepted` counts each source rule once when at least one
+For each of the original four sources the example writes the unmodified
+conversion summary, its independently counted input total, accepted IDs,
+and an optional failure reason. It checks that accepted model counts plus
+dropped reason counts equal the input total, that model counts match distinct
+retained source keys (Sigma file paths or ET Open SIDs), that the sum of
+`rules_by_kind` equals the returned rule count and its per-kind breakdown,
+that a dropped key has exactly one entry/reason, and that recompilation of the
+complete returned list excludes no rules. `accepted` counts each source rule
+once when at least one
 kind survives; `dropped` contains only source rules with no retained kind,
 using the earliest rejection reason in the crate documentation.
+Snort Community uses the public projection described in its section below.
 `partially_dropped` lists dropped kinds and their reasons for partly retained
 source file paths. Sigma files count separately even when their IDs are equal.
 Accepted IDs are distinct even when several files or kinds survive.
@@ -83,6 +85,182 @@ The initial run explicitly reports no baseline. A missing,
 expired, or unreadable artifact on an existing baseline is recorded as
 an unavailable comparison with its reason. It never silently substitutes
 an older run or calls a retrieval failure the first run.
+
+## Snort Community conversion and reduction check
+
+The fifth source, `snort_community`, downloads the keyless
+[official Snort 3 Community archive](https://www.snort.org/downloads/community/snort3-community-rules.tar.gz).
+Its short-lived signed redirect is followed in memory. Neither the redirect nor
+exception text from this download is logged. `sources.json` fixes the download's
+UTC `now`; the offline example passes that clock to
+`read_snort_community_version`, then separately calls `convert_snort_community`.
+Either failure fails this source. The independent audit counts active physical
+lines only in the exact regular file
+`snort3-community-rules/snort3-community.rules`, with the same 32 MiB archive
+bound. It applies the same accounting, recompilation and bundle round-trip
+checks as the other sources.
+
+Download failures publish a fixed reason distinguishing TCP connection,
+certificate verification and TLS handshake failures. Unclassifiable socket
+failures use the TLS category; HTTP errors retain the generic download failure.
+Identified handshake failures are not retried. The Rust reporting boundary
+accepts only these typed categories and discards arbitrary download error text.
+The [repository TLS settings](../AGENTS.md#tls-key-exchange-settings) record the
+external tool exceptions: the Python downloader, Docker and the image's `wget`
+retain library defaults because they expose no TLS 1.3 supported-group setting.
+No hybrid-only compatibility verdict is claimed for these connections.
+
+`snort-reduction.json` has a **separate baseline**: the nearest earlier completed
+scheduled run on the default branch with successful Snort Community conversion
+and audit. The overall workflow conclusion does not matter. Failed conversions
+are skipped; all result pages are searched. Missing, expired or unreadable
+results stop the lookup and report an unavailable comparison without failing
+this check. PR and manual runs never supply the baseline.
+
+A strict decrease of **more than 20%** in the sum of `accepted` fails the run.
+The check uses `after * 5 < before * 4`, so exactly 20% passes. These are initial,
+unmeasured thresholds. The report and run summary include both counts and both
+source versions. A successful conversion on the decreased day becomes the next
+schedule's baseline even if that day's reduction check or ET test failed, so an
+unchanged decreased count passes the following day. The baseline for
+`changes.json` remains the last wholly successful scheduled run, as above.
+
+## Snort 3 offline differential test
+
+The reference is Alpine's `snort` **3.9.2.0-r0**, on `linux/amd64` even when
+replaying locally on another architecture. The
+[Dockerfile](../.github/daily/snort.Dockerfile) pins the Alpine image by SHA-256;
+[the APK lock](../.github/daily/snort-apks.sha256) pins Snort and its additional
+runtime packages by SHA-256. The build verifies every APK before installation.
+A missing pinned image/package or a different `snort -V` version fails; no other
+version or mirror is substituted. All replays use the immutable built image ID
+with `--network none` and `--cap-drop=ALL`. They cannot transmit generated traffic.
+
+Only configuration overrides are written to the temporary directory. The GPLv2
+source and packaged default configuration stay inside the container. The tool
+includes the packaged configuration, sets `HOME_NET` to
+`[192.168.0.0/16,10.0.0.0/8,172.16.0.0/12]` and `EXTERNAL_NET` to `!$HOME_NET`,
+then reloads the packaged defaults and installs their variables in `ips`.
+This propagates the networks to server variables such as `HTTP_SERVERS`;
+command-line network overrides are not used. Lua assertions check the effective
+networks and HTTP server variable during loading. Packaged AppID detection and
+file-type signatures are disabled: they are not rules in the accepted set.
+`event_queue.max_queue` and `event_queue.log` are 100,000 and
+`search_engine.max_queue_events` is 100, its maximum in this version.
+
+To upgrade, choose an Alpine release and `linux/amd64` image digest, obtain the
+exact Snort APK and its runtime dependencies from that release's official main
+repository, calculate their SHA-256 values, and update the Dockerfile, APK lock,
+`snort.VERSION`, and this document together. Rebuild without cache, check the
+reported version, load handwritten rules and replay their synthetic pcaps, then
+review a PR's actual daily results. If an old pin disappears, make this reviewed
+update; do not add fallback behavior.
+
+### Traffic and record construction
+
+Each accepted SID/revision is joined to its original line in that day's archive.
+The generator uses the source's flow direction, address expressions (including
+server variables), header ports, sticky HTTP buffers, positive content and
+bounded PCRE witnesses. It pads simple position and length constraints, leaves
+negative literals out, and supplies an HTTP request/response over a complete TCP
+handshake. Uncertain syntax, unsupported regex witnesses or unrepresentable text
+are counted as generation failures by SID. The generator does not change the
+original rule, and a generated witness is not assumed to match: both actual
+engines decide that.
+
+Every generated transaction has one pcap and one complete `Http` record. The
+pcap writer segments long data without truncating it. Request method, raw URI,
+status, ordered request header names and supported header values, actual body
+lengths and complete body bytes populate the record directly from the same
+transaction. The record carries the response body for response probes and the
+request body otherwise. Unknown request header values cannot be stored in this
+record type. No EVE decoder or record size limit is used for these probes.
+
+Both engines load **all accepted rules**, including rules without a generated
+transaction. Snort receives their unchanged original source lines, and rulec
+loads the audited converted bundle. Private SHA-256 checks bind the archive,
+original rule file and converted bundle across preparation and replay. Both
+sides verify the complete SID/revision list and the same HOME_NET/complement
+EXTERNAL_NET. `--pedantic` rejects rule-loading warnings, and the loaded-rule
+count must equal the entire accepted set. Snort diagnostics remain captured and
+private even on error.
+
+### Pair classifications and explanations
+
+The unit is `(target probe SID, matched SID)`. Every hit on every probe counts,
+including cross-hits on rules other than the target. Pair counts are `equal`,
+`snort_only` and `rulec_only`. When neither engine hits a probe's target, that SID
+is **untested**, not a mismatch. Generation failures are also untested. Results
+include both counts and SID lists. A rule can have several pair classifications.
+
+The following marks describe representation differences:
+
+<!-- Keep each diagnostic mapping on one table row. -->
+<!-- markdownlint-disable MD013 -->
+| Mark | Alignment used to re-evaluate rulec against the reference verdict |
+| --- | --- |
+| `percent_encoding` | Decode percent escapes in normalized header/body buffers |
+| `uri_plus` | Replace literal URI `+` with space, then use rulec URI normalization |
+| `multipart_file` | Project the single uploaded file instead of the full multipart body |
+| `unknown_header_value` | Fill unknown `header_block` values from the actual request |
+| `trailing_header_crlf` | Remove the final CRLF from `header_block` |
+| `missing_record_body` | Supply the body buffer hidden by the record's method projection |
+| `detection_filter` | Rulec-only pair whose original source has `detection_filter` |
+<!-- markdownlint-enable MD013 -->
+
+For the first six marks, the offline matcher evaluates subsets of applicable
+alignments, starting with the smallest. A pair receives a mark only when the
+aligned verdict equals the actual Snort verdict. Combined differences must be
+eliminated together. Source buffer names also restrict applicability: for
+example multipart alignment is for `file_data`, not `http_client_body`, and
+`http_raw_uri` does not acquire a plus mark. Special characters or multipart
+syntax alone never explain a pair. An unrelated remaining mismatch stays
+unmarked. This is a diagnostic event adapter; it does not change library
+conversion or ordinary matching. `detection_filter` alone needs no re-evaluation:
+a single transaction cannot reach Snort's rate condition.
+
+Percent alignment preserves the original cookie for rules using
+`http_raw_cookie`, while still aligning normalized headers and bodies.
+Rules without a raw-cookie condition receive the decoded cookie. A raw-cookie condition
+does not disable explanations for other buffers in the same rule.
+Body alignments preserve rulec's existing chunk/compression decoding before
+decoding percent escapes. A percent mark cannot restore framing bytes and hide
+an unrelated body-decoding mismatch. Multipart alignment supplies the extracted
+file buffer; a combined percent alignment then decodes that buffer's escapes.
+
+Disagreement alone does not fail. Wrong Snort version, any unloaded rule,
+nonzero engine exit, missing output, changed archive/rules/bundle/networks or
+reference target coverage **below half of all accepted rules** fails. The
+coverage denominator includes generation failures, even if every generated
+probe matched. Exactly half passes. This is another initial, unmeasured
+threshold. Conversion failure skips only this differential with a reason;
+ET and Snort retain independent results and failures.
+
+### Snort publication and issue keys
+
+For this source, public reports use an allowlist: SID/revision, counts,
+classifications, marks, rejection/failure reasons, versions and run URLs.
+Unidentified rejected inputs retain a `null` SID slot for counting; their source
+line/path is not published. Snort reports omit compilation timing, database
+size and content digests. Rules (including `msg`), converted rules, generated
+traffic, records, raw Snort output and signed URLs stay in `daily-work` and
+never enter artifacts, summaries, logs or issues.
+
+`snort-differential.json` and `snort-reduction.json` join the existing public
+reports. A Snort rule is an issue candidate if **any** mismatched pair remains
+unmarked, even if another pair of that rule is explained. The publishing code
+shares one limit of 20 with ET, including earlier attempts of the same run.
+Only default-branch schedules publish; PR/manual runs report candidates.
+Snort's durable marker includes the source:
+
+```text
+<!-- rulec-differential:source=snort_community;sid=123456;rev=7 -->
+```
+
+Existing ET markers below remain recognized unchanged. Both open and closed
+issues suppress the same source/SID/revision; a new revision is a new key.
+Snort issue bodies include only the allowed metadata, aggregate pair counts and
+marks. They never include ET-style messages, tuples or field evidence.
 
 ## Reference engine and public corpus
 
@@ -385,7 +563,8 @@ does not fail the run.**
 ## Artifacts, issue filing and follow-up
 
 The `daily-results` artifact contains only source reports,
-`conversion.json`, `changes.json`, `differential.json`, `status.json`, and
+`conversion.json`, `changes.json`, `differential.json`,
+`snort-differential.json`, `snort-reduction.json`, `status.json`, and
 `summary.md`; public-repository retention is the maximum 90 days.
 `$GITHUB_STEP_SUMMARY` shows model/rejection counts, differential counts,
 coverage SIDs, excluded pcaps and failure/skip reasons. Archives, original
@@ -424,17 +603,20 @@ does not merge anything.
 ## Local replay and validation
 
 On Ubuntu 24.04, install CMake/Boost as in the README, plus the pinned
-Suricata package. From the repository root:
+Suricata package and Docker (with `linux/amd64` support). The Snort command
+builds the pinned image and downloads only the locked APKs. From the repository
+root:
 
 ```sh
 sudo apt-get install -y suricata=1:7.0.3-1build3
 python3 -m unittest discover -s .github/daily -p 'test_*.py'
 cargo test
-cargo build --release --example daily
+cargo build --release --example daily --features endpoint
 python3 .github/daily/run.py download
 target/release/examples/daily convert daily-work daily-results
 python3 .github/daily/run.py suricata
 target/release/examples/daily compare daily-work daily-results
+python3 .github/daily/run.py snort
 python3 .github/daily/run.py finish
 python3 -c 'import json; raise SystemExit(int(json.load(open("daily-results/status.json"))["failed"]))'
 ```

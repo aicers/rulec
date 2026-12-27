@@ -3,10 +3,12 @@
 mod compare;
 #[path = "daily/records.rs"]
 mod records;
+#[path = "daily/snort.rs"]
+mod snort;
 #[path = "daily/sources.rs"]
 mod sources;
 
-use std::{error::Error, fs, path::Path};
+use std::{error::Error, fmt::Write as _, fs, path::Path};
 
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -22,6 +24,16 @@ fn write(path: &Path, value: &impl Serialize) -> Result<()> {
     fs::write(&temporary, serde_json::to_vec_pretty(value)?)
         .map_err(|e| format!("writing {}: {e}", temporary.display()))?;
     fs::rename(&temporary, path).map_err(|e| format!("replacing {}: {e}", path.display()).into())
+}
+
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
 
 fn main() -> Result<()> {
@@ -40,6 +52,10 @@ fn main() -> Result<()> {
                 )?;
             }
             Ok(())
+        }
+        [command, input] if command == "snort-match" => {
+            // No input-derived diagnostics on the public console.
+            snort::run(Path::new(input)).map_err(|_| "Snort rulec matching failed".into())
         }
         _ => Err("usage: daily <convert|compare> INPUT_DIRECTORY OUTPUT_DIRECTORY".into()),
     }
