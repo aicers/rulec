@@ -1,6 +1,6 @@
 //! Synthetic rules authored for these tests; no upstream rule fixtures.
 mod common;
-use std::io::Write as _;
+use std::{fmt::Write as _, io::Write as _};
 
 use common::{TestEvent, matched_ids};
 use flate2::{Compression, write::GzEncoder};
@@ -8,6 +8,7 @@ use rulec::{
     Blocklist, Conversion, Model, RuleBundle, SnortCommunityError, Source, compile,
     convert_snort_community, read_snort_community_version,
 };
+use sha2::{Digest, Sha256};
 const PATH: &str = "snort3-community-rules/snort3-community.rules";
 const TIME: u64 = 1_798_050_310;
 fn archive(files: &[(&str, &[u8], u64)]) -> Vec<u8> {
@@ -239,6 +240,16 @@ fn versions_and_errors() {
     let bytes = archive(&[(PATH, text.as_bytes(), TIME)]);
     let now = jiff::Timestamp::from_second(i64::try_from(TIME).unwrap() - 86400).unwrap();
     let v = read_snort_community_version(&bytes, now).unwrap();
+    let mut hash = String::new();
+    for byte in Sha256::digest(&bytes).iter().take(6) {
+        write!(hash, "{byte:02x}").unwrap();
+    }
+    assert_eq!(v.version, format!("2026-12-23T18:25:10Z {hash}"));
+    assert_eq!(v.order_key.date, jiff::civil::date(2026, 12, 23));
+    assert_eq!(
+        v.content_digest,
+        rulec::content_digest([(PATH, text.as_bytes())])
+    );
     assert_eq!(v.order_key.number, Some(TIME));
     assert!(v.release_name.is_none());
     assert!(matches!(
@@ -479,4 +490,76 @@ fn policy_cursor_resets_and_fallback_ids() {
     ] {
         assert!(!Model::SnortSignature.pairs_with(source));
     }
+}
+
+#[test]
+fn repetition_limits_follow_pcre_literals() {
+    for expression in [
+        r"\Q{2049}\E",
+        r"[]{2049}]",
+        r"x{a,2049}",
+        r"\{2049\}",
+        r"[^{2049}]",
+        r"[[:alpha:]{2049}]",
+    ] {
+        assert!(
+            accepted(&format!(r#"http_uri; pcre:"/{expression}/";"#))
+                .summary
+                .dropped
+                .is_empty()
+        );
+    }
+    dropped(r#"http_uri; pcre:"/\Q[\Ex{2049}/";"#, "limit_exceeded");
+}
+
+#[test]
+fn rejection_accounting_and_raw_buffer_reset() {
+    let text = rule(1, "http", "http_uri; content:\"x\";")
+        + &rule(
+            2,
+            "http",
+            "http_uri; content:\"x\"; pkt_data; content:\"y\";",
+        )
+        + &rule(3, "http", "http_uri; pcre:\"/x(?=y)/\";")
+        + &rule(4, "smtp", "content:\"x\";")
+        + &rule(5, "http", "http_uri; content:\"x\";").replace("balanced-ips", "security-ips");
+    let result = convert(&text);
+    assert_eq!(result.rules.len(), 1);
+    assert_eq!(result.summary.dropped.get("raw_payload").unwrap(), &["2"]);
+    assert_eq!(
+        result.summary.dropped.get("unsupported_regex").unwrap(),
+        &["3"]
+    );
+    assert_eq!(result.summary.dropped.get("other_service").unwrap(), &["4"]);
+    assert_eq!(result.summary.dropped.get("not_selected").unwrap(), &["5"]);
+    assert_eq!(
+        result.rules.len() + result.summary.dropped.values().map(Vec::len).sum::<usize>(),
+        5
+    );
+}
+
+#[test]
+fn partial_headers_count_only_compiled_rules() {
+    let text = rule(1, "http", "http_header; content:\"X-Unknown: value\";")
+        + &rule(
+            2,
+            "http",
+            "http_header; content:\"X-Unknown: value\"; http_uri; pcre:\"/x(?=y)/\";",
+        );
+    let result = convert(&text);
+    assert_eq!(result.rules.len(), 1);
+    assert_eq!(result.summary.header_values_partly_missing, 1);
+    assert_eq!(
+        result.summary.dropped.get("unsupported_regex").unwrap(),
+        &["2"]
+    );
+
+    let invalid = rule(2, "http", "http_uri; pcre:\"/x(?=y)/\";");
+    assert!(matches!(
+        convert_snort_community(
+            &archive(&[(PATH, invalid.as_bytes(), TIME)]),
+            &Blocklist::default(),
+        ),
+        Err(SnortCommunityError::NoAcceptedRules)
+    ));
 }

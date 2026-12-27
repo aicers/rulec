@@ -574,30 +574,73 @@ fn length(value: &str) -> Option<Vec<String>> {
 }
 
 fn repetition_exceeded(expression: &str) -> bool {
-    let (mut escaped, mut class) = (false, false);
-    let mut chars = expression.chars();
+    let (mut quoted, mut class, mut class_start) = (false, false, false);
+    let mut chars = expression.chars().peekable();
     while let Some(c) = chars.next() {
-        if escaped {
-            escaped = false;
+        if quoted {
+            if c == '\\' && chars.next_if_eq(&'E').is_some() {
+                quoted = false;
+            }
+            continue;
+        }
+        if c == '\\' {
+            if chars.next() == Some('Q') {
+                quoted = true;
+            }
+            class_start = false;
+            continue;
+        }
+        if class {
+            if c == '[' && chars.next_if_eq(&':').is_some() {
+                // A POSIX class terminator does not close its enclosing class.
+                while let Some(c) = chars.next() {
+                    if c == ':' && chars.next_if_eq(&']').is_some() {
+                        break;
+                    }
+                }
+            }
+            if c == ']' && !class_start {
+                class = false;
+            }
+            class_start = false;
             continue;
         }
         match c {
-            '\\' => escaped = true,
-            '[' => class = true,
-            ']' => class = false,
-            '{' if !class => {
+            '[' => {
+                class = true;
+                class_start = true;
+                let _ = chars.next_if_eq(&'^');
+            }
+            '{' => {
+                // Malformed braces can be literal PCRE text. Only complete
+                // numeric quantifiers carry repetition limits.
+                let mut bounds = chars.clone();
                 let mut count = String::new();
-                for c in chars.by_ref() {
+                let mut closed = false;
+                for c in bounds.by_ref() {
                     if c == '}' {
+                        closed = true;
+                        break;
+                    }
+                    if !c.is_ascii_digit() && c != ',' {
                         break;
                     }
                     count.push(c);
                 }
-                if count.split(',').filter(|s| !s.is_empty()).any(|s| {
-                    s.bytes().all(|b| b.is_ascii_digit())
-                        && s.parse::<u64>().map_or(true, |n| n > super::MAX_REPETITION)
-                }) {
-                    return true;
+                let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+                let valid = count.split_once(',').map_or_else(
+                    || numeric(&count),
+                    |(low, high)| numeric(low) && (high.is_empty() || numeric(high)),
+                );
+                if closed && valid {
+                    chars = bounds;
+                    if count
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .any(|s| s.parse::<u64>().map_or(true, |n| n > super::MAX_REPETITION))
+                    {
+                        return true;
+                    }
                 }
             }
             _ => {}

@@ -1,5 +1,5 @@
 //! Offline Snort 3 Community archive reading and conversion.
-use std::{fmt::Write as _, io::Read};
+use std::{collections::HashMap, fmt::Write as _, io::Read};
 
 use flate2::read::MultiGzDecoder;
 use jiff::Timestamp;
@@ -167,7 +167,7 @@ pub fn convert_snort_community(
     let (file, version) = read_bundle(bundle, MAX_UNPACKED_BYTES)?;
     let mut summary = ConversionSummary::new(Source::SnortCommunity, version);
     let mut rules = Vec::new();
-    let mut partial = Vec::new();
+    let mut partial: HashMap<String, Vec<crate::Rule>> = HashMap::new();
     for (number, line) in lines(&file) {
         let id = crate::et_open::parse::sid(line)
             .unwrap_or_else(|| format!("snort3-community.rules:{number}"));
@@ -179,7 +179,10 @@ pub fn convert_snort_community(
         match result {
             Ok((rule, partly_missing)) => {
                 if partly_missing {
-                    partial.push(rule.clone());
+                    partial
+                        .entry(rule.source_rule_id().to_string())
+                        .or_default()
+                        .push(rule.clone());
                 }
                 rules.push(rule);
             }
@@ -192,8 +195,14 @@ pub fn convert_snort_community(
     if rules.is_empty() {
         return Err(SnortCommunityError::NoAcceptedRules);
     }
-    summary.header_values_partly_missing =
-        rules.iter().filter(|rule| partial.contains(rule)).count();
+    summary.header_values_partly_missing = rules
+        .iter()
+        .filter(|rule| {
+            partial
+                .get(rule.source_rule_id())
+                .is_some_and(|candidates| candidates.contains(rule))
+        })
+        .count();
     Ok(Conversion { rules, summary })
 }
 
@@ -249,5 +258,37 @@ mod tests {
             read_bundle(&gzip(&archive(&text)), MAX_UNPACKED_BYTES),
             Err(SnortCommunityError::TooManyRules { limit: MAX_RULES })
         ));
+    }
+
+    #[test]
+    fn unreadable_timestamp_and_nonregular_rule_file() {
+        for regular in [true, false] {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_mtime(1);
+            if regular {
+                // Keep a valid checksum so the timestamp, rather than archive
+                // corruption, determines the error.
+                header.as_mut_bytes().get_mut(136..148).unwrap().fill(b'x');
+            } else {
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_link_name("elsewhere.rules").unwrap();
+            }
+            tar.append_data(&mut header, RULE_PATH, std::io::empty())
+                .unwrap();
+            let bundle = gzip(&tar.into_inner().unwrap());
+            for result in [
+                read_snort_community_version(&bundle, Timestamp::UNIX_EPOCH).map(|_| ()),
+                convert_snort_community(&bundle, &Blocklist::default()).map(|_| ()),
+            ] {
+                assert!(matches!(
+                    (regular, result),
+                    (true, Err(SnortCommunityError::NoVersionInfo))
+                        | (false, Err(SnortCommunityError::NoRuleFile))
+                ));
+            }
+        }
     }
 }
