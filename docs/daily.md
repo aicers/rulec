@@ -188,7 +188,14 @@ transaction. The record carries the response body for response probes and the
 request body otherwise. Unknown request header values cannot be stored in this
 record type. No EVE decoder or record size limit is used for these probes.
 Source header spacing is preserved on the wire, including a colon with no
-following space. Record values keep their normal parsed representation, so a
+following space. Only an [RFC 9110 token](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.2)
+before a colon is interpreted as a header name. Other header witnesses use a
+supported value field, preferring `User-Agent`, then `Referer`, `Cache-Control`,
+`Pragma`, `Accept` or `Accept-Language`, avoiding explicit headers and negative
+header literals. Bare `X-` token witnesses become header names with empty values.
+If no supported field can carry a value, generation fails for that SID instead
+of putting it in an unknown header whose value the record would lose.
+Record values keep their normal parsed representation, so a
 header-spacing mismatch remains visible. The generator adds `Connection: close`
 only when the rule supplies no such header and no negative header literal
 forbids it. Duplicate request

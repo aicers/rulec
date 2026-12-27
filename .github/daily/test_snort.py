@@ -210,6 +210,52 @@ class ProbeTests(unittest.TestCase):
         probe = snort.synthesize(source(options='http_header; content:"X-Unknown|3a 20|value";'))
         self.assertIn((b"X-Unknown", b"value"), probe["headers"])
 
+    def test_header_values_with_and_without_colons_survive_in_record(self):
+        for value in (b"{fixture:marker}", b"/fixture/Host:value", b"fixture-marker"):
+            with self.subTest(value=value):
+                probe = snort.synthesize(source(options=f'http_header; content:"{value.decode()}";'))
+                data = snort.record(probe)
+                self.assertIn((b"User-Agent", value), probe["headers"])
+                self.assertEqual(data["user_agent"].encode(), value)
+                self.assertIn(b"User-Agent: " + value + b"\r\n", b"".join(self.wire(snort.pcap(probe))))
+                self.assertNotIn("unknown_header_value", {m for v in snort.variants(probe, data) for m in v["marks"]})
+
+    def test_header_name_witnesses_need_no_unrepresentable_value(self):
+        for name in (b"X-Forwarded-For", b"X-Fixture-"):
+            with self.subTest(name=name):
+                probe = snort.synthesize(source(options=f'http_header; content:"{name.decode()}";'))
+                data = snort.record(probe)
+                self.assertIn((name, b""), probe["headers"])
+                self.assertIn(name.decode(), data["request_header_names"])
+                self.assertIn(name + b": \r\n", b"".join(self.wire(snort.pcap(probe))))
+                self.assertNotIn("unknown_header_value", {m for v in snort.variants(probe, data) for m in v["marks"]})
+
+    def test_header_value_carrier_avoids_used_and_forbidden_fields(self):
+        for suffix in (
+            ' content:!"User-Agent:";',
+            ' http_header:field user-agent; content:"reserved";',
+            ' http_header:field user-agent; content:!"fixture";',
+            ' http_header; content:"|0d 0a|User-Agent: reserved";',
+        ):
+            with self.subTest(suffix=suffix):
+                probe = snort.synthesize(source(options='http_header; content:"fixture";' + suffix))
+                data = snort.record(probe)
+                self.assertIn((b"Referer", b"fixture"), probe["headers"])
+                self.assertEqual(data["referer"], "fixture")
+                self.assertIn(b"Referer: fixture\r\n", b"".join(self.wire(snort.pcap(probe))))
+        negatives = ' '.join(f'content:!"{name.decode()}:";' for name in snort.VALUE_HEADERS)
+        with self.assertRaisesRegex(ValueError, "no representable HTTP header"):
+            snort.synthesize(source(options='http_header; content:"fixture"; ' + negatives))
+
+    def test_only_rfc_token_prefixes_are_split_as_header_lines(self):
+        for name in (b"X-Fixture", b"X!#$%&'*+.^_`|~123"):
+            with self.subTest(name=name):
+                header = name + b":fixture:marker"
+                text = header.decode().replace("|", "|7c|")
+                probe = snort.synthesize(source(options=f'http_header; content:"{text}";'))
+                self.assertIn((name, b"fixture:marker"), probe["headers"])
+                self.assertIn(header + b"\r\n", probe["request"])
+
     def test_shared_uri_content_and_completed_length_constraints(self):
         for constraint, size in [("12", 12), ("<12", 8), (">12", 13)]:
             for raw_first in (False, True):

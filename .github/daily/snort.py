@@ -22,6 +22,8 @@ HOME_NET = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]
 EXTERNAL_NET = "!$HOME_NET"
 RULE_PATH = "snort3-community-rules/snort3-community.rules"
 HEADERS = {"host": "host", "user-agent": "user_agent", "referer": "referer", "cookie": "cookie", "content-type": "content_type", "content-encoding": "content_encoding", "cache-control": "cache_control", "accept": "accept", "connection": "connection", "accept-encoding": "accept_encoding", "accept-language": "accept_language", "pragma": "pragma"}
+HEADER_TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+VALUE_HEADERS = (b"User-Agent", b"Referer", b"Cache-Control", b"Pragma", b"Accept", b"Accept-Language")
 MARKS = ("percent_encoding", "uri_plus", "multipart_file", "unknown_header_value", "trailing_header_crlf", "missing_record_body")
 
 
@@ -220,7 +222,7 @@ def synthesize(line):
                 raise ValueError("no buffer")
             parts = split_options(value, ",") if key == "content" else [value]
             if parts[0].lstrip().startswith("!"):
-                if key == "content" and sticky in ("http_header", "http_header:field connection"):
+                if key == "content" and (sticky == "http_header" or sticky.startswith("http_header:field ")):
                     negative_headers.append((sticky, literal(parts[0]).lower()))
                 continue  # Negative conditions are checked by the actual engines.
             data = literal(parts[0]) if key == "content" else regex_witness(parts[0])
@@ -292,11 +294,32 @@ def synthesize(line):
         elif key == "http_header" and data:
             for header in bytes(data).strip(b"\r\n").split(b"\r\n"):
                 name, colon, value = header.partition(b":")
-                if not colon:
-                    name, value = b"X-Probe", header
-                else:
+                if colon and HEADER_TOKEN.fullmatch(name):
                     wire_headers[name] = header
-                headers.append((name, value.lstrip()))
+                    headers.append((name, value.lstrip()))
+                elif not colon and header.lower().startswith(b"x-") and HEADER_TOKEN.fullmatch(header):
+                    headers.append((header, b""))
+                else:
+                    headers.append((None, header))
+    # Reserve explicit headers before assigning value witnesses, even when a
+    # later sticky buffer supplies them. Unknown fields lose values in Http.
+    used = {name.lower() for name, _ in headers if name is not None}
+    for index, (name, value) in enumerate(headers):
+        if name is not None:
+            continue
+        for candidate in VALUE_HEADERS:
+            if candidate.lower() in used:
+                continue
+            line = candidate.lower() + b": " + value.lower()
+            if any(negative in (line if buffer == "http_header" else value.lower())
+                   for buffer, negative in negative_headers
+                   if buffer == "http_header" or buffer == "http_header:field " + candidate.decode().lower()):
+                continue
+            headers[index] = (candidate, value)
+            used.add(candidate.lower())
+            break
+        else:
+            raise ValueError("no representable HTTP header for value witness")
     if not any(name.lower() == b"host" for name, _ in headers):
         headers.insert(0, (b"Host", b"probe.invalid"))
     if not response and "file_data" in buffers:
@@ -313,7 +336,7 @@ def synthesize(line):
             break
     if request_body:
         headers.append((b"Content-Length", str(len(request_body)).encode()))
-    if not any(name.lower() == b"connection" for name, _ in headers) and not any(value in (b"close" if buffer.endswith("field connection") else b"connection: close") for buffer, value in negative_headers):
+    if not any(name.lower() == b"connection" for name, _ in headers) and not any(value in (b"close" if buffer.endswith("field connection") else b"connection: close") for buffer, value in negative_headers if buffer in ("http_header", "http_header:field connection")):
         headers.append((b"Connection", b"close"))
     code = bytes(buffers.get("http_stat_code", b"200")) or b"200"
     message = bytes(buffers.get("http_stat_msg", b"OK")) or b"OK"
