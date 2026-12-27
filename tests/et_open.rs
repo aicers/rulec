@@ -1601,6 +1601,41 @@ fn http_record(method: &str, body: &[u8]) -> Http {
 }
 
 #[test]
+fn header_buffers_keep_stored_values_regardless_of_request_header_names() {
+    for buffer in ["http.referer", "http.user_agent", "http.cookie"] {
+        for (pattern, empty_matches, filled_matches) in [
+            (r#"content:!"x";"#, true, false),
+            (r#"pcre:!"/x/";"#, true, false),
+            (r#"content:"x";"#, false, true),
+            (r#"bsize:0;"#, true, false),
+        ] {
+            let converted = accepted(&format!("{buffer}; {pattern}"));
+            let compiled = compile(converted.rules).unwrap();
+            let mut matcher = compiled.matcher();
+            for names in [
+                vec![],
+                vec!["Host"],
+                vec!["Host", "Referer", "User-Agent", "Cookie"],
+            ] {
+                for (value, expected) in [("", empty_matches), ("x", filled_matches)] {
+                    let mut request = http_record("GET", b"");
+                    request.referer = value.into();
+                    request.user_agent = value.into();
+                    request.cookie = value.into();
+                    request.request_header_names =
+                        names.iter().map(|name| (*name).into()).collect();
+                    assert_eq!(
+                        !matcher.matches(&request, &[]).unwrap().is_empty(),
+                        expected,
+                        "{buffer}; {pattern}, {value:?}, {names:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn negated_request_body_does_not_match_records_without_request_data() {
     for pattern in [r#"content:!"x";"#, r#"pcre:!"/x/";"#] {
         let converted = accepted(&format!("flow:to_server; file.data; {pattern}"));
