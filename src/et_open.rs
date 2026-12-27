@@ -15,6 +15,13 @@ mod conditions;
 mod data;
 pub(crate) mod parse;
 
+/// The most bytes a bundle may unpack to (256 MiB), counting the whole tar and
+/// every gzip member. It is about 4.6 times a bundle of December 2026.
+///
+/// The rule files are copied out of the unpacked tar, so reading a bundle can
+/// take more than twice this in memory.
+const MAX_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
+
 /// An error reading or compiling an ET Open bundle.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -22,6 +29,12 @@ pub enum EtOpenError {
     /// The input is not readable gzip-compressed tar data.
     #[error("not a tar.gz bundle: {0}")]
     NotATarGz(String),
+    /// The unpacked archive is larger than the limit.
+    #[error("the bundle unpacks to more than {limit} bytes")]
+    TooLarge {
+        /// The most bytes a bundle may unpack to.
+        limit: u64,
+    },
     /// The archive has no included rule files.
     #[error("the bundle contains no rule files")]
     NoRuleFiles,
@@ -69,13 +82,32 @@ fn included(path: &str) -> Option<&str> {
     Some(path)
 }
 
+/// Reads all of `reader`, but at most one byte more than `limit`.
+fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>, EtOpenError> {
+    let mut contents = Vec::new();
+    // The extra byte tells a full archive from one that is too large.
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut contents)
+        .map_err(archive_error)?;
+    if u64::try_from(contents.len()).map_err(archive_error)? > limit {
+        return Err(EtOpenError::TooLarge { limit });
+    }
+    Ok(contents)
+}
+
 fn read_bundle(bytes: &[u8], number: Option<u64>) -> Result<Bundle, EtOpenError> {
+    read_bundle_within(bytes, number, MAX_UNPACKED_BYTES)
+}
+
+fn read_bundle_within(
+    bytes: &[u8],
+    number: Option<u64>,
+    limit: u64,
+) -> Result<Bundle, EtOpenError> {
     // Read through the gzip trailer even if tar has already reached its end.
     // Otherwise a damaged CRC or a truncated final member could go unnoticed.
-    let mut decoded = Vec::new();
-    MultiGzDecoder::new(bytes)
-        .read_to_end(&mut decoded)
-        .map_err(archive_error)?;
+    let decoded = read_limited(MultiGzDecoder::new(bytes), limit)?;
     if decoded.len() < 512 {
         return Err(archive_error("missing tar header"));
     }
@@ -132,9 +164,12 @@ fn read_bundle(bytes: &[u8], number: Option<u64>) -> Result<Bundle, EtOpenError>
 ///
 /// # Errors
 ///
-/// Returns [`EtOpenError::NotATarGz`], [`EtOpenError::NoRuleFiles`], or
-/// [`EtOpenError::NoVersionInfo`], in that precedence order, exactly as
-/// [`convert_et_open`] does. Never returns [`EtOpenError::Compile`].
+/// Returns [`EtOpenError::TooLarge`] as soon as the archive unpacks to more
+/// than 256 MiB, or [`EtOpenError::NotATarGz`] if it is damaged before that.
+/// Then returns [`EtOpenError::NotATarGz`] for unreadable tar data,
+/// [`EtOpenError::NoRuleFiles`], or [`EtOpenError::NoVersionInfo`], in that
+/// precedence order, exactly as [`convert_et_open`] does. Never returns
+/// [`EtOpenError::Compile`].
 pub fn read_et_open_version(
     bundle: &[u8],
     version_number: Option<u64>,
@@ -274,4 +309,132 @@ pub fn inspect_et_open_rule(
         header_values_partly_missing,
         ignores_threshold: parse::has_threshold(line),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write as _};
+
+    use flate2::{Compression, write::GzEncoder};
+    use tar::{Builder, EntryType, Header};
+
+    use super::*;
+
+    const RULE: &[u8] =
+        b"alert dns any any -> any any (msg:\"x\"; sid:9; metadata:updated_at 2026_11_25;)\n";
+
+    fn header(kind: EntryType, size: usize) -> Header {
+        let mut header = Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_size(u64::try_from(size).unwrap());
+        header.set_mode(0o644);
+        header
+    }
+
+    fn tar_of(entries: &[(&str, EntryType, &[u8])]) -> Vec<u8> {
+        let mut tar = Builder::new(Vec::new());
+        for (path, kind, bytes) in entries {
+            let mut header = header(*kind, bytes.len());
+            if kind.is_gnu_sparse() {
+                // A hole before the content claims 4 GiB without holding it.
+                let hole = 4 * 1024 * 1024 * 1024;
+                let gnu = header.as_gnu_mut().unwrap();
+                octal(&mut gnu.sparse[0].offset, hole);
+                octal(&mut gnu.sparse[0].numbytes, len(bytes));
+                octal(&mut gnu.realsize, hole + len(bytes));
+            }
+            tar.append_data(&mut header, path, *bytes).unwrap();
+        }
+        tar.into_inner().unwrap()
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(bytes).unwrap();
+        gz.finish().unwrap()
+    }
+
+    fn octal(field: &mut [u8; 12], value: u64) {
+        field.copy_from_slice(format!("{value:011o}\0").as_bytes());
+    }
+
+    fn len(bytes: &[u8]) -> u64 {
+        u64::try_from(bytes.len()).unwrap()
+    }
+
+    /// Counts the bytes a source without an end gives.
+    struct Endless(u64);
+    impl Read for Endless {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            buffer.fill(0);
+            self.0 += u64::try_from(buffer.len()).unwrap();
+            Ok(buffer.len())
+        }
+    }
+
+    #[test]
+    fn limit_is_256_mib() {
+        assert_eq!(MAX_UNPACKED_BYTES, 268_435_456);
+    }
+
+    #[test]
+    fn reading_stops_one_byte_after_the_limit() {
+        for limit in [0, 1, 1000, 100_000] {
+            let mut source = Endless(0);
+            let error = read_limited(&mut source, limit).unwrap_err();
+            assert!(matches!(error, EtOpenError::TooLarge { limit: l } if l == limit));
+            assert_eq!(source.0, limit + 1);
+        }
+        let exact = [7; 1000];
+        assert_eq!(read_limited(Cursor::new(exact), 1000).unwrap(), exact);
+    }
+
+    #[test]
+    fn bundle_is_accepted_up_to_the_limit() {
+        let tar = tar_of(&[("rules/emerging-dns.rules", EntryType::Regular, RULE)]);
+        let size = len(&tar);
+        let (first, second) = tar.split_at(700);
+        // The members of a gzip stream count together.
+        for bundle in [gzip(&tar), [gzip(first), gzip(second)].concat()] {
+            let read = read_bundle_within(&bundle, None, size).unwrap();
+            assert_eq!(read.files.len(), 1);
+            let error = read_bundle_within(&bundle, None, size - 1)
+                .err()
+                .expect("one byte over the limit");
+            assert!(matches!(error, EtOpenError::TooLarge { limit } if limit == size - 1));
+            assert!(error.to_string().contains(&(size - 1).to_string()));
+        }
+    }
+
+    #[test]
+    fn damage_counts_only_before_the_limit() {
+        let tar = tar_of(&[("rules/emerging-dns.rules", EntryType::Regular, RULE)]);
+        let mut bundle = gzip(&tar);
+        let last = bundle.len() - 1;
+        bundle[last] ^= 1;
+        // The damaged trailer comes after the last unpacked byte.
+        for limit in [len(&tar), MAX_UNPACKED_BYTES] {
+            assert!(matches!(
+                read_bundle_within(&bundle, None, limit),
+                Err(EtOpenError::NotATarGz(_))
+            ));
+        }
+        assert!(matches!(
+            read_bundle_within(&bundle, None, len(&tar) - 1),
+            Err(EtOpenError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn sparse_entries_are_not_read() {
+        let sparse = ("rules/emerging-web.rules", EntryType::GNUSparse, RULE);
+        let regular = ("rules/emerging-dns.rules", EntryType::Regular, RULE);
+        assert!(matches!(
+            read_bundle(&gzip(&tar_of(&[sparse])), None),
+            Err(EtOpenError::NoRuleFiles)
+        ));
+        let read = read_bundle(&gzip(&tar_of(&[sparse, regular])), None).unwrap();
+        assert_eq!(read.files.len(), 1);
+        assert_eq!(read.files[0].path, "emerging-dns.rules");
+    }
 }
