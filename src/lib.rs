@@ -68,10 +68,15 @@
 //! inside strings. Matches are case-sensitive unless `nocase` is specified.
 //! Selecting any buffer resets its cursor, even when selecting it again:
 //! initial distance/within become offset/depth, and initial PCRE R is ignored.
+//! Mixing absolute and relative content positions, or repeating a position
+//! modifier, is a format error even at the start of a buffer.
 //! `bufferlen` tests the current buffer, with exclusive `a<>b` and inclusive
 //! `a<=>b` bounds (including empty intervals). Relative buffer lengths, byte
 //! tests, and every `isdataat` are unavailable packet conditions. PCRE accepts
 //! only i, m, s, R and O; extra comma-separated PCRE arguments are format errors.
+//! Repetition checks distinguish PCRE comments, quoted text, character classes
+//! and character-code escapes. Extended-mode line comments, uncertain regex
+//! syntax and ambiguous repeats such as `{,n}` or `{ n,m }` are unsupported.
 //! Fast-pattern offsets and lengths, detection_filter,
 //! gid and rem do not affect matching. Unknown options are never discarded.
 //!
@@ -114,7 +119,8 @@
 //! not-suspicious, unknown, string-detect, network-scan, protocol-command-decode,
 //! misc-activity, icmp-event and tcp-connection. Every other classification,
 //! including policy-violation and absent classifications, is Minor. MITRE technique
-//! reference paths supply validated Tdddd or Tdddd.ddd techniques; tactics
+//! URL references with the exact host attack.mitre.org and /techniques/ paths
+//! supply validated Tdddd or Tdddd.ddd techniques (HTTP(S) scheme optional); tactics
 //! remain empty. Titles, revisions, classifications and references follow ET.
 //!
 //! # ET Open conversion

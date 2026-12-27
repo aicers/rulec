@@ -44,7 +44,10 @@ literal, position and address conditions, resets cursors on buffer selection,
 and ignores header ports. Rejection precedence is line length (8 KiB),
 unreadable syntax, blocklist, policy, service, ET semantic reasons, then
 pattern/position/repetition limits (64/2,048/2,048). Compilation failures are
-`unsupported_regex`; a bundle with no retained rules fails. The crate's
+`unsupported_regex`; ambiguous repeats and extended-mode line comments use
+that reason too. Mixed absolute/relative or duplicate content position
+modifiers are format errors. Only URL references to the exact MITRE host
+supply techniques. A bundle with no retained rules fails. The crate's
 Snort Community documentation details buffers, syntax, attributes and reasons.
 The built-in blocklist also excludes rules alerting on legitimate traffic,
 including sid 26576. To summarize a local archive:

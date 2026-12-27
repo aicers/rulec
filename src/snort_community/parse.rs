@@ -251,9 +251,13 @@ pub(super) fn convert(bytes: &[u8], blocklist: &Blocklist) -> Result<(Rule, bool
                     if first {
                         flags.retain(|c| c != 'R');
                     }
-                    exceeds |= repetition_exceeded(expression);
+                    match repetition_exceeded(expression) {
+                        Ok(over_limit) => exceeds |= over_limit,
+                        Err(()) => problems.add(reason::UNSUPPORTED_REGEX),
+                    }
                 }
                 let mut pattern = Pattern::new(sticky.clone(), value, negated);
+                let mut positions = Vec::new();
                 for arg in args.iter().skip(1) {
                     let (key, value) = arg
                         .split_once(char::is_whitespace)
@@ -263,6 +267,15 @@ pub(super) fn convert(bytes: &[u8], blocklist: &Blocklist) -> Result<(Rule, bool
                         "fast_pattern" => pattern.fast = true,
                         "fast_pattern_offset" | "fast_pattern_length" => {}
                         "offset" | "depth" | "distance" | "within" => {
+                            if positions.contains(&key)
+                                || positions.iter().any(|previous| {
+                                    matches!(*previous, "offset" | "depth")
+                                        != matches!(key, "offset" | "depth")
+                                })
+                            {
+                                problems.add(reason::FORMAT_ERROR);
+                            }
+                            positions.push(key);
                             if let Ok(n) = value.parse::<i64>() {
                                 exceeds |= n.unsigned_abs() > super::MAX_POSITION;
                                 let key = if first {
@@ -441,20 +454,10 @@ pub(super) fn convert(bytes: &[u8], blocklist: &Blocklist) -> Result<(Rule, bool
             }
         })
         .collect();
-    let techniques: Vec<_> = references
+    let techniques: Vec<_> = options
         .iter()
-        .filter_map(|reference| {
-            let (_, rest) = reference.split_once("attack.mitre.org/techniques/")?;
-            let technique = rest.trim_end_matches('/').replace('/', ".");
-            let rest = technique.strip_prefix('T')?;
-            let (main, sub) = rest
-                .split_once('.')
-                .map_or((rest, None), |(a, b)| (a, Some(b)));
-            (main.len() == 4
-                && main.bytes().all(|b| b.is_ascii_digit())
-                && sub.is_none_or(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())))
-            .then_some(technique)
-        })
+        .filter(|(kind, _)| *kind == "reference")
+        .filter_map(|(_, value)| technique(value))
         .collect();
     if !techniques.is_empty() {
         yaml.push_str(&format!(
@@ -576,8 +579,37 @@ fn length(value: &str) -> Option<Vec<String>> {
     Some(vec![format!("{operator}{number}")])
 }
 
-fn repetition_exceeded(expression: &str) -> bool {
+/// Extract only URL references whose authority is the MITRE host itself.
+fn technique(reference: &str) -> Option<String> {
+    let (kind, value) = reference.split_once(',')?;
+    if kind.trim() != "url" {
+        return None;
+    }
+    let value = value.trim();
+    let path = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+        .unwrap_or(value)
+        .strip_prefix("attack.mitre.org/techniques/")?;
+    let technique = path.trim_end_matches('/').replace('/', ".");
+    let rest = technique.strip_prefix('T')?;
+    let (main, sub) = rest
+        .split_once('.')
+        .map_or((rest, None), |(a, b)| (a, Some(b)));
+    (main.len() == 4
+        && main.bytes().all(|b| b.is_ascii_digit())
+        && sub.is_none_or(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())))
+    .then_some(technique)
+}
+
+/// Lex the PCRE constructs that can hide braces, rather than interpreting
+/// every numeric brace as a repeat. Uncertain syntax is rejected, leaving
+/// full regex validation to vectorscan after the limits have been checked.
+fn repetition_exceeded(expression: &str) -> Result<bool, ()> {
     let (mut quoted, mut class, mut class_start) = (false, false, false);
+    let mut extended = false;
+    let mut groups = Vec::new();
+    let mut exceeds = false;
     let mut chars = expression.chars().peekable();
     while let Some(c) = chars.next() {
         if quoted {
@@ -587,17 +619,33 @@ fn repetition_exceeded(expression: &str) -> bool {
             continue;
         }
         if c == '\\' {
-            if chars.next() == Some('Q') {
-                quoted = true;
+            match chars.next() {
+                Some('Q') => quoted = true,
+                Some('x' | 'o' | 'g' | 'k' | 'p' | 'P' | 'N') => {
+                    if chars.next_if_eq(&'{').is_some() {
+                        // Character codes, properties and references are not repeats.
+                        if !chars.by_ref().any(|c| c == '}') {
+                            return Err(());
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => return Err(()),
             }
             class_start = false;
             continue;
         }
         if class {
-            if c == '[' && chars.next_if_eq(&':').is_some() {
-                // A POSIX class terminator does not close its enclosing class.
-                while let Some(c) = chars.next() {
-                    if c == ':' && chars.next_if_eq(&']').is_some() {
+            if c == '[' && chars.peek() == Some(&':') {
+                let mut posix = chars.clone();
+                posix.next();
+                while let Some(c) = posix.next() {
+                    if c == ':' && posix.next_if_eq(&']').is_some() {
+                        chars = posix;
+                        break;
+                    }
+                    if c == ']' {
+                        // Without a matching :], [: is ordinary class text.
                         break;
                     }
                 }
@@ -609,14 +657,60 @@ fn repetition_exceeded(expression: &str) -> bool {
             continue;
         }
         match c {
+            '#' if extended => {
+                // vectorscan does not support extended-mode line comments.
+                // Reject before a comment's text can influence limit checks.
+                return Err(());
+            }
+            '(' => {
+                if chars.next_if_eq(&'?').is_some() {
+                    if chars.next_if_eq(&'#').is_some() {
+                        if !chars.by_ref().any(|c| c == ')') {
+                            return Err(());
+                        }
+                        continue;
+                    }
+                    if chars
+                        .peek()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || *c == '-')
+                    {
+                        let mut mode = extended;
+                        let mut enable = true;
+                        while let Some(c) = chars.peek().copied() {
+                            match c {
+                                '-' => enable = false,
+                                'x' => mode = enable,
+                                'i' | 'm' | 's' | 'U' | 'J' => {}
+                                ':' | ')' => break,
+                                _ => return Err(()),
+                            }
+                            chars.next();
+                        }
+                        match chars.next() {
+                            Some(':') => groups.push(extended),
+                            Some(')') => {
+                                extended = mode;
+                                continue;
+                            }
+                            _ => return Err(()),
+                        }
+                        extended = mode;
+                        continue;
+                    }
+                    // Conditional/branch-reset/recursive syntax is outside this lexer.
+                    if !matches!(chars.peek(), Some(':' | '=' | '!' | '<' | '>')) {
+                        return Err(());
+                    }
+                }
+                groups.push(extended);
+            }
+            ')' => extended = groups.pop().ok_or(())?,
             '[' => {
                 class = true;
                 class_start = true;
                 let _ = chars.next_if_eq(&'^');
             }
             '{' => {
-                // Malformed braces can be literal PCRE text. Only complete
-                // numeric quantifiers carry repetition limits.
                 let mut bounds = chars.clone();
                 let mut count = String::new();
                 let mut closed = false;
@@ -625,7 +719,7 @@ fn repetition_exceeded(expression: &str) -> bool {
                         closed = true;
                         break;
                     }
-                    if !c.is_ascii_digit() && c != ',' {
+                    if !c.is_ascii_digit() && c != ',' && !c.is_ascii_whitespace() {
                         break;
                     }
                     count.push(c);
@@ -635,21 +729,25 @@ fn repetition_exceeded(expression: &str) -> bool {
                     || numeric(&count),
                     |(low, high)| numeric(low) && (high.is_empty() || numeric(high)),
                 );
+                if closed && !valid && count.bytes().any(|b| b.is_ascii_digit()) {
+                    // PCRE versions disagree on omitted lower bounds and spaces.
+                    return Err(());
+                }
                 if closed && valid {
                     chars = bounds;
-                    if count
+                    exceeds |= count
                         .split(',')
                         .filter(|s| !s.is_empty())
-                        .any(|s| s.parse::<u64>().map_or(true, |n| n > super::MAX_REPETITION))
-                    {
-                        return true;
-                    }
+                        .any(|s| s.parse::<u64>().map_or(true, |n| n > super::MAX_REPETITION));
                 }
             }
             _ => {}
         }
     }
-    false
+    if class || !groups.is_empty() {
+        return Err(());
+    }
+    Ok(exceeds)
 }
 
 fn severity(priority: Option<&str>, class: Option<&str>) -> &'static str {

@@ -644,3 +644,108 @@ fn classtype_severity_table() {
         Some("Minor")
     );
 }
+
+#[test]
+fn repetition_limits_distinguish_comments_codes_and_ambiguous_braces() {
+    for expression in [
+        r"(?#{4000})a",
+        r"(?x)a\#{40}",
+        r"(?x:a)(?-x)#{40}",
+        r"\Q{4000}[\E",
+        r"[#{4000}]",
+    ] {
+        accepted(&format!(r#"http_uri; pcre:"/{expression}/";"#));
+    }
+    for expression in [
+        r"^(?#[)b{2049}$",
+        r"(?#\Q)a{2049}",
+        r"^[[:a]b{2049}$",
+        r"\[a{2049}",
+        r"[]a]{2049}",
+        r"(?x:a)(?-x)#{2049}",
+        r"(?x:a)(?-x:a{2049})",
+        r"(?x:(?-x:a))#{2049}",
+    ] {
+        // Last pattern has an extended comment outside the scoped groups only
+        // if x leaked out; the outer mode is the default here.
+        dropped(
+            &format!(r#"http_uri; pcre:"/{expression}/";"#),
+            "limit_exceeded",
+        );
+    }
+    for expression in [
+        r"(?x)a#{4000}",
+        r"(?x:a#{4000})",
+        r"\x{4000}",
+        r"a{,4000}",
+        r"a{ 2,4000 }",
+    ] {
+        dropped(
+            &format!(r#"http_uri; pcre:"/{expression}/";"#),
+            "unsupported_regex",
+        );
+    }
+}
+
+#[test]
+fn techniques_require_a_url_reference_to_the_mitre_host() {
+    for value in [
+        "url,notattack.mitre.org/techniques/T1071",
+        "url,evil.example/attack.mitre.org/techniques/T1071",
+        "url,example.com/?u=https://attack.mitre.org/techniques/T1071",
+        "url,user@attack.mitre.org/techniques/T1071",
+        "cve,attack.mitre.org/techniques/T1071",
+        "url,https://attack.mitre.org.evil.example/techniques/T1071",
+    ] {
+        let result = accepted(&format!(r#"http_uri; content:"x"; reference:{value};"#));
+        assert!(result.rules[0].techniques().is_empty(), "{value}");
+        assert_eq!(result.rules[0].references().len(), 1);
+    }
+    for value in [
+        "attack.mitre.org/techniques/T1071/001",
+        "http://attack.mitre.org/techniques/T1071.001",
+        "https://attack.mitre.org/techniques/T1071/001/",
+    ] {
+        let result = accepted(&format!(r#"http_uri; content:"x"; reference:url,{value};"#));
+        assert_eq!(result.rules[0].techniques(), ["T1071.001"]);
+    }
+}
+
+#[test]
+fn content_rejects_mixed_and_duplicate_position_modifiers() {
+    for prefix in [
+        "http_uri;",
+        "http_uri; content:\"x\";",
+        "http_uri; content:\"x\"; http_uri;",
+    ] {
+        for absolute in ["offset 5", "depth 3"] {
+            for relative in ["distance 0", "within 8"] {
+                for modifiers in [
+                    format!("{absolute},{relative}"),
+                    format!("{relative},{absolute}"),
+                ] {
+                    dropped(
+                        &format!("{prefix} content:\"abc\",{modifiers};"),
+                        "format_error",
+                    );
+                }
+            }
+        }
+        for modifier in ["offset", "depth", "distance", "within"] {
+            dropped(
+                &format!("{prefix} content:\"abc\",{modifier} 3,{modifier} 9;"),
+                "format_error",
+            );
+        }
+    }
+    assert!(!matches(
+        r#"http_uri; content:"abc",distance 5,within 3;"#,
+        "uri.normalized",
+        b"abc"
+    ));
+    assert!(matches(
+        r#"http_uri; content:"abc",distance 5,within 3;"#,
+        "uri.normalized",
+        b"12345abc"
+    ));
+}
