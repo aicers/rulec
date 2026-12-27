@@ -37,7 +37,8 @@ pub struct Rule {
     pub(crate) detection: Expr,
     /// Every field name the search identifiers of the detection use,
     /// sorted and without repeats, including those of identifiers the
-    /// condition leaves out of [`Rule::detection`].
+    /// condition leaves out of [`Rule::detection`] and any additional
+    /// fields read by converted conditions.
     pub(crate) fields: Vec<String>,
 }
 
@@ -333,9 +334,12 @@ impl Rule {
         &self.references
     }
 
-    /// Returns every field used by the search identifiers, sorted without repeats.
+    /// Returns every field used by the rule, sorted without repeats.
     ///
     /// Includes field references and identifiers the condition does not select.
+    /// Also includes fields read by converted conditions, such as
+    /// `request_header_names` for SigmaHQ and Agentic Attack HTTP header
+    /// `null` tests.
     #[must_use]
     pub fn fields(&self) -> &[String] {
         &self.fields

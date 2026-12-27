@@ -18,9 +18,9 @@ use giganto_client::{
 use jiff::civil::date;
 use rulec::{
     Blocklist, Conversion, FieldStatus, Model, Os, SigmaHqError, Source, VERSION,
-    catalog_field_prefixes, catalog_fields, compile, content_digest, convert_sigma_hq,
-    convert_sigma_hq_emerging, field_status, read_sigma_hq_emerging_version, read_sigma_hq_version,
-    reason, unknown_fields,
+    catalog_field_prefixes, catalog_fields, compile, content_digest,
+    convert_agentic_attack_detections, convert_sigma_hq, convert_sigma_hq_emerging, field_status,
+    read_sigma_hq_emerging_version, read_sigma_hq_version, reason, unknown_fields,
 };
 use zip::{ZipWriter, write::FullFileOptions};
 
@@ -2211,5 +2211,259 @@ fn escapes_in_request_targets_are_compared_as_written() {
             &format!("  s: {{{field}|contains: /ecp/}}\n  condition: s\n"),
             &[("/ecp/a", true), ("/%65cp/a", false)],
         );
+    }
+}
+
+#[test]
+fn regeorg_requires_absent_request_headers() {
+    let rule = source_rule(
+        "2ea44a60-cfda-11ea-87d0-0242ac130003",
+        "{category: webserver}",
+        "  selection: {cs-uri-query|contains: ['cmd=read', 'connect&target', 'cmd=connect', 'cmd=disconnect', 'cmd=forward']}\n  filter: {cs-referer: null, cs-user-agent: null, cs-method: POST}\n  condition: selection and filter\n",
+    );
+    let c = convert_one(&rule);
+    assert_accepted(&c, 1);
+    let mut request = Http {
+        uri: "/tunnel?cmd=connect".into(),
+        referer: String::new(),
+        user_agent: String::new(),
+        request_header_names: vec!["Host".into()],
+        ..http()
+    };
+    assert!(matches(&c, &request));
+    let compiled = compile(c.rules.clone()).unwrap();
+    let matched = compiled.matcher().matches(&request, &[]).unwrap();
+    assert_eq!(
+        matched.first().unwrap().fields(),
+        ["method", "request_header_names", "uri"]
+    );
+    for names in [
+        vec!["Host", "rEfErEr"],
+        vec!["Host", "uSeR-aGeNt"],
+        vec!["Referer", "User-Agent"],
+        vec![],
+    ] {
+        request.request_header_names = names.into_iter().map(String::from).collect();
+        assert!(!matches(&c, &request));
+    }
+}
+
+#[test]
+fn fortiweb_excludes_requests_without_a_referer() {
+    let rule = source_rule(
+        "f425637f-891c-4191-a6c4-3bb1b70513b4",
+        "{category: webserver}",
+        "  selection: {cs-uri-query|contains: '/api/v2.0/user/remoteserver.saml', cs-method: POST}\n  filter1: {cs-referer|contains: '/root/user/remote-user/saml-user/'}\n  filter2: {cs-referer: null}\n  condition: selection and not filter1 and not filter2\n",
+    );
+    let c = convert_sigma_hq_emerging(
+        &archive(
+            &[("rules-emerging-threats/fortiweb.yml", rule.as_bytes())],
+            SHA,
+            &[Some(MTIME)],
+        ),
+        &Blocklist::default(),
+    )
+    .unwrap();
+    assert_accepted(&c, 1);
+    let mut request = Http {
+        uri: "/api/v2.0/user/remoteserver.saml".into(),
+        referer: String::new(),
+        request_header_names: vec!["Host".into()],
+        ..http()
+    };
+    assert!(!matches(&c, &request));
+    request.request_header_names.push("rEfErEr".into());
+    assert!(matches(&c, &request));
+    let compiled = compile(c.rules.clone()).unwrap();
+    let mut matcher = compiled.matcher();
+    let matched = matcher.matches(&request, &[]).unwrap();
+    assert_eq!(
+        matched.first().unwrap().fields(),
+        ["method", "request_header_names", "uri"]
+    );
+    request.referer = "/root/user/remote-user/saml-user/".into();
+    assert!(!matches(&c, &request));
+    request.referer.clear();
+    request.request_header_names.clear();
+    assert!(matches(&c, &request));
+    let matched = matcher.matches(&request, &[]).unwrap();
+    assert_eq!(matched.first().unwrap().fields(), ["method", "uri"]);
+}
+
+/// Exercises the shared Sigma path through all three archive converters.
+fn web_conversions(rule: &str) -> [Conversion; 3] {
+    [
+        convert_one(rule),
+        convert_sigma_hq_emerging(
+            &archive(
+                &[("rules-emerging-threats/web.yml", rule.as_bytes())],
+                SHA,
+                &[Some(MTIME)],
+            ),
+            &Blocklist::default(),
+        )
+        .unwrap(),
+        convert_agentic_attack_detections(
+            &archive(
+                &[("wrapper/sigma/web.yml", rule.as_bytes())],
+                SHA,
+                &[Some(MTIME)],
+            ),
+            Some("v-test"),
+            &Blocklist::default(),
+        )
+        .unwrap(),
+    ]
+}
+
+#[test]
+fn web_header_null_distinguishes_missing_empty_and_unknown_in_all_sources() {
+    for logsource in ["{category: proxy}", "{category: webserver}", ZEEK_HTTP] {
+        let fields: &[(&str, &str, &str)] = if logsource == ZEEK_HTTP {
+            &[
+                ("referrer", "referer", "rEfErEr"),
+                ("user_agent", "user_agent", "uSeR-aGeNt"),
+            ]
+        } else {
+            &[
+                ("cs-referer", "referer", "rEfErEr"),
+                ("cs-referrer", "referer", "rEfErEr"),
+                ("cs-user-agent", "user_agent", "uSeR-aGeNt"),
+                ("c-useragent", "user_agent", "uSeR-aGeNt"),
+                ("cs-cookie", "cookie", "cOoKiE"),
+            ]
+        };
+        for (source_field, target, header) in fields {
+            for condition in ["selection", "not selection", "not not selection"] {
+                let rule = simple(
+                    "header",
+                    logsource,
+                    &format!("{{{source_field}: null}}"),
+                    condition,
+                );
+                for c in web_conversions(&rule) {
+                    assert_accepted(&c, 1);
+                    let rule = c.rules.first().unwrap();
+                    let mut expected_fields = ["request_header_names", *target];
+                    expected_fields.sort_unstable();
+                    assert_eq!(rule.fields(), expected_fields);
+                    let bundle = rulec::RuleBundle::new(rule.source(), c.rules).unwrap();
+                    let bundle =
+                        rulec::RuleBundle::from_bytes(&bundle.to_bytes().unwrap()).unwrap();
+                    let compiled = compile(bundle.into_rules()).unwrap();
+                    let mut matcher = compiled.matcher();
+                    for value in ["", "recorded value"] {
+                        for (names, absent) in [
+                            (
+                                vec!["Host", "X-Referer", "User-Agent-Extra", "Cookie-Extra"],
+                                true,
+                            ),
+                            (vec!["Host", *header], false),
+                            (vec![], false),
+                        ] {
+                            let request = Http {
+                                referer: value.into(),
+                                user_agent: value.into(),
+                                cookie: value.into(),
+                                request_header_names: names
+                                    .iter()
+                                    .map(|name| (*name).into())
+                                    .collect(),
+                                ..http()
+                            };
+                            let expected = if condition == "not selection" {
+                                !absent
+                            } else {
+                                absent
+                            };
+                            let matched = matcher.matches(&request, &[]).unwrap();
+                            assert_eq!(
+                                !matched.is_empty(),
+                                expected,
+                                "{logsource} {source_field} {target} {condition} {value:?} {names:?}"
+                            );
+                            if let Some(matched) = matched.first() {
+                                let expected_fields: &[&str] = if names.is_empty() {
+                                    &[]
+                                } else {
+                                    &["request_header_names"]
+                                };
+                                assert_eq!(
+                                    matched.fields(),
+                                    expected_fields,
+                                    "{logsource} {source_field} {condition} {names:?}"
+                                );
+                            }
+                        }
+                    }
+                    // Custom events still use the original null semantics when names are unknown.
+                    let matched = matcher.matches(&TestEvent::http(), &[]).unwrap();
+                    assert_eq!(!matched.is_empty(), condition != "not selection");
+                    if let Some(matched) = matched.first() {
+                        let mut expected_fields = ["request_header_names", *target];
+                        expected_fields.sort_unstable();
+                        assert_eq!(matched.fields(), expected_fields);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn web_header_value_conditions_keep_stored_values_when_headers_are_missing() {
+    for field in ["cs-referer", "cs-user-agent", "cs-cookie"] {
+        for (key, value, stored, expected) in [
+            (field.to_string(), "''", "", true),
+            (field.to_string(), "'*'", "", true),
+            (format!("{field}|exists"), "true", "", true),
+            (format!("{field}|exists"), "false", "", false),
+            (format!("{field}|contains"), "value", "recorded value", true),
+            (format!("{field}|neq"), "other", "recorded value", true),
+            (field.to_string(), "['', 'other']", "", true),
+        ] {
+            for c in web_conversions(&simple(
+                "value",
+                "{category: webserver}",
+                &format!("{{{key}: {value}}}"),
+                "selection",
+            )) {
+                let request = Http {
+                    referer: stored.into(),
+                    user_agent: stored.into(),
+                    cookie: stored.into(),
+                    request_header_names: vec!["Host".into()],
+                    ..http()
+                };
+                assert_eq!(matches(&c, &request), expected, "{key}: {value}");
+            }
+        }
+    }
+}
+
+#[test]
+fn header_nulls_in_alternative_maps_preserve_other_conditions() {
+    let rule = source_rule(
+        "alternatives",
+        "{category: webserver}",
+        "  selection:\n    - {cs-cookie: null, cs-method: POST}\n    - {cs-referer: null, cs-method: GET}\n  condition: selection\n",
+    );
+    for c in web_conversions(&rule) {
+        for (method, names, expected) in [
+            ("POST", vec!["Host", "Referer"], true),
+            ("POST", vec!["Host", "Cookie"], false),
+            ("GET", vec!["Host", "Cookie"], true),
+            ("GET", vec!["Host", "Referer"], false),
+            ("DELETE", vec!["Host"], false),
+        ] {
+            let request = Http {
+                method: method.into(),
+                referer: String::new(),
+                cookie: String::new(),
+                request_header_names: names.into_iter().map(String::from).collect(),
+                ..http()
+            };
+            assert_eq!(matches(&c, &request), expected);
+        }
     }
 }
