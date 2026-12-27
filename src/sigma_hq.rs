@@ -5,13 +5,14 @@ use std::{
     io::{Cursor, Read},
 };
 
+use giganto_client::RawEventKind;
 use jiff::civil::Date;
 use zip::ZipArchive;
 
 use crate::{
     Blocklist, CompileError, Conversion, ConversionSummary, OrderKey, ReadError, Rule, Source,
     SourceVersion, compile, content_digest, detection,
-    expr::{Expr, Piece},
+    expr::{Expr, Leaf, Piece, StrPattern, Test},
     reason,
     sigma_hq_mapping::{MAPPINGS, Mapping, get, text},
     yaml::{self, Node},
@@ -20,6 +21,7 @@ use crate::{
 // Well above observed upstream sizes, while bounding caller-supplied expansion.
 const MAX_MEMBER_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const REQUEST_HEADER_NAMES: &str = "request_header_names";
 
 /// The `os` of the macOS mapping entries and the `product` of macOS rules.
 const MACOS: &str = "macos";
@@ -617,7 +619,12 @@ fn convert_mapping(
         )]),
     ));
     attributes.push(("detection".into(), converted));
-    let rule = Rule::from_node(Node::Map(attributes)).map_err(read_reason)?;
+    let mut rule = Rule::from_node(Node::Map(attributes)).map_err(read_reason)?;
+    if rule.kind() == RawEventKind::Http && request_header_nulls(&mut rule.detection) {
+        rule.fields.push(REQUEST_HEADER_NAMES.into());
+        rule.fields.sort_unstable();
+        rule.fields.dedup();
+    }
     debug_assert!(crate::unknown_fields(&rule).is_ok_and(|fields| fields.is_empty()));
     Ok((
         rule,
@@ -626,6 +633,52 @@ fn convert_mapping(
             never_under_not,
         },
     ))
+}
+
+/// Replaces header null tests with name-based absence checks, retaining the
+/// original null test when the record has no header-name information.
+fn request_header_nulls(expr: &mut Expr) -> bool {
+    match expr {
+        Expr::And(items) | Expr::Or(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= request_header_nulls(item);
+            }
+            changed
+        }
+        Expr::Not(item) => request_header_nulls(item),
+        Expr::Leaf(Leaf {
+            field,
+            test: Test::Null,
+        }) => {
+            let header = match field.as_str() {
+                "referer" => "Referer",
+                "user_agent" => "User-Agent",
+                "cookie" => "Cookie",
+                _ => return false,
+            };
+            let names = |test| {
+                Expr::Leaf(Leaf {
+                    field: REQUEST_HEADER_NAMES.into(),
+                    test,
+                })
+            };
+            let present = names(Test::Str(StrPattern {
+                pieces: vec![Piece::Lit(header.as_bytes().to_vec())],
+                cased: false,
+            }));
+            let original = std::mem::replace(expr, Expr::Never);
+            *expr = Expr::or(vec![
+                Expr::and(vec![
+                    names(Test::Exists(true)),
+                    Expr::Not(Box::new(present)),
+                ]),
+                Expr::and(vec![names(Test::Null), original]),
+            ]);
+            true
+        }
+        Expr::Leaf(_) | Expr::Never => false,
+    }
 }
 
 /// Checks grammar with safe stand-ins for values, then checks each actual

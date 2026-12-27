@@ -105,8 +105,8 @@
 //! negating the match, so an absent buffer never satisfies them. An existing
 //! empty value can satisfy a negated match. Raw string fields such as
 //! `user_agent` store both an absent header and a present empty header as
-//! an empty string; the record cannot distinguish those cases, and the
-//! converter treats both as an existing empty buffer.
+//! an empty string; ET Open conversion treats both as an existing empty
+//! buffer, regardless of `request_header_names`.
 //!
 //! An initial PCRE `R` flag searches from cursor zero. Later relative PCRE
 //! beginning/word assertions are rejected because they see a sliced subject
@@ -195,6 +195,17 @@
 //! condition is the core one. A rule that only loses an exception stays.
 //!
 //! ## Mapping and added conditions
+//!
+//! In SigmaHQ and Agentic Attack Sigma web rules, `null` on a field mapped
+//! to `referer`, `user_agent`, or `cookie` tests whether the corresponding
+//! request header (`Referer`, `User-Agent`, or `Cookie`) is absent from
+//! `request_header_names`, comparing names without ASCII case sensitivity.
+//! A present header with an empty value does not satisfy `null`. When the
+//! name list is empty, presence is unknown and the original field's null
+//! test is used; the stored empty string remains an existing value. Other
+//! conditions, including equality with an empty string, still compare the
+//! stored value even when the header is absent. ET Open rules retain their
+//! existing buffer semantics.
 //!
 //! `data/sigma_hq_mapping.yaml`, embedded with `include_str!`, is the complete
 //! mapping data. Each list entry has `logsource`, `kind`, optional `os`,
