@@ -375,6 +375,24 @@ class OrchestrationTests(unittest.TestCase):
             self.assertEqual(result["counts"], {"equal": 1, "snort_only": 0, "rulec_only": 0})
             self.assertEqual(result["errors"], [])
 
+    def test_replay_failures_identify_only_the_stage_and_target_sid(self):
+        for fault, reason in [("crash", "Snort replay process failed"), ("missing", "Snort alert output missing"), ("invalid", "Snort alert output invalid"), ("identity", "Snort alert rule identity mismatch")]:
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as name:
+                work, output, provenance = self.fixture(Path(name))
+                engine = self.fake_engine(work, provenance, fault)
+                def execute(command, **kwargs):
+                    child = engine(command, **kwargs)
+                    if "-r" in command and fault in ("invalid", "identity"):
+                        sid = Path(command[command.index("-r") + 1]).stem
+                        path = work / ("snort-" + sid) / "alert_json.txt"
+                        path.write_text(source() if fault == "invalid" else json.dumps({"sid": 999, "rev": 1}))
+                    return child
+                result = snort.run(work, output, run.save, execute)
+                self.assertEqual(result["reason"], reason)
+                self.assertEqual(result["errors"], [reason])
+                self.assertEqual(result["sid"], "1")
+                self.assertNotIn("private fixture", (output / "snort-differential.json").read_text())
+
     def test_source_failure_skips_without_any_engine(self):
         with tempfile.TemporaryDirectory() as name:
             work, output, _ = self.fixture(Path(name))

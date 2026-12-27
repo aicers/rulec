@@ -517,7 +517,7 @@ def run(work, output, save, execute=subprocess.run, tool=Path("target/release/ex
         report = {"status": "skipped", "reason": "Snort Community conversion failed", "errors": [], "rules": []}
         save(output / "snort-differential.json", report)
         return report
-    stage, version = "Snort archive/rule/probe preparation failed", None
+    stage, version, failed_sid = "Snort archive/rule/probe preparation failed", None, None
     try:
         provenance, failed, filters, allowed_marks = prepare(work, conversion, save)
         rule_digest = digest(work / "snort.rules")
@@ -547,22 +547,28 @@ def run(work, output, save, execute=subprocess.run, tool=Path("target/release/ex
         total = re.search(r"total rules loaded:\s*(\d+)", loaded)
         if not total or int(total[1]) != len(provenance["rules"]):
             raise ValueError("partial rule load")
-        stage = "Snort replay failed or output missing"
+        stage = "Snort probe inputs unreadable"
         inputs = json.loads((work / "snort-records.json").read_text())["probes"]
         alerts = {}
         for sid in inputs:
+            failed_sid = sid
+            stage = "Snort replay process failed"
             log = work / ("snort-" + sid)
             log.mkdir(exist_ok=True)
             alert_path = log / "alert_json.txt"
             alert_path.unlink(missing_ok=True)
             checked([*command, "-r", "/work/" + sid + ".pcap", "-l", "/work/" + log.name, "-k", "none"])
+            stage = "Snort alert output missing"
             if not alert_path.is_file():
                 raise ValueError("no results")
+            stage = "Snort alert output invalid"
             items = [json.loads(line) for line in alert_path.read_text().splitlines() if line.strip()]
             known = {r["sid"]: r["rev"] for r in provenance["rules"]}
+            stage = "Snort alert rule identity mismatch"
             if any(str(a["sid"]) not in known or a["rev"] != (known[str(a["sid"])] or 0) for a in items):
                 raise ValueError("unexpected rule")
             alerts[sid] = {str(a["sid"]) for a in items}
+        failed_sid = None
         stage = "rulec comparison or provenance failed"
         checked([str(tool), "snort-match", str(work)])
         comparison = json.loads((work / "snort-rulec.json").read_text())
@@ -580,5 +586,7 @@ def run(work, output, save, execute=subprocess.run, tool=Path("target/release/ex
     except Exception:
         # Deliberately do not serialize exceptions, stdout or stderr, even on failure.
         report = {"status": "failed", "reason": stage, "errors": [stage], "snort_version": version, "rules": []}
+        if failed_sid is not None:
+            report["sid"] = failed_sid
     save(output / "snort-differential.json", report)
     return report

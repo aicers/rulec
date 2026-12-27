@@ -183,7 +183,9 @@ original rule file and converted bundle across preparation and replay. Both
 sides verify the complete SID/revision list and the same HOME_NET/complement
 EXTERNAL_NET. `--pedantic` rejects rule-loading warnings, and the loaded-rule
 count must equal the entire accepted set. Snort diagnostics remain captured and
-private even on error.
+private even on error. Replay failures report only the target SID and a fixed
+reason distinguishing process failure, missing or invalid alert output, and
+alert rule identity disagreement.
 
 ### Pair classifications and explanations
 
