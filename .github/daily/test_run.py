@@ -58,8 +58,8 @@ class DailyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             work = Path(name)
             items = run.download_sources(work, fetch)
-            self.assertEqual(len(items), 4)
-            agentic = items[-1]
+            self.assertEqual(len(items), 5)
+            agentic = items[-2]
             self.assertIsNone(agentic["error"])
             self.assertEqual(agentic["version"], "v1/test")
             self.assertRegex(agentic["utc_date"], r"^\d{4}-\d{2}-\d{2}$")
@@ -74,7 +74,7 @@ class DailyTests(unittest.TestCase):
                     return json.dumps(release).encode()
                 raise OSError("zip unavailable")
             with tempfile.TemporaryDirectory() as name:
-                item = run.download_sources(Path(name), fetch)[-1]
+                item = run.download_sources(Path(name), fetch)[-2]
                 self.assertIn("download failed", item["error"])
                 self.assertIsNone(item["path"])
 
@@ -225,15 +225,15 @@ class DailyTests(unittest.TestCase):
             self.assertIsNotNone(result[1]["error"])
             self.assertIsNone(result[2]["error"])
             self.assertEqual(result[2]["version"], "a" * 40)
-            self.assertEqual(len(calls), 6)
+            self.assertEqual(len(calls), 7)
 
     def test_download_failure_records_http_status_without_response_body(self):
         def fetch(url):
             raise urllib.error.HTTPError(url, 503, "Service Unavailable", None, None)
         with tempfile.TemporaryDirectory() as name:
             reports = run.download_sources(Path(name), fetch)
-            self.assertEqual(len(reports), 4)
-            self.assertTrue(all("HTTP 503" in report["error"] for report in reports))
+            self.assertEqual(len(reports), 5)
+            self.assertTrue(all("HTTP 503" in report["error"] for report in reports if report["source"] != "snort_community"))
 
     def test_et_download_failure_does_not_stop_sigma(self):
         def fetch(url):

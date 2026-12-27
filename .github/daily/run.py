@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import ssl
 import subprocess
 import tarfile
@@ -17,12 +18,19 @@ import urllib.request
 import urllib.parse
 import zipfile
 
+import snort
+
 HERE = Path(__file__).resolve().parent
 HOME_NET = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]
 ARTIFACT = "daily-results"
 # How long to wait, in seconds, before the second and the third try of a download.
 RETRY_WAITS = (5, 20)
-KEY_PATTERN = re.compile(r"<!-- rulec-differential:sid=\d+;rev=(?:\d+|None) -->")
+KEY_PATTERN = re.compile(r"<!-- rulec-differential:(?:source=(?:et_open|snort_community);)?sid=\d+;rev=(?:\d+|None) -->")
+SNORT_DOWNLOAD_FAILURES = {
+    "tls": "TLS handshake failed: the peer may not accept TLS 1.3 and the post-quantum key exchange X25519MLKEM768",
+    "certificate": "Snort Community certificate verification failed",
+    "tcp": "Snort Community TCP connection failed",
+}
 
 
 def save(path, value):
@@ -43,6 +51,37 @@ def failure_reason(error):
     if isinstance(error, urllib.error.URLError):
         return f"network error: {error.reason}"
     return f"{type(error).__name__}: {error}"
+
+
+def download_causes(error):
+    """Read wrapped causes without exposing their messages to the caller's output."""
+    cause = error.reason if isinstance(error, urllib.error.URLError) else error
+    chain, seen = [], set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        chain.append(cause)
+        cause = getattr(cause, "__cause__", None) or getattr(cause, "__context__", None)
+    return chain
+
+
+def identified_tls_failure(error):
+    return any(isinstance(c, ssl.SSLError) or any(word in str(c).lower() for word in ("handshake", "protocol_version", "no common group")) for c in download_causes(error))
+
+
+def snort_download_failure(error):
+    """Classify without publishing exception text or a signed redirect URL."""
+    if isinstance(error, urllib.error.HTTPError):
+        return None  # HTTP failures retain the existing download-failure behavior.
+    chain = download_causes(error)
+    message = " ".join(str(c) for c in chain).lower()
+    if any(isinstance(c, ssl.SSLCertVerificationError) for c in chain) or any(word in message for word in ("certificate verify failed", "certificate verification failed", "certificate_verify_failed")):
+        return "certificate"
+    if identified_tls_failure(error):
+        return "tls"
+    if any(isinstance(c, (socket.gaierror, ConnectionRefusedError, TimeoutError)) for c in chain):
+        return "tcp"
+    # An opaque socket failure cannot establish whether TCP or TLS failed.
+    return "tls"
 
 
 class PublicDownloadRedirect(urllib.request.HTTPRedirectHandler):
@@ -68,11 +107,17 @@ def fetch(url, token=None):
         try:
             return fetch_once(url, token)
         except Exception as error:
+            if urllib.parse.urlsplit(url).hostname == "www.snort.org" and snort_download_failure(error) == "tls":
+                if identified_tls_failure(error):
+                    raise  # Identified handshake refusals never retry.
             if not is_temporary(error):
                 raise
             # The query is left out: that of a download may carry a signature.
             address = urllib.parse.urlsplit(url)
-            print(f"{address.hostname}{address.path}: {failure_reason(error)}; trying again in {wait} s", flush=True)
+            if address.hostname == "www.snort.org":
+                print(f"Snort Community download failed; trying again in {wait} s", flush=True)
+            else:
+                print(f"{address.hostname}{address.path}: {failure_reason(error)}; trying again in {wait} s", flush=True)
         time.sleep(wait)
     return fetch_once(url, token)
 
@@ -90,7 +135,7 @@ def fetch_once(url, token=None):
 def download_sources(work, get=fetch):
     work.mkdir(parents=True, exist_ok=True)
     sources = []
-    for name in ("et_open", "sigma_hq", "sigma_hq_emerging", "agentic_attack_detections"):
+    for name in ("et_open", "sigma_hq", "sigma_hq_emerging", "agentic_attack_detections", "snort_community"):
         item = {"source": name, "path": None, "version": None, "error": None}
         try:
             if name == "et_open":
@@ -98,6 +143,11 @@ def download_sources(work, get=fetch):
                 item["version"] = str(int(get(base + "version.txt").strip()))
                 data = get(base + "emerging.rules.tar.gz")
                 path = work / "et.tar.gz"
+            elif name == "snort_community":
+                # Signed redirects and their errors are private, including retry diagnostics.
+                item["now"] = datetime.now(timezone.utc).isoformat()
+                data = get("https://www.snort.org/downloads/community/snort3-community-rules.tar.gz")
+                path = work / "snort.tar.gz"
             elif name == "sigma_hq":
                 release = json.loads(get("https://api.github.com/repos/SigmaHQ/sigma/releases/latest"))
                 item["version"] = release["tag_name"]
@@ -126,7 +176,11 @@ def download_sources(work, get=fetch):
             path.write_bytes(data)
             item["path"] = path.name
         except Exception as error:  # One source must not prevent the others.
-            item["error"] = "download failed: " + failure_reason(error)
+            item["error"] = "Snort Community download failed" if name == "snort_community" else "download failed: " + failure_reason(error)
+            if name == "snort_community":
+                kind = snort_download_failure(error)
+                item["snort_download_failure"] = kind
+                item["error"] = SNORT_DOWNLOAD_FAILURES.get(kind, item["error"])
         sources.append(item)
     save(work / "sources.json", sources)
     return sources
@@ -241,7 +295,7 @@ def delta(current, previous):
         old_drop = {sid for ids in before["dropped"].values() for sid in ids}
         new_drop = {sid for ids in after["dropped"].values() for sid in ids}
         indicator_change = indicator_delta(item, old)
-        changes.append({"source": item["source"], "source_commit": {"before": old.get("source_commit"), "after": item.get("source_commit")}, "indicators": indicator_change, "address_rules_not_in_indicators": {"before": before.get("address_rules_not_in_indicators", 0), "after": after.get("address_rules_not_in_indicators", 0), "delta": after.get("address_rules_not_in_indicators", 0) - before.get("address_rules_not_in_indicators", 0)}, "source_version": {"before": before["source_version"], "after": after["source_version"]}, "rulec_version": {"before": before["rulec_version"], "after": after["rulec_version"]}, "accepted_delta": changes_in("accepted"), "dropped_delta": changes_in("dropped"), "newly_dropped_ids": sorted(new_drop - old_drop), "newly_accepted_ids": sorted(set(item["accepted_ids"]) - set(old["accepted_ids"]))})
+        changes.append({"source": item["source"], "source_commit": {"before": old.get("source_commit"), "after": item.get("source_commit")}, "indicators": indicator_change, "address_rules_not_in_indicators": {"before": before.get("address_rules_not_in_indicators", 0), "after": after.get("address_rules_not_in_indicators", 0), "delta": after.get("address_rules_not_in_indicators", 0) - before.get("address_rules_not_in_indicators", 0)}, "source_version": {"before": before["source_version"], "after": after["source_version"]}, "rulec_version": {"before": before["rulec_version"], "after": after["rulec_version"]}, "accepted_delta": changes_in("accepted"), "dropped_delta": changes_in("dropped"), "newly_dropped_ids": sorted(new_drop - old_drop, key=lambda sid: sid or ""), "newly_accepted_ids": sorted(set(item["accepted_ids"]) - set(old["accepted_ids"]))})
     return {"first_run": False, "sources": changes}
 
 
@@ -276,15 +330,18 @@ class Github:
 
 
 def marker(rule):
-    return f'<!-- rulec-differential:sid={rule["sid"]};rev={rule["rev"]} -->'
+    source = rule.get("source", "et_open")
+    prefix = "source=snort_community;" if source == "snort_community" else ""
+    return f'<!-- rulec-differential:{prefix}sid={rule["sid"]};rev={rule["rev"]} -->'
 
 
 def issue_plan(rules, existing, limit=20):
-    seen = {match.group(0) for issue in existing for match in KEY_PATTERN.finditer(issue.get("body") or "")}
+    seen = {match.group(0).replace("source=et_open;", "") for issue in existing for match in KEY_PATTERN.finditer(issue.get("body") or "")}
     planned, deferred = [], []
     for rule in rules:
         key = marker(rule)
-        if rule["classification"] == ["equal"] or rule["input_limit"] or rule["threshold"] or key in seen:
+        eligible = any(p["classification"] != "equal" and not p["marks"] for p in rule["pairs"]) if rule.get("source") == "snort_community" else rule["classification"] != ["equal"] and not rule["input_limit"] and not rule["threshold"]
+        if not eligible or key in seen:
             continue
         seen.add(key)
         (planned if len(planned) < limit else deferred).append(rule)
@@ -292,6 +349,10 @@ def issue_plan(rules, existing, limit=20):
 
 
 def issue_body(rule, context):
+    if rule.get("source") == "snort_community":
+        # Strict allowlist: no upstream message, signature, record, tuple or raw output.
+        details = {"source": "snort_community", "sid": rule["sid"], "rev": rule["rev"], "classification": rule["classification"], "counts": {c: sum(p["classification"] == c for p in rule["pairs"]) for c in ("equal", "snort_only", "rulec_only")}, "marks": sorted({m for p in rule["pairs"] for m in p["marks"]}), "run_url": context["run_url"], "source_version": context.get("snort_source_version")}
+        return marker(rule) + "\n\nSnort 3과 rulec의 판정이 다릅니다.\n\n```json\n" + json.dumps(details, ensure_ascii=False, indent=2) + "\n```\n"
     pairs = [{"pcap": pair["key"]["pcap"], "flow_id": pair["key"]["flow"], "classification": pair["classification"], "records": [{"five_tuple": e["tuple"], "kind": e["kind"], "true_fields": e["fields"]} for e in pair["evidence"]]} for pair in rule["pairs"]]
     # All values are serialized in a fence, avoiding incidental issue references
     # or Markdown injection from upstream msg values. No signature text is used.
@@ -307,9 +368,11 @@ def publish(output, api, event, branch, default_branch, context):
     run_url = json.dumps(context["run_url"], ensure_ascii=False)
     earlier = [issue for issue in existing if KEY_PATTERN.search(issue.get("body") or "") and run_url in (issue.get("body") or "")]
     remaining = max(0, 20 - len(earlier))
-    planned, deferred = issue_plan(differential.get("rules", []), existing, limit=remaining)
+    snort_result = load(output / "snort-differential.json") if (output / "snort-differential.json").exists() else {}
+    planned, deferred = issue_plan(differential.get("rules", []) + snort_result.get("rules", []), existing, limit=remaining)
     allowed = event == "schedule" and branch == default_branch
-    result = {"publishing_enabled": allowed, "planned": [{"sid": r["sid"], "rev": r["rev"], "title": f'ET 규칙 sid {r["sid"]} rev {r["rev"]} 판정 차이', "body": issue_body(r, context)} for r in planned], "deferred": [{"sid": r["sid"], "rev": r["rev"]} for r in deferred], "created": []}
+    result = {"publishing_enabled": allowed, "planned": [{"sid": r["sid"], "rev": r["rev"], "source": r.get("source", "et_open"), "title": f'{"Snort Community" if r.get("source") == "snort_community" else "ET"} 규칙 sid {r["sid"]} rev {r["rev"]} 판정 차이', "body": issue_body(r, context)} for r in planned], "deferred": [{"source": r.get("source", "et_open"), "sid": r["sid"], "rev": r["rev"]} for r in deferred], "created": []}
+    result["candidate_counts"] = {source: sum(r.get("source", "et_open") == source for r in planned + deferred) for source in ("et_open", "snort_community")}
     result["already_created_this_run"] = len(earlier)
     result["previously_created_urls"] = [issue["html_url"] for issue in earlier if issue.get("html_url")]
     save(output / "issues.json", result)
@@ -317,11 +380,15 @@ def publish(output, api, event, branch, default_branch, context):
         for candidate in result["planned"]:
             # Re-query before each write to avoid duplicates if another actor filed
             # an issue after the plan. Workflow concurrency serializes our runs.
-            rule = {"sid": candidate["sid"], "rev": candidate["rev"]}
-            if any(marker(rule) in (i.get("body") or "") for i in api.issues()):
+            rule = {"source": candidate["source"], "sid": candidate["sid"], "rev": candidate["rev"]}
+            if any(marker(rule) in (i.get("body") or "").replace("source=et_open;", "") for i in api.issues()):
                 continue
             result["created"].append(api.create(candidate["title"], candidate["body"]))
             save(output / "issues.json", result)
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a") as target:
+            target.write("\n차분 이슈 후보: " + str(len(planned) + len(deferred)) + "; 계획: " + str(len(planned)) + "; 다음 실행으로 미룸: " + str(len(deferred)) + "\n")
     return result
 
 
@@ -347,7 +414,52 @@ def baseline(output, api, default_branch):
         return json.loads(archive.read("conversion.json"))
 
 
-def finish(output, previous=None, baseline_error=None):
+def snort_baseline(api, default_branch, get=fetch, current_id=None):
+    """Nearest prior completed schedule with successful source conversion, even on a failed run."""
+    import io
+    page = 1
+    current_id = current_id or os.environ.get("GITHUB_RUN_ID")
+    while True:
+        runs = api.request("/actions/workflows/daily.yml/runs?event=schedule&status=completed&per_page=100&page=" + str(page) + "&branch=" + urllib.parse.quote(default_branch, safe=""))["workflow_runs"]
+        for run in runs:
+            if run["head_branch"] != default_branch or (current_id and int(run["id"]) >= int(current_id)):
+                continue
+            artifacts = api.request(f'/actions/runs/{run["id"]}/artifacts?per_page=100')["artifacts"]
+            artifact = next((a for a in artifacts if a["name"] == ARTIFACT), None)
+            if artifact is None:
+                # A run that never uploaded results cannot establish a
+                # successful conversion (for example, setup failed).
+                continue
+            if artifact["expired"]:
+                raise ValueError("previous scheduled conversion artifact unavailable")
+            with zipfile.ZipFile(io.BytesIO(get(artifact["archive_download_url"], api.token))) as archive:
+                if "conversion.json" not in archive.namelist():
+                    # The tool may have stopped before writing its report.
+                    continue
+                reports = json.loads(archive.read("conversion.json"))
+            report = next((r for r in reports if r["source"] == "snort_community"), None)
+            if report and not report["error"]:
+                return report
+        if len(runs) < 100:
+            return None
+        page += 1
+
+
+def snort_reduction(current, previous, error=None):
+    result = {"threshold_percent": 20, "failed": False}
+    if not isinstance(current, dict) or current.get("error") or not isinstance(previous, dict) or previous.get("error") or error:
+        return {**result, "comparison_unavailable": True, "reason": error or "successful Snort Community conversion baseline unavailable"}
+    try:
+        old_counts, new_counts = previous["summary"]["accepted"].values(), current["summary"]["accepted"].values()
+        if any(type(n) is not int or n < 0 for n in [*old_counts, *new_counts]):
+            raise TypeError("invalid counts")
+        before, after = sum(old_counts), sum(new_counts)
+        return {**result, "before": before, "after": after, "before_version": previous["summary"]["source_version"], "after_version": current["summary"]["source_version"], "failed": after * 5 < before * 4}
+    except (KeyError, TypeError, AttributeError):
+        return {**result, "comparison_unavailable": True, "reason": "Snort Community conversion baseline unreadable"}
+
+
+def finish(output, previous=None, baseline_error=None, snort_previous=None, snort_baseline_error=None):
     reports = load(output / "conversion.json")
     differential = load(output / "differential.json")
     try:
@@ -357,8 +469,11 @@ def finish(output, previous=None, baseline_error=None):
     if baseline_error:
         changes = {"first_run": False, "comparison_unavailable": True, "error": baseline_error}
     save(output / "changes.json", changes)
-    failed = any(r["error"] or r.get("indicator_error") for r in reports) or bool(differential.get("errors"))
-    lines = ["## 원천 매일 변환과 Suricata 차분 시험", "", "| 원천 | 입력 | 모델별 받아들임 | 이유별 버림 | 상태 |", "| --- | ---: | --- | --- | --- |"]
+    snort_report = load(output / "snort-differential.json") if (output / "snort-differential.json").exists() else {"errors": ["Snort comparison result missing"]} if any(r["source"] == "snort_community" for r in reports) else {}
+    reduction = snort_reduction(next((r for r in reports if r["source"] == "snort_community"), None), snort_previous, snort_baseline_error)
+    save(output / "snort-reduction.json", reduction)
+    failed = bool(snort_report.get("errors")) or reduction["failed"] or any(r["error"] or r.get("indicator_error") for r in reports) or bool(differential.get("errors"))
+    lines = ["## 원천 매일 변환과 Suricata/Snort 차분 시험", "", "| 원천 | 입력 | 모델별 받아들임 | 이유별 버림 | 상태 |", "| --- | ---: | --- | --- | --- |"]
     for report in reports:
         summary = report["summary"] or {"accepted": {}, "dropped": {}}
         accepted = ", ".join(f"{k}: {v}" for k, v in summary["accepted"].items())
@@ -383,6 +498,7 @@ def finish(output, previous=None, baseline_error=None):
         lines.append(f'- 제외한 pcap {excluded["pcap"]}: {excluded["reason"]}')
     for error in differential.get("errors", []):
         lines.append("- 실패: " + error)
+    lines += ["", "### Snort Community", "", "```json", json.dumps({"reduction": reduction, **{k: v for k, v in snort_report.items() if k != "rules"}}, ensure_ascii=False, indent=2), "```", ""]
     save(output / "status.json", {"failed": failed})
     summary = "\n".join(lines) + "\n"
     (output / "summary.md").write_text(summary)
@@ -394,7 +510,7 @@ def finish(output, previous=None, baseline_error=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["download", "suricata", "finish", "issues"])
+    parser.add_argument("command", choices=["download", "suricata", "snort", "finish", "issues"])
     parser.add_argument("--work", type=Path, default=Path("daily-work"))
     parser.add_argument("--output", type=Path, default=Path("daily-results"))
     args = parser.parse_args()
@@ -406,19 +522,27 @@ def main():
             run_suricata(args.work, args.output)
         except Exception as error:
             save(args.output / "differential.json", {"status": "failed", "reason": str(error), "errors": [str(error)], "rules": [], "counts": {}, "coverage": {}})
+    elif args.command == "snort":
+        snort.run(args.work, args.output, save)
     elif args.command == "finish":
-        previous, error = None, None
+        previous, error, snort_previous, snort_error = None, None, None, None
         if os.environ.get("GITHUB_REPOSITORY"):
             try:
                 api = Github(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"])
                 previous = baseline(args.output, api, os.environ["DEFAULT_BRANCH"])
             except Exception as cause:
                 error = "직전 실행 산출물을 읽지 못했습니다: " + failure_reason(cause)
-        finish(args.output, previous, error)
+            try:
+                snort_previous = snort_baseline(api, os.environ["DEFAULT_BRANCH"])
+            except Exception:
+                snort_error = "previous scheduled Snort conversion result unreadable"
+        finish(args.output, previous, error, snort_previous, snort_error)
     else:
         reports = load(args.output / "conversion.json")
         et = next(r for r in reports if r["source"] == "et_open")
         context = {"run_url": os.environ["RUN_URL"], "source_version": (et["summary"] or {}).get("source_version"), "rulec_version": (et["summary"] or {}).get("rulec_version")}
+        community = next((r for r in reports if r["source"] == "snort_community"), {})
+        context["snort_source_version"] = (community.get("summary") or {}).get("source_version")
         api = Github(os.environ["GITHUB_REPOSITORY"], os.environ["GH_TOKEN"])
         publish(args.output, api, os.environ["EVENT_NAME"], os.environ["BRANCH_NAME"], os.environ["DEFAULT_BRANCH"], context)
 
