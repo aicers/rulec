@@ -210,7 +210,7 @@ def synthesize(line):
     else:
         src, sport, dst, dport = choose_address(head[2]), choose_port(head[3], 80 if response else 40000), choose_address(head[5]), choose_port(head[6], 40000 if response else 80)
     client, server, client_port, server_port = (dst, src, dport, sport) if response else (src, dst, sport, dport)
-    buffers, lengths, sticky = {}, {}, None
+    buffers, lengths, negative_headers, sticky = {}, {}, [], None
     for key, value in opts:
         if key.startswith("http_") or key == "file_data":
             sticky = key + (":" + value if value else "")
@@ -220,6 +220,8 @@ def synthesize(line):
                 raise ValueError("no buffer")
             parts = split_options(value, ",") if key == "content" else [value]
             if parts[0].lstrip().startswith("!"):
+                if key == "content" and sticky in ("http_header", "http_header:field connection"):
+                    negative_headers.append((sticky, literal(parts[0]).lower()))
                 continue  # Negative conditions are checked by the actual engines.
             data = literal(parts[0]) if key == "content" else regex_witness(parts[0])
             current = buffers[sticky]
@@ -247,8 +249,8 @@ def synthesize(line):
                 buffers[sticky].extend(b"A" * max(0, length - len(buffers[sticky])))
     method = bytes(buffers.get("http_method", b"GET")) or b"GET"
     raw_uri, normalized_uri = bytes(buffers.get("http_raw_uri", b"")), bytes(buffers.get("http_uri", b""))
-    if raw_uri and normalized_uri and normalized_uri not in urllib.parse.unquote_to_bytes(raw_uri):
-        raise ValueError("incompatible URI witnesses")
+    # Preserve explicit raw content: normalized conditions may use nocase or
+    # other inspector normalization, so substring equality cannot validate it.
     uri = raw_uri or normalized_uri or b"/"
     if not uri.startswith((b"/", b"http://", b"https://")):
         uri = b"/" + uri
@@ -311,6 +313,8 @@ def synthesize(line):
             break
     if request_body:
         headers.append((b"Content-Length", str(len(request_body)).encode()))
+    if not any(name.lower() == b"connection" for name, _ in headers) and not any(value in (b"close" if buffer.endswith("field connection") else b"connection: close") for buffer, value in negative_headers):
+        headers.append((b"Connection", b"close"))
     code = bytes(buffers.get("http_stat_code", b"200")) or b"200"
     message = bytes(buffers.get("http_stat_msg", b"OK")) or b"OK"
     if not code.isdigit() or len(code) != 3 or any(c in method + uri + code + message for c in (10, 13)):

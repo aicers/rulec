@@ -173,9 +173,11 @@ are counted as generation failures by SID. The generator does not change the
 original rule, and a generated witness is not assumed to match: both actual
 engines decide that.
 
-Raw and normalized URI constraints share one request target: normalized content
-is preserved and exact, upper and lower `bufferlen` bounds are applied to the
-completed URI. PCRE `\h` uses space/tab witnesses, including inside character
+Raw and normalized URI constraints share one request target. When the raw URI
+has only length constraints, normalized content supplies the target; explicit
+raw content is preserved for the engines to verify its normalized conditions.
+Exact, upper and lower `bufferlen` bounds apply to the completed URI.
+PCRE `\h` uses space/tab witnesses, including inside character
 classes; neither engine's matching semantics are changed by witness synthesis.
 
 Every generated transaction has one pcap and one complete `Http` record. The
@@ -187,8 +189,9 @@ request body otherwise. Unknown request header values cannot be stored in this
 record type. No EVE decoder or record size limit is used for these probes.
 Source header spacing is preserved on the wire, including a colon with no
 following space. Record values keep their normal parsed representation, so a
-header-spacing mismatch remains visible. The generator adds no optional request
-`Connection` header that could violate a negative condition. Duplicate request
+header-spacing mismatch remains visible. The generator adds `Connection: close`
+only when the rule supplies no such header and no negative header literal
+forbids it. Duplicate request
 header names, ignoring ASCII case,
 cannot be preserved by the scalar record and count as generation failures.
 

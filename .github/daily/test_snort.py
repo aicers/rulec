@@ -227,6 +227,8 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(probe["uri"], b"/a%20bAAAAAA")
         with self.assertRaisesRegex(ValueError, "incompatible URI length"):
             snort.synthesize(source(options='http_raw_uri; bufferlen:<4; http_uri; content:"/fixture";'))
+        probe = snort.synthesize(source(options='http_raw_uri; content:"/FIXTURE"; bufferlen:8; http_uri; content:"/fixture",nocase;'))
+        self.assertEqual(probe["uri"], b"/FIXTURE")
 
     def test_horizontal_whitespace_pcre_witnesses(self):
         for expression in [r"/^fixture\h+value/", r"/^fixture[\h]+value/"]:
@@ -243,6 +245,9 @@ class ProbeTests(unittest.TestCase):
         probe = snort.synthesize(source(options='http_header; content:!"Connection"; http_uri; content:"/fixture";'))
         self.assertNotIn(b"Connection", probe["request"])
         self.assertNotIn("Connection", snort.record(probe)["request_header_names"])
+        probe = snort.synthesize(source(options='http_header:field connection; content:!"close";'))
+        self.assertNotIn(b"Connection", probe["request"])
+        self.assertEqual(snort.record(snort.synthesize(source()))["connection"], "close")
 
     def test_marks_are_possible_alignments_not_presence_heuristics(self):
         probe = snort.synthesize(source(options='http_uri; content:"/a+b"; http_client_body; content:"%41";'))
