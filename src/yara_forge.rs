@@ -76,6 +76,9 @@ pub enum YaraForgeError {
     /// Rule text is not UTF-8.
     #[error("YARA file is not UTF-8")]
     InvalidUtf8,
+    /// The parser stopped before consuming the complete file.
+    #[error("YARA parser did not consume the complete file")]
+    IncompleteParse,
     /// The first comment has no usable date.
     #[error("YARA-Forge version information is absent")]
     NoVersionInfo,
@@ -109,10 +112,13 @@ struct Entry<'a> {
     line: usize,
     include: bool,
 }
-fn entries(text: &str) -> Vec<Entry<'_>> {
+fn entries(text: &str) -> Result<(Vec<Entry<'_>>, HashSet<String>), YaraForgeError> {
     // Inspect lossless tokens, including tokens in parser error nodes. A malformed
     // declaration must not consume the next rule during parser recovery.
     let mut result = Vec::new();
+    let mut imported = HashSet::new();
+    let mut after_import = false;
+    let mut consumed = 0;
     let mut current: Option<(usize, usize, bool)> = None;
     let mut modifiers = None;
     let mut line = 1;
@@ -121,11 +127,22 @@ fn entries(text: &str) -> Vec<Entry<'_>> {
         let Event::Token { kind, span } = event else {
             continue;
         };
+        consumed = span.end();
         if matches!(
             kind,
             SyntaxKind::WHITESPACE | SyntaxKind::NEWLINE | SyntaxKind::COMMENT
         ) {
             continue;
+        }
+        if after_import {
+            if let Some(module) = text
+                .get(span.range())
+                .and_then(|s| s.strip_prefix('"'))
+                .and_then(|s| s.strip_suffix('"'))
+            {
+                imported.insert(module.to_string());
+            }
+            after_import = false;
         }
         if matches!(kind, SyntaxKind::GLOBAL_KW | SyntaxKind::PRIVATE_KW) {
             modifiers.get_or_insert(span.start());
@@ -151,6 +168,7 @@ fn entries(text: &str) -> Vec<Entry<'_>> {
                     });
                 }
             }
+            after_import = kind == SyntaxKind::IMPORT_KW;
             if kind != SyntaxKind::IMPORT_KW {
                 current = Some((
                     modifiers.take().unwrap_or(span.start()),
@@ -164,6 +182,9 @@ fn entries(text: &str) -> Vec<Entry<'_>> {
                 *end = span.end();
             }
         }
+    }
+    if consumed != text.len() {
+        return Err(YaraForgeError::IncompleteParse);
     }
     if let Some((begin, end, include)) = current {
         line += text
@@ -180,7 +201,7 @@ fn entries(text: &str) -> Vec<Entry<'_>> {
             });
         }
     }
-    result
+    Ok((result, imported))
 }
 fn rule_name(text: &str) -> Option<&str> {
     let mut after_rule = false;
@@ -300,7 +321,7 @@ fn version(zip: &[u8], text: &str, entries: &[Entry<'_>]) -> Result<SourceVersio
 }
 fn read(zip: &[u8]) -> Result<(String, SourceVersion), YaraForgeError> {
     let text = read_archive(zip, MAX_UNPACKED)?;
-    let parsed = entries(&text);
+    let (parsed, _) = entries(&text)?;
     if parsed.iter().filter(|e| !e.include).count() > MAX_RULES {
         return Err(YaraForgeError::TooManyRules);
     }
@@ -311,7 +332,7 @@ fn read(zip: &[u8]) -> Result<(String, SourceVersion), YaraForgeError> {
 ///
 /// # Errors
 /// Rejects malformed archives, limits, encoding, package name, absent date,
-/// and dates at least two UTC days beyond `now`.
+/// incomplete parsing, and dates at least two UTC days beyond `now`.
 pub fn read_yara_forge_version(
     zip: &[u8],
     now: jiff::Timestamp,
@@ -450,9 +471,8 @@ fn candidates(
     text: &str,
     blocklist: &Blocklist,
     summary: &mut ConversionSummary,
-) -> (Vec<Candidate>, Vec<String>) {
-    let ast = AST::from(text);
-    let imported: HashSet<_> = ast.imports().map(|i| i.module_name.to_string()).collect();
+) -> Result<(Vec<Candidate>, Vec<String>), YaraForgeError> {
+    let (entries, imported) = entries(text)?;
     let imports = MODULES
         .iter()
         .filter(|m| imported.contains(**m))
@@ -460,7 +480,7 @@ fn candidates(
         .collect();
     let mut seen = HashSet::new();
     let mut result = Vec::new();
-    for entry in entries(text) {
+    for entry in entries {
         let fallback = format!("yara-rules-core.yar:{}", entry.line);
         if entry.include {
             summary.record_dropped(reason::UNSUPPORTED_RULE, &fallback);
@@ -581,7 +601,7 @@ fn candidates(
             why,
         });
     }
-    (result, imports)
+    Ok((result, imports))
 }
 fn closure(index: usize, candidates: &[Candidate], set: &mut BTreeSet<usize>) {
     let mut pending = vec![index];
@@ -685,7 +705,7 @@ fn map_compile(error: YaraCompileError) -> YaraForgeError {
 /// Converts a core zip into selected source rules without I/O.
 ///
 /// # Errors
-/// Rejects invalid archives, limits, absent metadata, runtime initialization
+/// Rejects invalid archives, limits, incomplete parsing, absent metadata, runtime initialization
 /// failures, and packages retaining no public detection rules. Future dates
 /// are allowed when reconverting a stored package.
 pub fn convert_yara_forge(
@@ -701,7 +721,7 @@ fn convert_inner(zip: &[u8], blocklist: &Blocklist) -> Result<YaraConversion, Ya
     let (text, version) = read(zip)?;
     let budget = baseline()?.saturating_mul(CPU_MULTIPLIER);
     let mut summary = ConversionSummary::new(Source::YaraForge, version);
-    let (mut candidates, imports) = candidates(&text, blocklist, &mut summary);
+    let (mut candidates, imports) = candidates(&text, blocklist, &mut summary)?;
     propagate(&mut candidates);
     // Validate source in package order without repeatedly generating machine code.
     // YARA-X retains only successfully added rules after a source error.
@@ -1096,7 +1116,7 @@ mod manual {
             } else {
                 let mut summary = converted.summary.clone();
                 let text = read_archive(&zip, MAX_UNPACKED).unwrap();
-                let (candidates, imports) = candidates(&text, &blocklist, &mut summary);
+                let (candidates, imports) = candidates(&text, &blocklist, &mut summary).unwrap();
                 let base = baseline().unwrap();
                 let mut peak = Duration::ZERO;
                 let mut name = String::new();
@@ -1164,6 +1184,7 @@ mod boundaries {
             &Blocklist::default(),
             &mut ConversionSummary::new(Source::YaraForge, version),
         )
+        .unwrap()
         .0
     }
     #[test]
@@ -1322,6 +1343,96 @@ mod boundaries {
         );
     }
     #[test]
+    fn parser_fuel_boundary_rejects_the_entire_archive() {
+        // Dense but small rules exhaust the pinned parser's global fuel before
+        // either public input limit. Locate the last complete rule in one pass.
+        let rule = format!(
+            "rule dense {{ condition: {} }}\n",
+            vec!["a"; 690].join(" or ")
+        );
+        let text = source(&rule.repeat(19_000));
+        assert!(u64::try_from(text.len()).unwrap() < MAX_UNPACKED);
+        let complete = CSTStream::from(Parser::new(text.as_bytes()))
+            .filter(|event| {
+                matches!(
+                    event,
+                    Event::Token {
+                        kind: SyntaxKind::R_BRACE,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(complete > 0 && complete < 19_000);
+        let last = source(&rule.repeat(complete));
+        assert_eq!(entries(&last).unwrap().0.len(), complete);
+        let zip = archive(&[("a.yar", last.as_bytes())]);
+        read_yara_forge_version(&zip, "2026-12-27T00:00:00Z".parse().unwrap()).unwrap();
+        let next = source(&rule.repeat(complete + 1));
+        assert!(u64::try_from(next.len()).unwrap() < MAX_UNPACKED);
+        assert!(complete + 1 < MAX_RULES);
+        let zip = archive(&[("a.yar", next.as_bytes())]);
+        assert!(matches!(
+            read_yara_forge_version(&zip, "2026-12-27T00:00:00Z".parse().unwrap()),
+            Err(YaraForgeError::IncompleteParse)
+        ));
+        assert!(matches!(
+            convert_yara_forge(&zip, &Blocklist::default()),
+            Err(YaraForgeError::IncompleteParse)
+        ));
+    }
+
+    #[test]
+    fn wide_and_fullword_independently_activate_slow_conditions() {
+        for (modifier, plain) in [
+            ("wide", b"word".as_slice()),
+            ("fullword", b"word".as_slice()),
+        ] {
+            let text = format!(
+                r#"rule slow {{ meta: author="A" license_url="L"
+                strings: $a="word" {modifier}
+                condition: $a and for all i in (1..1000000000): (uint8(i % filesize) >= 0) }}"#
+            );
+            let candidates = analyze(&text);
+            let candidate = candidates.first().unwrap();
+            let rules = compile_one(0, &candidates, &[]).unwrap();
+            let mut scanner = yara_x::Scanner::new(&rules);
+            scanner
+                .max_matches_per_pattern(MAX_MATCHES)
+                .set_timeout(STRESS_TIMEOUT);
+            let budget = baseline().unwrap() * CPU_MULTIPLIER;
+            let body: Vec<_> = plain.iter().copied().cycle().take(STRESS_BYTES).collect();
+            let start = ThreadTime::now();
+            assert_eq!(scanner.scan(&body).unwrap().matching_rules().count(), 0);
+            assert!(
+                start.elapsed() < budget,
+                "{modifier}: plain body must be fast"
+            );
+            let body: Vec<_> = candidate
+                .stress
+                .first()
+                .unwrap()
+                .iter()
+                .copied()
+                .cycle()
+                .take(STRESS_BYTES)
+                .collect();
+            let start = ThreadTime::now();
+            let result = scanner.scan(&body);
+            assert!(
+                matches!(result, Err(yara_x::ScanError::Timeout)) || start.elapsed() > budget,
+                "{modifier}: correctly padded body must be slow"
+            );
+            let zip = archive(&[("a.yar", source(&format!("{text} rule ok {{ meta: author=\"A\" license_url=\"L\" strings: $a=\"marker_103\" condition: $a }}")).as_bytes())]);
+            let converted = convert_yara_forge(&zip, &Blocklist::default()).unwrap();
+            assert_eq!(
+                converted.summary.dropped.get(reason::TOO_SLOW).unwrap(),
+                &["slow"]
+            );
+        }
+    }
+
+    #[test]
     fn slow_rules_and_transitive_screening() {
         let slow = r#"rule slow { meta: author="A" license_url="L" strings: $a="word" wide fullword condition: $a and for all i in (1..1000000000): (uint8(i % filesize) >= 0) }"#;
         let deps = r#"rule dep { meta: author="A" license_url="L" condition: slow } rule dep2 { meta: author="A" license_url="L" condition: dep } rule ok { meta: author="A" license_url="L" strings: $a="synthetic_marker_103" condition: $a }"#;
@@ -1378,6 +1489,35 @@ mod final_selection_tests {
         .unwrap()
     }
     #[test]
+    fn imports_after_malformed_rules_are_recovered() {
+        for malformed in [
+            r#"rule broken { meta: author="A" license_url="L" }"#,
+            r#"rule broken { meta: author="A" license_url="L" condition: false"#,
+        ] {
+            let c = convert(&format!(
+                r#"{malformed}
+                import "pe"
+                import "console"
+                rule uses_pe {{ meta: author="A" license_url="L"
+                    condition: pe.is_pe }}
+                rule uses_console {{ meta: author="A" license_url="L"
+                    condition: console.log("synthetic") }}
+                "#
+            ));
+            assert_eq!(c.bundle.rules().len(), 1);
+            assert_eq!(c.bundle.rules().first().unwrap().id, "uses_pe");
+            assert_eq!(
+                c.summary.dropped.get(reason::COMPILE_ERROR).unwrap(),
+                &["broken"]
+            );
+            assert_eq!(
+                c.summary.dropped.get(reason::UNSUPPORTED_MODULE).unwrap(),
+                &["uses_console"]
+            );
+        }
+    }
+
+    #[test]
     fn broad_dependencies_and_malformed_duplicate_priority() {
         let c = convert(
             r#"
@@ -1415,7 +1555,7 @@ rule keep { meta: author="A" license_url="L" strings: $a="marker_103_synthetic" 
                 valid("g3"),
                 valid("g4")
             );
-            assert_eq!(entries(&text).len(), 5, "{malformed}");
+            assert_eq!(entries(&text).unwrap().0.len(), 5, "{malformed}");
             let c = convert(&text);
             assert_eq!(c.bundle.rules().len(), 4, "{malformed}");
             let dropped: Vec<_> = c.summary.dropped.values().flatten().collect();
@@ -1446,10 +1586,10 @@ rule keep { meta: author="A" license_url="L" strings: $a="marker_103_synthetic" 
             let original = format!("{header}{text}");
             let changed = format!("{header}{changed}");
             assert_ne!(
-                version(b"zip", &original, &entries(&original))
+                version(b"zip", &original, &entries(&original).unwrap().0)
                     .unwrap()
                     .content_digest,
-                version(b"zip", &changed, &entries(&changed))
+                version(b"zip", &changed, &entries(&changed).unwrap().0)
                     .unwrap()
                     .content_digest
             );
@@ -1555,14 +1695,14 @@ mod header_tests {
     #[test]
     fn only_first_comment_supplies_metadata() {
         let text = "import \"pe\"\n/* Name: core \nCreation Date: 2026-12-27 */\n/* Name: other\nCreation Date: 2099-01-01 */\nrule a { condition: true }";
-        let v = version(b"zip", text, &entries(text)).unwrap();
+        let v = version(b"zip", text, &entries(text).unwrap().0).unwrap();
         assert_eq!(
             v.order_key.date,
             "2026-12-27".parse::<jiff::civil::Date>().unwrap()
         );
         let missing = text.replace("Creation Date: 2026-12-27", "Other: ignored");
         assert!(matches!(
-            version(b"zip", &missing, &entries(&missing)),
+            version(b"zip", &missing, &entries(&missing).unwrap().0),
             Err(YaraForgeError::NoVersionInfo)
         ));
     }
@@ -1577,7 +1717,8 @@ mod calibration {
         let zip = std::fs::read(std::env::var("RULEC_YARA_CORE_ZIP").unwrap()).unwrap();
         let (text, version) = read(&zip).unwrap();
         let mut summary = ConversionSummary::new(Source::YaraForge, version);
-        let (mut candidates, imports) = candidates(&text, &Blocklist::default(), &mut summary);
+        let (mut candidates, imports) =
+            candidates(&text, &Blocklist::default(), &mut summary).unwrap();
         propagate(&mut candidates);
         let builtin = Blocklist::builtin().unwrap();
         let base = baseline().unwrap();

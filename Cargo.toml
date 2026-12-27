@@ -60,3 +60,8 @@ test = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Applies Linux MDWE only inside an isolated test child process.
 libc = "0.2"
+
+# The parser-fuel regression exhausts 100 million parsing steps. Optimize the
+# parser in tests so the real boundary remains practical to exercise in CI.
+[profile.test.package.yara-x-parser]
+opt-level = 3

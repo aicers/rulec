@@ -12,8 +12,6 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Source {
-    /// YARA-Forge core (`yara_forge`).
-    YaraForge,
     /// ET Open (`et_open`).
     EtOpen,
     /// Snort Community (`snort_community`).
@@ -24,6 +22,8 @@ pub enum Source {
     SigmaHqEmerging,
     /// Agentic attack detections (`agentic_attack_detections`).
     AgenticAttackDetections,
+    /// YARA-Forge core (`yara_forge`).
+    YaraForge,
 }
 
 impl Source {
@@ -47,8 +47,6 @@ impl Source {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Model {
-    /// A byte-oriented YARA signature (`YaraSignature`).
-    YaraSignature,
     /// An ET Open signature (`EtSignature`).
     EtSignature,
     /// A Snort Community signature (`SnortSignature`).
@@ -59,6 +57,8 @@ pub enum Model {
     SigmaSignature,
     /// An agentic attack signature (`AgenticAttackSignature`).
     AgenticAttackSignature,
+    /// A byte-oriented YARA signature (`YaraSignature`).
+    YaraSignature,
 }
 
 impl Model {
@@ -215,6 +215,34 @@ pub(crate) fn kind_name(kind: giganto_client::RawEventKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn released_discriminants_and_order_are_preserved() {
+        let sources = [
+            Source::EtOpen,
+            Source::SnortCommunity,
+            Source::SigmaHq,
+            Source::SigmaHqEmerging,
+            Source::AgenticAttackDetections,
+            Source::YaraForge,
+        ];
+        let models = [
+            Model::EtSignature,
+            Model::SnortSignature,
+            Model::EtPolicySignature,
+            Model::SigmaSignature,
+            Model::AgenticAttackSignature,
+            Model::YaraSignature,
+        ];
+        for (index, source) in sources.iter().enumerate() {
+            assert_eq!(*source as usize, index);
+        }
+        for (index, model) in models.iter().enumerate() {
+            assert_eq!(*model as usize, index);
+        }
+        assert!(sources.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(models.windows(2).all(|pair| pair[0] < pair[1]));
+    }
 
     #[test]
     fn names_round_trip() {

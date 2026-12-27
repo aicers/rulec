@@ -17,7 +17,10 @@ days beyond the supplied clock; conversion permits reconversion of stored
 future-dated archives. The content digest includes every rule's name and
 original text, including rejected and malformed rules, and ignores comments
 outside rules. Parser recovery records malformed declarations and resumes at
-the next declaration, preserving subsequent valid rules and rule accounting.
+the next declaration, preserving subsequent valid rules, imports, and rule
+accounting. If the parser exhausts its internal processing budget before the
+end of the file, both public functions reject the entire archive with
+`YaraForgeError::IncompleteParse`; no partial digest or conversion is returned.
 
 Selection records the first applicable rejection reason in this order:
 
