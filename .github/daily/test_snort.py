@@ -81,12 +81,46 @@ class ReductionTests(unittest.TestCase):
         self.assertIn("status=completed", seen[0])
         self.assertNotIn("status=success", seen[0])
 
-    def test_missing_artifact_does_not_silently_use_older_result(self):
+    def test_run_without_artifact_does_not_hide_reduction(self):
+        old = archive_report(None, 100, "old")
+        seen = []
+        class Api:
+            token = "fake-token"
+            def request(self, path):
+                seen.append(path)
+                if "/runs/7/artifacts" in path:
+                    return {"artifacts": [{"name": run.ARTIFACT, "expired": False, "archive_download_url": "7"}]}
+                if "/artifacts" in path:
+                    return {"artifacts": []}
+                return {"workflow_runs": [{"id": i, "head_branch": "main", "conclusion": conclusion} for i, conclusion in [(8, "failure"), (7, "success")]]}
+        def fetch(url, token):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as archive:
+                archive.writestr("conversion.json", json.dumps([old]))
+            return buffer.getvalue()
+        previous = run.snort_baseline(Api(), "main", fetch, current_id="9")
+        self.assertTrue(run.snort_reduction(archive_report(None, 79, "today"), previous)["failed"])
+        self.assertTrue(any("/runs/8/artifacts" in path for path in seen))
+
+    def test_only_runs_without_artifacts_has_no_baseline(self):
         class Api:
             def request(self, path):
-                return {"artifacts": []} if "/artifacts" in path else {"workflow_runs": [{"id": 8, "head_branch": "main"}]}
-        with self.assertRaisesRegex(ValueError, "unavailable"):
-            run.snort_baseline(Api(), "main", current_id="9")
+                return {"artifacts": []} if "/artifacts" in path else {"workflow_runs": [{"id": 8, "head_branch": "main", "conclusion": "cancelled"}]}
+        self.assertIsNone(run.snort_baseline(Api(), "main", current_id="9"))
+
+    def test_expired_or_unreadable_artifact_does_not_use_older_result(self):
+        for expired in (True, False):
+            seen = []
+            class Api:
+                token = "fake-token"
+                def request(self, path):
+                    seen.append(path)
+                    if "/artifacts" in path:
+                        return {"artifacts": [{"name": run.ARTIFACT, "expired": expired, "archive_download_url": "8"}]}
+                    return {"workflow_runs": [{"id": i, "head_branch": "main"} for i in (8, 7)]}
+            with self.subTest(expired=expired), self.assertRaises((ValueError, zipfile.BadZipFile)):
+                run.snort_baseline(Api(), "main", lambda *_: b"unreadable", current_id="9")
+            self.assertFalse(any("/runs/7/artifacts" in path for path in seen))
 
     def test_baseline_searches_later_pages_for_successful_source(self):
         pages = []
@@ -460,6 +494,22 @@ class OrchestrationTests(unittest.TestCase):
                 self.assertIn("Snort Community", (output / "summary.md").read_text())
                 self.assertEqual(run.load(output / "snort-differential.json")["status"], "failed" if snort_error else "completed")
 
+    def test_missing_suricata_records_et_failure_and_keeps_snort_results(self):
+        with tempfile.TemporaryDirectory() as name:
+            work, output, provenance = self.fixture(Path(name))
+            conversion = run.load(output / "conversion.json")
+            conversion.append(report("et_open"))
+            run.save(output / "conversion.json", conversion)
+            missing = mock.Mock(side_effect=FileNotFoundError("suricata unavailable"))
+            replay = run.run_suricata
+            args = SimpleNamespace(command="suricata", work=work, output=output)
+            with mock.patch.object(run.argparse.ArgumentParser, "parse_args", return_value=args), mock.patch.object(run, "run_suricata", side_effect=lambda w, o: replay(w, o, execute=missing)):
+                run.main()
+            self.assertEqual(run.load(output / "differential.json")["status"], "failed")
+            self.assertEqual(snort.run(work, output, run.save, self.fake_engine(work, provenance))["status"], "completed")
+            self.assertTrue(run.finish(output))
+            self.assertEqual(run.load(output / "snort-differential.json")["own_hits"], 2)
+
     def test_unsigned_download_clock_and_retry_redaction(self):
         calls = []
         def fetch(url):
@@ -491,6 +541,19 @@ class OrchestrationTests(unittest.TestCase):
             self.assertTrue(result["errors"])
             self.assertEqual(len((work / "snort.rules").read_text().splitlines()), 2)
 
+    def test_unrepresentable_duplicate_header_counts_as_generation_failure(self):
+        with tempfile.TemporaryDirectory() as name:
+            work, output, provenance = self.fixture(Path(name))
+            probe = snort.synthesize(source())
+            probe["headers"].extend([(b"User-Agent", b"first"), (b"user-agent", b"second")])
+            with mock.patch.object(snort, "synthesize", return_value=probe):
+                result = snort.run(work, output, run.save, self.fake_engine(work, provenance))
+            self.assertEqual(result["generation_failed"], ["1", "2"])
+            self.assertEqual(result["generated_count"], 0)
+            self.assertEqual(result["untested_count"], 2)
+            self.assertFalse(list(work.glob("*.pcap")))
+            self.assertNotIn("first", json.dumps(result))
+
 
 class AlignmentTests(unittest.TestCase):
     def test_percent_body_alignment_defers_decoding_to_the_event_projection(self):
@@ -509,14 +572,50 @@ class AlignmentTests(unittest.TestCase):
         aligned = next(v for v in snort.variants(probe, data) if v["marks"] == ["percent_encoding"])
         self.assertEqual(bytes(aligned["fields"]["body.request"]), probe["request_body"])
 
-    def test_newline_alignment_preserves_record_values_for_duplicate_headers(self):
+    def test_connection_header_and_each_supported_value_match_wire(self):
+        opts = 'http_header; content:"Connection|3a 20|keep-alive";'
+        for name in snort.HEADERS:
+            if name != "connection":
+                opts += f' http_header:field {name}; content:"fixture-{name}";'
+        probe = snort.synthesize(source(options=opts))
+        data = snort.record(probe)
+        wire = b"".join(ProbeTests.wire(snort.pcap(probe)))
+        self.assertEqual(data["connection"], "keep-alive")
+        self.assertEqual(probe["request"].lower().count(b"connection:"), 1)
+        for name, value in probe["headers"]:
+            field = snort.HEADERS.get(name.decode().lower())
+            if field:
+                self.assertEqual(data[field].encode(), value)
+                self.assertIn(name + b": " + data[field].encode() + b"\r\n", wire)
+        aligned = next(v for v in snort.variants(probe, data) if v["marks"] == ["trailing_header_crlf"])
+        self.assertIn(b"Connection: keep-alive", bytes(aligned["fields"]["header_block"]))
+        self.assertFalse(bytes(aligned["fields"]["header_block"]).endswith(b"\r\n"))
+
+    def test_duplicate_headers_cannot_silently_discard_values(self):
+        for opts in [
+            'http_header; content:"Connection|3a 20|keep-alive|0d 0a|connection|3a 20|close";',
+            'http_cookie; content:"first"; http_raw_cookie; content:"second";',
+        ]:
+            with self.subTest(opts=opts), self.assertRaisesRegex(ValueError, "duplicate HTTP header"):
+                snort.record(snort.synthesize(source(options=opts)))
+
+    def test_double_percent_header_alignment_is_bounded_and_combines_unknown_values(self):
+        probe = snort.synthesize(source(options='http_header:field user-agent; content:"%2541%252541%4g+"; http_header; content:"X-Unknown|3a 20|%2542";'))
+        data = snort.record(probe)
+        variants = snort.variants(probe, data)
+        percent = next(v for v in variants if v["marks"] == ["percent_encoding"])
+        self.assertEqual(bytes(percent["fields"]["user_agent"]), b"A%41%4g+")
+        self.assertNotIn(b"X-Unknown: B", bytes(percent["fields"]["header_block"]))
+        combined = next(v for v in variants if v["marks"] == ["percent_encoding", "unknown_header_value"])
+        self.assertIn(b"X-Unknown: B\r\n", bytes(combined["fields"]["header_block"]))
+
+    def test_newline_alignment_preserves_record_header_value(self):
         probe = snort.synthesize(source(options='http_header; content:"Connection|3a 20|keep-alive";'))
         data = snort.record(probe)
-        self.assertEqual(data["connection"], "close")
+        self.assertEqual(data["connection"], "keep-alive")
         aligned = next(v for v in snort.variants(probe, data) if v["marks"] == ["trailing_header_crlf"])
         block = bytes(aligned["fields"]["header_block"])
-        self.assertEqual(block.count(b"Connection: close"), 2)
-        self.assertNotIn(b"keep-alive", block)
+        self.assertEqual(block.count(b"Connection: keep-alive"), 1)
         self.assertFalse(block.endswith(b"\r\n"))
 
     def test_actual_multipart_and_hidden_body_projections(self):

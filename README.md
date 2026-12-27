@@ -95,8 +95,9 @@ A Snort accepted-count decrease above 20% fails against the nearest scheduled
 successful conversion, even when that workflow failed for another reason.
 Snort results publish only identifiers, counts, classifications, reasons and
 versions. The two comparisons share the daily issue quota. HTTP response
-coverage still relies on that probe, a documented deviation from the requirement
-for existing public captures. The documentation covers field provenance, coverage,
+coverage in the ET comparison still relies on its fixed synthetic probe, a
+documented deviation from the requirement for existing public captures.
+The documentation covers field provenance, coverage,
 artifacts, failure handling, issue filing and local replay.
 
 ## Building

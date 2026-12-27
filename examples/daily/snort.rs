@@ -93,7 +93,8 @@ fn align_bodies(variant: &mut Variant) {
             rulec::decode_body(bytes)
         };
         if variant.marks.iter().any(|m| m == "percent_encoding") {
-            *bytes = percent_decode(&body);
+            // The pinned Snort HTTP inspector decodes at most two layers.
+            *bytes = percent_decode(&percent_decode(&body));
         } else {
             *bytes = body.into_owned();
         }
@@ -394,15 +395,57 @@ mod tests {
     }
 
     #[test]
+    fn double_percent_body_and_unknown_header_require_combined_alignment() {
+        let root = tempfile::tempdir().unwrap();
+        let rules = [("1", "A"), ("2", "unrelated")]
+            .into_iter()
+            .map(|(sid, header)| {
+                rulec::Rule::from_yaml(&format!(
+                    "title: handwritten\nsource: snort_community\nmodel: SnortSignature\nsource_rule_id: '{sid}'\nlogsource: {{category: http}}\ndetection:\n  s:\n    header_block|contains: 'X-Unknown: {header}'\n    body.request: 'B'\n  condition: s\n"
+                ))
+                .unwrap()
+            })
+            .collect();
+        let bundle = RuleBundle::new(rulec::Source::SnortCommunity, rules)
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        fs::write(root.path().join("snort.bundle"), bundle).unwrap();
+        let mut record = record();
+        record.method = "POST".to_owned();
+        record.body = b"%2542".to_vec();
+        record.request_header_names = vec!["X-Unknown".to_owned()];
+        write(
+            &root.path().join("snort-records.json"),
+            &json!({"raw_cookie_rules": [], "probes": {"1": {
+                "record": record,
+                "variants": [
+                    {"marks": ["percent_encoding"], "fields": {"body.request": record.body}},
+                    {"marks": ["unknown_header_value"], "fields": {"header_block": b"X-Unknown: %2541\r\n"}},
+                    {"marks": ["percent_encoding", "unknown_header_value"], "fields": {"body.request": record.body, "header_block": b"X-Unknown: A\r\n"}}
+                ]
+            }}}),
+        )
+        .unwrap();
+        run(root.path()).unwrap();
+        let result: serde_json::Value = read(&root.path().join("snort-rulec.json")).unwrap();
+        assert_eq!(result["probes"]["1"]["hits"], json!([]));
+        let variants = &result["probes"]["1"]["variants"];
+        assert_eq!(variants[0]["hits"], json!([]));
+        assert_eq!(variants[1]["hits"], json!([]));
+        assert_eq!(variants[2]["hits"], json!(["1"]));
+    }
+
+    #[test]
     fn body_alignment_orders_decoding_percent_and_presence_projections() {
         use std::io::Write as _;
 
         let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gzip.write_all(b"%41+%4g%").unwrap();
+        gzip.write_all(b"%2541+%4g%25%252541").unwrap();
         let gzip = gzip.finish().unwrap();
         for body in [
-            b"%41+%4g%".to_vec(),
-            b"8\r\n%41+%4g%\r\n0\r\n\r\n".to_vec(),
+            b"%2541+%4g%25%252541".to_vec(),
+            b"13\r\n%2541+%4g%25%252541\r\n0\r\n\r\n".to_vec(),
             gzip,
         ] {
             for field in ["body.request", "body.response"] {
@@ -419,9 +462,9 @@ mod tests {
                     assert_eq!(
                         variant.fields.get(field).unwrap().as_deref(),
                         Some(if percent {
-                            b"A+%4g%".as_slice()
+                            b"A+%4g%%41".as_slice()
                         } else {
-                            b"%41+%4g%".as_slice()
+                            b"%2541+%4g%25%252541".as_slice()
                         })
                     );
                 }

@@ -237,12 +237,11 @@ def synthesize(line):
     if body and not response and "http_method" not in buffers:
         method = b"POST"
     request_body, response_body = (b"", body) if response else (body, b"")
-    headers = [(b"Host", b"probe.invalid")]
+    headers = []
     mapping = {"http_cookie": "Cookie", "http_raw_cookie": "Cookie"}
     for key, data in buffers.items():
         if key.startswith("http_header:field "):
             name = key.split(" ", 1)[1].encode("ascii")
-            headers = [(k, v) for k, v in headers if k.lower() != name.lower()]
             headers.append((name, bytes(data)))
         elif key in mapping:
             headers.append((mapping[key].encode(), bytes(data)))
@@ -251,8 +250,9 @@ def synthesize(line):
                 name, colon, value = header.partition(b":")
                 if not colon:
                     name, value = b"X-Probe", header
-                headers = [(k, v) for k, v in headers if k.lower() != name.lower()]
                 headers.append((name, value.lstrip()))
+    if not any(name.lower() == b"host" for name, _ in headers):
+        headers.insert(0, (b"Host", b"probe.invalid"))
     if not response and "file_data" in buffers:
         for index, (name, content_type) in enumerate(headers):
             if name.lower() != b"content-type" or b"multipart/" not in content_type:
@@ -265,7 +265,8 @@ def synthesize(line):
             break
     if request_body:
         headers.append((b"Content-Length", str(len(request_body)).encode()))
-    headers.append((b"Connection", b"close"))
+    if not any(name.lower() == b"connection" for name, _ in headers):
+        headers.append((b"Connection", b"close"))
     code = bytes(buffers.get("http_stat_code", b"200")) or b"200"
     message = bytes(buffers.get("http_stat_msg", b"OK")) or b"OK"
     if not code.isdigit() or len(code) != 3 or any(c in method + uri + code + message for c in (10, 13)):
@@ -277,6 +278,9 @@ def synthesize(line):
 
 def record(probe):
     # All record columns are present. No body, header or target is truncated.
+    names = [name.lower() for name, _ in probe["headers"]]
+    if len(names) != len(set(names)):
+        raise ValueError("duplicate HTTP header cannot be represented")
     texts = "method host uri referer version user_agent status_msg username password cookie content_encoding content_type cache_control state accept connection accept_encoding accept_language pragma".split()
     data = {k: "" for k in texts}
     data.update({k: 0 for k in "orig_port resp_port proto start_time duration orig_pkts resp_pkts orig_l2_bytes resp_l2_bytes request_len response_len status_code omitted_files".split()})
@@ -304,6 +308,12 @@ def multipart_file(probe):
     return files[0] if len(files) == 1 else None
 
 
+def percent_decode(value):
+    # Match the pinned Snort HTTP inspector's two decoding passes, without
+    # recursively decoding deeper encodings that it leaves intact.
+    return urllib.parse.unquote_to_bytes(urllib.parse.unquote_to_bytes(value))
+
+
 def variants(probe, data):
     """Align the record's buffers to Snort's representation and re-evaluate.
 
@@ -315,7 +325,7 @@ def variants(probe, data):
     applicable = []
     # Body decoding can reveal escapes that are absent from compressed bytes.
     # An unchanged alignment cannot explain a pair, so consider all bodies.
-    if raw_body or any(urllib.parse.unquote_to_bytes(v) != v for _, v in probe["headers"]):
+    if raw_body or any(percent_decode(v) != v for _, v in probe["headers"]):
         applicable.append("percent_encoding")
     if b"+" in probe["uri"]:
         applicable.append("uri_plus")
@@ -336,14 +346,12 @@ def variants(probe, data):
                 if name.lower() == b"cookie":
                     continue
                 field = HEADERS.get(name.decode("ascii").lower())
-                # The record collapses duplicate known headers to one value.
-                # Keep that projection: these marks do not explain duplicates.
                 if field is not None:
                     value = data[field].encode("utf8")
                 elif "unknown_header_value" not in marks:
                     value = b""
                 if "percent_encoding" in marks:
-                    value = urllib.parse.unquote_to_bytes(value)
+                    value = percent_decode(value)
                 headers.append(name + b": " + value)
             block = b"\r\n".join(headers)
             if "trailing_header_crlf" not in marks:
@@ -352,7 +360,7 @@ def variants(probe, data):
                 fields["header_block"] = list(block)
             for name, field in HEADERS.items():
                 if "percent_encoding" in marks:
-                    fields[field] = list(urllib.parse.unquote_to_bytes(data[field]))
+                    fields[field] = list(percent_decode(data[field]))
             if "uri_plus" in marks:
                 # Rust normalizes this replacement with the library's normalizer.
                 fields["__uri_plus"] = list(probe["uri"].replace(b"+", b" "))

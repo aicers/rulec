@@ -425,8 +425,12 @@ def snort_baseline(api, default_branch, get=fetch, current_id=None):
             if run["head_branch"] != default_branch or (current_id and int(run["id"]) >= int(current_id)):
                 continue
             artifacts = api.request(f'/actions/runs/{run["id"]}/artifacts?per_page=100')["artifacts"]
-            artifact = next((a for a in artifacts if a["name"] == ARTIFACT and not a["expired"]), None)
+            artifact = next((a for a in artifacts if a["name"] == ARTIFACT), None)
             if artifact is None:
+                # A run that never uploaded results cannot establish a
+                # successful conversion (for example, setup failed).
+                continue
+            if artifact["expired"]:
                 raise ValueError("previous scheduled conversion artifact unavailable")
             with zipfile.ZipFile(io.BytesIO(get(artifact["archive_download_url"], api.token))) as archive:
                 reports = json.loads(archive.read("conversion.json"))

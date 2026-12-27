@@ -113,9 +113,11 @@ No hybrid-only compatibility verdict is claimed for these connections.
 `snort-reduction.json` has a **separate baseline**: the nearest earlier completed
 scheduled run on the default branch with successful Snort Community conversion
 and audit. The overall workflow conclusion does not matter. Failed conversions
-are skipped; all result pages are searched. Missing, expired or unreadable
-results stop the lookup and report an unavailable comparison without failing
-this check. PR and manual runs never supply the baseline.
+are skipped; all result pages are searched. Runs with no `daily-results`
+artifact are skipped too: setup failures and cancellations cannot establish a
+successful conversion. An existing artifact that is expired or unreadable stops
+the lookup and reports an unavailable comparison without failing this check.
+PR and manual runs never supply the baseline.
 
 A strict decrease of **more than 20%** in the sum of `accepted` fails the run.
 The check uses `after * 5 < before * 4`, so exactly 20% passes. These are initial,
@@ -177,6 +179,9 @@ lengths and complete body bytes populate the record directly from the same
 transaction. The record carries the response body for response probes and the
 request body otherwise. Unknown request header values cannot be stored in this
 record type. No EVE decoder or record size limit is used for these probes.
+The generator adds `Connection: close` only when the rule supplies no
+`Connection` header. Duplicate request header names, ignoring ASCII case,
+cannot be preserved by the scalar record and count as generation failures.
 
 Both engines load **all accepted rules**, including rules without a generated
 transaction. Snort receives their unchanged original source lines, and rulec
@@ -203,7 +208,7 @@ The following marks describe representation differences:
 <!-- markdownlint-disable MD013 -->
 | Mark | Alignment used to re-evaluate rulec against the reference verdict |
 | --- | --- |
-| `percent_encoding` | Decode percent escapes in normalized header/body buffers |
+| `percent_encoding` | Decode percent escapes twice in normalized header/body buffers, matching the pinned inspector; leave deeper encodings intact |
 | `uri_plus` | Replace literal URI `+` with space, then use rulec URI normalization |
 | `multipart_file` | Project the single uploaded file instead of the full multipart body |
 | `unknown_header_value` | Fill unknown `header_block` values from the actual request |
@@ -563,6 +568,11 @@ to its job log before checking the exit status, so source errors, excluded
 pcaps and coverage gaps are visible in the failed step's logs as well as the run
 summary and artifacts. **Disagreement alone
 does not fail the run.**
+
+Pinned Suricata installation runs separately from build prerequisites and may
+fail without stopping conversion or the Snort comparison. The ET replay records
+a missing executable or wrong version as its own failure; final status still
+fails while retaining the other sources and Snort results.
 
 ## Artifacts, issue filing and follow-up
 

@@ -35,10 +35,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install public tools
+      - name: Install build prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y libboost-dev suricata=1:7.0.3-1build3
+          sudo apt-get install -y libboost-dev
+      - name: Install pinned Suricata independently
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y suricata=1:7.0.3-1build3
           suricata -V
       - name: Test workflow orchestration without network
         run: python3 -m unittest discover -s .github/daily -p 'test_*.py'
