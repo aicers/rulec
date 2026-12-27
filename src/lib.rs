@@ -1205,6 +1205,11 @@ mod values;
 mod wildcard;
 mod yaml;
 
+#[cfg(feature = "yara")]
+mod yara;
+#[cfg(feature = "yara")]
+mod yara_forge;
+
 pub use agentic_attack::{convert_agentic_attack_detections, read_agentic_attack_version};
 pub use attrs::{Model, Os, Source, UnknownName};
 pub use body::{MAX_DECODED_BODY_LEN, decode_body};
@@ -1239,6 +1244,13 @@ pub use sigma_hq::{
 pub use summary::{
     Blocklist, BlocklistError, ConversionSummary, OrderKey, SourceVersion, content_digest,
 };
+#[cfg(feature = "yara")]
+pub use yara::{
+    CompiledYara, YaraBundle, YaraCompileError, YaraMatch, YaraRule, YaraScanError, YaraScanner,
+    YaraSeverity, YaraStringMatch,
+};
+#[cfg(feature = "yara")]
+pub use yara_forge::{YaraConversion, YaraForgeError, convert_yara_forge, read_yara_forge_version};
 
 /// The version of `rulec`, as Cargo gives it. Rule bundles and conversion
 /// summaries carry it.
@@ -1277,15 +1289,3 @@ mod tests {
         assert_eq!(misses, 0);
     }
 }
-
-#[cfg(feature = "yara")]
-mod yara;
-#[cfg(feature = "yara")]
-mod yara_forge;
-#[cfg(feature = "yara")]
-pub use yara::{
-    CompiledYara, YaraBundle, YaraCompileError, YaraMatch, YaraRule, YaraScanError, YaraScanner,
-    YaraSeverity, YaraStringMatch,
-};
-#[cfg(feature = "yara")]
-pub use yara_forge::{YaraConversion, YaraForgeError, convert_yara_forge, read_yara_forge_version};

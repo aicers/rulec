@@ -15,7 +15,9 @@ hexadecimal digits of the zip SHA-256. Its ordering key is the date, without
 a number or release name. Version reading rejects dates at least two UTC
 days beyond the supplied clock; conversion permits reconversion of stored
 future-dated archives. The content digest includes every rule's name and
-original text, including rejected rules, and ignores comments outside rules.
+original text, including rejected and malformed rules, and ignores comments
+outside rules. Parser recovery records malformed declarations and resumes at
+the next declaration, preserving subsequent valid rules and rule accounting.
 
 Selection records the first applicable rejection reason in this order:
 
@@ -23,7 +25,8 @@ Selection records the first applicable rejection reason in this order:
    authors over 1,024 bytes. Unreadable or oversized names use
    `yara-rules-core.yar:<line>` as the accounting key.
 2. `blocklist`: the rule name occurs on the source blocklist.
-3. `no_license`: absent, empty, or `N/A` author or license URL.
+3. `no_license`: absent, empty, or `N/A` author or license URL. Repeated
+   author values are checked individually; at least one must be usable.
 4. `unsupported_rule`: global rules and duplicate names, including names
    whose earlier occurrence was rejected. Includes are never followed and
    are recorded with their line number outside the rule count.
@@ -32,7 +35,8 @@ Selection records the first applicable rejection reason in this order:
    unrelated rules.
 6. `compile_error`: YARA-X rejects the rule or it transitively references a
    rejected rule, including dependencies rejected by subsequent screening.
-7. `too_slow`: fails CPU screening twice consecutively for one stress body.
+7. `too_slow`: exceeds CPU or timeout limits twice consecutively for one
+   stress body, or times out twice consecutively on one benign script body.
 8. `too_broad`: matches any of three original benign PowerShell, VBScript,
    and JScript fixtures.
 
@@ -51,7 +55,9 @@ multiple of the median of five same-thread baseline scans, measured using
 thread CPU time. The starting multiple is 750, calibrated in a release build
 against the 2026-12-27 core package (about 49 ms against a 66 µs baseline,
 with the slowest eligible public rule near 24 ms). Each body also has a
-two-second wall timeout. These limits
+two-second wall timeout. Benign script scans use the same timeout and
+consecutive-timeout policy, so a rule that times out only on small bodies is
+also rejected as `too_slow`. These limits
 and the screening parameters are starting values without production tuning.
 The two built-in YARA blocklist entries are known expensive mail/log rules.
 
@@ -80,7 +86,9 @@ matches per pattern at 1,000: conditions like `#a > 1000` cannot become true.
 Compilation errors expose only rule ids and YARA-X error codes. Runtime
 initialization failures, including hosts forbidding executable memory,
 return a separate error and abort conversion instead of rejecting individual
-rules. Console output is discarded.
+rules. The conversion panic guard also reports `RuntimeUnavailable` for
+unexpected internal panics after initialization; this error alone does not
+prove a host memory-policy restriction. Console output is discarded.
 
 The ignored archive checks can be reproduced without storing source rules
 in the repository. Supply the downloaded 2026-12-27 zip through

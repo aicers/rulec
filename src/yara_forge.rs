@@ -85,7 +85,9 @@ pub enum YaraForgeError {
     /// No public rules remain after selection.
     #[error("no accepted YARA rules")]
     NoAcceptedRules,
-    /// The host cannot initialize executable code.
+    /// A panic occurred during conversion, including executable runtime setup.
+    /// This can also indicate an internal bug after runtime initialization;
+    /// it does not prove that the host forbids executable memory.
     #[error("YARA executable runtime initialization failed")]
     RuntimeUnavailable,
     /// Unexpected failure during screening.
@@ -108,38 +110,74 @@ struct Entry<'a> {
     include: bool,
 }
 fn entries(text: &str) -> Vec<Entry<'_>> {
-    let mut start = None;
+    // Inspect lossless tokens, including tokens in parser error nodes. A malformed
+    // declaration must not consume the next rule during parser recovery.
     let mut result = Vec::new();
+    let mut current: Option<(usize, usize, bool)> = None;
+    let mut modifiers = None;
     let mut line = 1;
     let mut previous = 0;
     for event in CSTStream::from(Parser::new(text.as_bytes())) {
-        match event {
-            Event::Begin {
-                kind: SyntaxKind::RULE_DECL | SyntaxKind::INCLUDE_STMT,
-                span,
-            } => start = Some(span.start()),
-            Event::End {
-                kind: kind @ (SyntaxKind::RULE_DECL | SyntaxKind::INCLUDE_STMT),
-                span,
-            } => {
-                if let Some(begin) = start.take()
-                    && let Some(source) = text.get(begin..span.end())
-                {
-                    line += text
-                        .get(previous..begin)
-                        .unwrap_or_default()
-                        .bytes()
-                        .filter(|b| *b == b'\n')
-                        .count();
-                    previous = begin;
+        let Event::Token { kind, span } = event else {
+            continue;
+        };
+        if matches!(
+            kind,
+            SyntaxKind::WHITESPACE | SyntaxKind::NEWLINE | SyntaxKind::COMMENT
+        ) {
+            continue;
+        }
+        if matches!(kind, SyntaxKind::GLOBAL_KW | SyntaxKind::PRIVATE_KW) {
+            modifiers.get_or_insert(span.start());
+            continue;
+        }
+        if matches!(
+            kind,
+            SyntaxKind::RULE_KW | SyntaxKind::INCLUDE_KW | SyntaxKind::IMPORT_KW
+        ) {
+            if let Some((begin, end, include)) = current.take() {
+                line += text
+                    .get(previous..begin)
+                    .unwrap_or_default()
+                    .bytes()
+                    .filter(|b| *b == b'\n')
+                    .count();
+                previous = begin;
+                if let Some(source) = text.get(begin..end) {
                     result.push(Entry {
                         text: source,
                         line,
-                        include: kind == SyntaxKind::INCLUDE_STMT,
+                        include,
                     });
                 }
             }
-            _ => {}
+            if kind != SyntaxKind::IMPORT_KW {
+                current = Some((
+                    modifiers.take().unwrap_or(span.start()),
+                    span.end(),
+                    kind == SyntaxKind::INCLUDE_KW,
+                ));
+            }
+        } else {
+            modifiers = None;
+            if let Some((_, end, _)) = &mut current {
+                *end = span.end();
+            }
+        }
+    }
+    if let Some((begin, end, include)) = current {
+        line += text
+            .get(previous..begin)
+            .unwrap_or_default()
+            .bytes()
+            .filter(|b| *b == b'\n')
+            .count();
+        if let Some(source) = text.get(begin..end) {
+            result.push(Entry {
+                text: source,
+                line,
+                include,
+            });
         }
     }
     result
@@ -165,22 +203,32 @@ fn rule_name(text: &str) -> Option<&str> {
     None
 }
 fn metadata_source(text: &str) -> String {
+    // Recover metadata even when the name or condition is malformed, so the
+    // earlier selection reasons retain their priority over compile_error.
+    let mut meta_start = None;
+    let mut meta_end = text.len();
+    let mut flags = String::new();
     for event in CSTStream::from(Parser::new(text.as_bytes())) {
-        if let Event::Begin {
-            kind: SyntaxKind::PATTERNS_BLK | SyntaxKind::CONDITION_BLK,
-            span,
-        } = event
-        {
-            return format!(
-                "{} condition: true }}",
-                text.get(..span.start()).unwrap_or_default()
-            );
+        let Event::Token { kind, span } = event else {
+            continue;
+        };
+        match kind {
+            SyntaxKind::GLOBAL_KW => flags.push_str("global "),
+            SyntaxKind::PRIVATE_KW => flags.push_str("private "),
+            SyntaxKind::META_KW => {
+                meta_start = Some(span.start());
+            }
+            SyntaxKind::STRINGS_KW | SyntaxKind::CONDITION_KW | SyntaxKind::R_BRACE => {
+                meta_end = span.start();
+                break;
+            }
+            _ => {}
         }
     }
-    format!(
-        "rule {} {{ condition: true }}",
-        rule_name(text).unwrap_or("unreadable")
-    )
+    let meta = meta_start
+        .and_then(|start| text.get(start..meta_end))
+        .unwrap_or_default();
+    format!("{flags}rule recovered {{ {meta} condition: true }}")
 }
 
 fn read_archive(zip: &[u8], limit: u64) -> Result<String, YaraForgeError> {
@@ -456,18 +504,20 @@ fn candidates(
                 })
                 .collect::<Vec<_>>()
         };
-        let author = meta("author").join(",");
+        let authors = meta("author");
+        let missing = |s: &str| s.trim().is_empty() || s.trim() == "N/A";
+        let has_author = authors.iter().any(|author| !missing(author));
+        let author = authors.join(",");
         let license = meta("license_url").into_iter().next().unwrap_or_default();
         let mut dependencies = BTreeSet::new();
         identifiers(&r.condition, &mut dependencies);
-        let missing = |s: &str| s.trim().is_empty() || s.trim() == "N/A";
         let why =
             if entry.text.len() > MAX_RULE_TEXT || id.len() > MAX_NAME || author.len() > MAX_AUTHOR
             {
                 Some(reason::LIMIT_EXCEEDED)
             } else if blocklist.contains(Source::YaraForge, id) {
                 Some(reason::BLOCKLIST)
-            } else if missing(&author) || missing(&license) {
+            } else if !has_author || missing(&license) {
                 Some(reason::NO_LICENSE)
             } else if duplicate || r.flags.contains(RuleFlags::Global) {
                 Some(reason::UNSUPPORTED_RULE)
@@ -705,13 +755,31 @@ fn convert_inner(zip: &[u8], blocklist: &Blocklist) -> Result<YaraConversion, Ya
         }
         if c.why.is_none() && !c.rule.private {
             for body in BENIGN {
-                if scanner
-                    .scan(body)
-                    .map_err(|_| YaraForgeError::ScreeningFailed)?
-                    .matching_rules()
-                    .any(|r| r.identifier() == c.rule.id)
-                {
-                    c.why = Some(reason::TOO_BROAD);
+                let mut consecutive = 0;
+                for _ in 0..SLOW_STRIKES {
+                    let (timed_out, matched) = match scanner.scan(body) {
+                        Ok(results) => (
+                            false,
+                            results
+                                .matching_rules()
+                                .any(|r| r.identifier() == c.rule.id),
+                        ),
+                        Err(yara_x::ScanError::Timeout) => (true, false),
+                        Err(_) => return Err(YaraForgeError::ScreeningFailed),
+                    };
+                    if timed_out {
+                        consecutive += 1;
+                    } else {
+                        if matched {
+                            c.why = Some(reason::TOO_BROAD);
+                        }
+                        break;
+                    }
+                }
+                if consecutive == SLOW_STRIKES {
+                    c.why = Some(reason::TOO_SLOW);
+                }
+                if c.why.is_some() {
                     break;
                 }
             }
@@ -1327,6 +1395,116 @@ rule keep { meta: author="A" license_url="L" strings: $a="marker_103_synthetic" 
         assert_eq!(c.summary.dropped_count(reason::UNSUPPORTED_RULE), 1);
         assert_eq!(c.summary.dropped_count(reason::NO_LICENSE), 1);
     }
+    #[test]
+    fn malformed_declarations_are_counted_and_do_not_hide_following_rules() {
+        let valid = |name: &str| {
+            format!(
+                r#"rule {name} {{ meta: author="A" license_url="L" strings: $a="marker_103_synthetic" condition: $a }}"#
+            )
+        };
+        for malformed in [
+            r#"rule { meta: author="A" license_url="L" condition: false }"#,
+            r#"rule 12bad { meta: author="A" license_url="L" condition: false }"#,
+            r#"rule nc { meta: author="A" license_url="L" }"#,
+            r#"rule mb { meta: author="A" license_url="L" condition: false"#,
+        ] {
+            let text = format!(
+                "{}\n{malformed}\n{}\n{}\n{}",
+                valid("g1"),
+                valid("g2"),
+                valid("g3"),
+                valid("g4")
+            );
+            assert_eq!(entries(&text).len(), 5, "{malformed}");
+            let c = convert(&text);
+            assert_eq!(c.bundle.rules().len(), 4, "{malformed}");
+            let dropped: Vec<_> = c.summary.dropped.values().flatten().collect();
+            assert_eq!(dropped.len(), 1, "{malformed}");
+            let expected = if malformed.starts_with("rule nc") {
+                "nc"
+            } else if malformed.starts_with("rule mb") {
+                "mb"
+            } else {
+                "yara-rules-core.yar:4"
+            };
+            assert_eq!(dropped.first().unwrap().as_str(), expected);
+            assert_eq!(
+                c.summary.dropped.get(reason::COMPILE_ERROR).map(Vec::len),
+                Some(1),
+                "{malformed}"
+            );
+            assert_eq!(
+                c.summary.accepted.values().sum::<usize>() + dropped.len(),
+                5
+            );
+            let changed = text.replace(
+                malformed,
+                &format!("{malformed} /* changed */ condition: false"),
+            );
+            // Hashing malformed text must be independent of parser recovery.
+            let header = "/* Name: core\nCreation Date: 2026-12-27 */\n";
+            let original = format!("{header}{text}");
+            let changed = format!("{header}{changed}");
+            assert_ne!(
+                version(b"zip", &original, &entries(&original))
+                    .unwrap()
+                    .content_digest,
+                version(b"zip", &changed, &entries(&changed))
+                    .unwrap()
+                    .content_digest
+            );
+        }
+        let malformed = "rule { condition: false }\n".repeat(MAX_RULES + 1);
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        writer
+            .start_file("core.yar", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(malformed.as_bytes()).unwrap();
+        let zip = writer.finish().unwrap().into_inner();
+        assert!(matches!(read(&zip), Err(YaraForgeError::TooManyRules)));
+    }
+
+    #[test]
+    fn repeated_unusable_authors_are_rejected() {
+        for authors in [
+            r#"author="" author="""#,
+            r#"author="N/A" author="N/A""#,
+            r#"author="  " author="N/A""#,
+        ] {
+            let c = convert(&format!(
+                r#"
+rule bad {{ meta: {authors} license_url="L" condition: false }}
+rule keep {{ meta: author="A" license_url="L" strings: $a="marker_103_synthetic" condition: $a }}
+"#
+            ));
+            assert_eq!(c.summary.dropped.get(reason::NO_LICENSE).unwrap(), &["bad"]);
+            assert_eq!(c.bundle.rules().len(), 1);
+        }
+        let c = convert(
+            r#"rule keep { meta: author="" author="A" license_url="L" strings: $a="marker_103_synthetic" condition: $a }"#,
+        );
+        assert_eq!(c.bundle.rules().first().unwrap().author, ",A");
+    }
+
+    #[test]
+    fn small_body_timeout_drops_only_slow_rule_and_dependents() {
+        let c = convert(
+            r#"
+rule slow { meta: author="A" license_url="L"
+    condition: filesize < 1000 and for all i in (1..1000000000): (uint8(i % filesize) >= 0) }
+rule dependent { meta: author="A" license_url="L" condition: slow }
+rule keep { meta: author="A" license_url="L" strings: $a="marker_103_synthetic" condition: $a }
+"#,
+        );
+        assert_eq!(c.summary.dropped.get(reason::TOO_SLOW).unwrap(), &["slow"]);
+        assert_eq!(
+            c.summary.dropped.get(reason::COMPILE_ERROR).unwrap(),
+            &["dependent"]
+        );
+        assert_eq!(c.bundle.rules().len(), 1);
+        c.bundle.compile().unwrap();
+    }
+
     #[test]
     fn local_bindings_do_not_hide_real_dependencies() {
         let c = convert(
