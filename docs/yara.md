@@ -56,7 +56,9 @@ UTF-16LE; fullword strings have separating
 spaces. Each rule is compiled with its dependencies. The budget is a named
 multiple of the median of five same-thread baseline scans, measured using
 thread CPU time. The reference includes a fixed CPU workload so that short
-pattern scans and timer overhead do not dominate calibration. The starting
+pattern scans and timer overhead do not dominate calibration. This fixed,
+bounded reference has no wall deadline, so scheduling delays cannot invalidate
+CPU calibration. The starting
 multiple is 15, calibrated in a release build against the 2026-12-27 core
 package (about 55 ms against a 3.67 ms baseline, with the slowest eligible
 public rule near 24 ms). Each body also has a

@@ -679,8 +679,9 @@ fn baseline() -> Result<Duration, YaraForgeError> {
     let mut scanner = yara_x::Scanner::new(&rules);
     scanner
         .max_matches_per_pattern(MAX_MATCHES)
-        .set_timeout(STRESS_TIMEOUT)
         .console_log(|_| {});
+    // The reference has a fixed loop bound, unlike caller-supplied rules.
+    // A wall deadline would let scheduling delays invalidate CPU calibration.
     let body: Vec<_> = b"calibration_marker_103 "
         .iter()
         .copied()
@@ -1209,9 +1210,7 @@ mod boundaries {
     fn calibration_exercises_bytes_beyond_pattern_match_cap() {
         let rules = compile_sources(&[], [("baseline", BASELINE)]).unwrap();
         let mut scanner = yara_x::Scanner::new(&rules);
-        scanner
-            .max_matches_per_pattern(MAX_MATCHES)
-            .set_timeout(STRESS_TIMEOUT);
+        scanner.max_matches_per_pattern(MAX_MATCHES);
         let mut body: Vec<_> = b"calibration_marker_103 "
             .iter()
             .copied()
