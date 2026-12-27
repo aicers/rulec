@@ -14,7 +14,7 @@ fn header(text: &str) -> Option<Header<'_>> {
     let head = text.split_once('(')?.0;
     let short: Vec<_> = head.split_whitespace().collect();
     if let [
-        "alert" | "block" | "drop" | "log" | "pass" | "reject",
+        "alert" | "block" | "drop" | "log" | "pass" | "reject" | "react" | "rewrite",
         protocol,
     ] = short.as_slice()
     {
@@ -65,7 +65,7 @@ fn header(text: &str) -> Option<Header<'_>> {
     if depth != 0
         || !matches!(
             *action,
-            "alert" | "block" | "drop" | "log" | "pass" | "reject"
+            "alert" | "block" | "drop" | "log" | "pass" | "reject" | "react" | "rewrite"
         )
         || !matches!(*arrow, "->" | "<>")
     {

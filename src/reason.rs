@@ -32,7 +32,8 @@ pub const PAYLOAD_OR_PACKET_CONDITION: &str = "payload_or_packet_condition";
 /// An unsupported keyword; the summary key is `unsupported_keyword:<name>`.
 pub const UNSUPPORTED_KEYWORD: &str = "unsupported_keyword";
 /// An unsupported buffer; the summary key is `unsupported_buffer:<name>`,
-/// with the Suricata 7.0.3 dotted buffer name.
+/// with the Suricata 7.0.3 dotted buffer name for ET Open or the Snort 3
+/// option name without its subselector for Snort Community.
 pub const UNSUPPORTED_BUFFER: &str = "unsupported_buffer";
 /// The rule inspects payload without an application buffer.
 pub const RAW_PAYLOAD: &str = "raw_payload";

@@ -604,10 +604,68 @@ fn packet_keywords_share_et_reasons_and_precedence() {
 
 #[test]
 fn snort_header_actions() {
-    for action in ["alert", "block", "drop", "log", "pass", "reject"] {
-        for header in ["http", "http any any -> any any"] {
+    for header in ["http", "http any any -> any any"] {
+        let baseline = rule(1, header, r#"http_uri; content:"x";"#);
+        let expected = convert(&baseline).rules;
+        for action in [
+            "alert", "block", "drop", "log", "pass", "reject", "react", "rewrite",
+        ] {
+            let text = baseline.replacen("alert", action, 1);
+            assert_eq!(convert(&text).rules, expected, "{action} {header}");
+        }
+    }
+}
+
+#[test]
+fn new_actions_preserve_selection_and_rejection_reasons() {
+    for header in ["http", "http any any -> any any"] {
+        for action in ["react", "rewrite"] {
+            let baseline =
+                rule(1, header, r#"http_uri; content:"x";"#).replacen("alert", action, 1);
+            let cases = [
+                (
+                    baseline.replace("sid:1;", "sid:26576;"),
+                    "blocklist",
+                    "26576",
+                ),
+                (
+                    baseline.replace("balanced-ips", "security-ips"),
+                    "not_selected",
+                    "1",
+                ),
+                (
+                    baseline.replace("metadata:policy balanced-ips drop; ", ""),
+                    "not_selected",
+                    "1",
+                ),
+                (baseline.replacen("http", "smtp", 1), "other_service", "1"),
+            ];
+            for (text, reason, id) in cases {
+                let result =
+                    convert(&(text + &rule(2, "http", r#"http_uri; content:"sentinel";"#)));
+                assert_eq!(
+                    result.summary.dropped.get(reason).unwrap(),
+                    &[id],
+                    "{action} {header}"
+                );
+                assert_eq!(result.rules.len(), 1);
+            }
+        }
+        let text = rule(1, header, r#"http_uri; content:"x"; replace:"y";"#)
+            .replacen("alert", "rewrite", 1);
+        let result = convert(&(text + &rule(2, "http", r#"http_uri; content:"sentinel";"#)));
+        assert_eq!(
+            result
+                .summary
+                .dropped
+                .get("unsupported_keyword:replace")
+                .unwrap(),
+            &["1"]
+        );
+        for action in ["unknown", "$BLOCK_PAGE_1"] {
             let text = rule(1, header, r#"http_uri; content:"x";"#).replacen("alert", action, 1);
-            assert_eq!(convert(&text).rules.len(), 1, "{action} {header}");
+            let result = convert(&(text + &rule(2, "http", r#"http_uri; content:"sentinel";"#)));
+            assert_eq!(result.summary.dropped.get("format_error").unwrap(), &["1"]);
         }
     }
 }
