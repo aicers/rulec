@@ -2,11 +2,10 @@
 
 rulec is the rule compiler for public signature rules: one Rust library
 crate that unpacks the ET Open, Snort Community and SigmaHQ rule sets,
-converts them into
-one Sigma-based rule format, compiles them with vectorscan and matches
-them against raw events. REview uses it to convert and check rules, and
-Hog uses the same crate to compile and match them, so a rule REview
-accepts runs the same way in Hog.
+converts them into one Sigma-based rule format, compiles them with
+vectorscan and matches them against raw events. REview uses it to convert
+and check rules, and Hog uses the same crate to compile and match them,
+so a rule REview accepts runs the same way in Hog.
 
 ## Status
 

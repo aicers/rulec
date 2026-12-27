@@ -13,7 +13,11 @@ use crate::{Blocklist, Rule, Source, reason};
 fn header(text: &str) -> Option<Header<'_>> {
     let head = text.split_once('(')?.0;
     let short: Vec<_> = head.split_whitespace().collect();
-    if let ["alert" | "drop" | "pass" | "reject", protocol] = short.as_slice() {
+    if let [
+        "alert" | "block" | "drop" | "log" | "pass" | "reject",
+        protocol,
+    ] = short.as_slice()
+    {
         return Some(Header {
             protocol,
             src_addr: "any",
@@ -61,7 +65,7 @@ fn header(text: &str) -> Option<Header<'_>> {
     if depth != 0
         || !matches!(
             *action,
-            "alert" | "drop" | "pass" | "reject" | "rejectsrc" | "rejectdst" | "rejectboth"
+            "alert" | "block" | "drop" | "log" | "pass" | "reject"
         )
         || !matches!(*arrow, "->" | "<>")
     {
@@ -220,6 +224,10 @@ pub(super) fn convert(bytes: &[u8], blocklist: &Blocklist) -> Result<(Rule, bool
                     problems.add(reason::FORMAT_ERROR);
                     continue;
                 };
+                if key == "pcre" && args.len() != 1 {
+                    problems.add(reason::FORMAT_ERROR);
+                    continue;
+                }
                 let Some(value) = args.first() else {
                     problems.add(reason::FORMAT_ERROR);
                     continue;
@@ -291,9 +299,6 @@ pub(super) fn convert(bytes: &[u8], blocklist: &Blocklist) -> Result<(Rule, bool
                 first = false;
             }
             "bufferlen" => {
-                if patterns.is_empty() && sticky.is_none() {
-                    problems.add(reason::RAW_PAYLOAD);
-                }
                 for modifier in value.split(',').skip(1) {
                     if modifier.trim() == "relative" {
                         problems.add(reason::PAYLOAD_OR_PACKET_CONDITION);
@@ -327,9 +332,7 @@ pub(super) fn convert(bytes: &[u8], blocklist: &Blocklist) -> Result<(Rule, bool
             }
             "flowbits" => problems.add(reason::NEEDS_STATE),
             k if k.starts_with("byte_") => problems.add(reason::PAYLOAD_OR_PACKET_CONDITION),
-            "isdataat" | "dsize" | "flags" | "base64_decode" | "base64_data" | "stream_size"
-            | "ttl" | "ip_proto" | "itype" | "icode" | "window" | "seq" | "ack" | "fragbits"
-            | "fragoffset" | "id" | "sameip" | "ipopts" | "asn1" => {
+            k if k == "isdataat" || crate::et_open::parse::payload_or_packet_keyword(k) => {
                 problems.add(reason::PAYLOAD_OR_PACKET_CONDITION)
             }
             "msg" | "sid" | "rev" | "metadata" | "service" | "classtype" | "priority"

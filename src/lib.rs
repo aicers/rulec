@@ -71,7 +71,8 @@
 //! `bufferlen` tests the current buffer, with exclusive `a<>b` and inclusive
 //! `a<=>b` bounds (including empty intervals). Relative buffer lengths, byte
 //! tests, and every `isdataat` are unavailable packet conditions. PCRE accepts
-//! only i, m, s, R and O. Fast-pattern offsets and lengths, detection_filter,
+//! only i, m, s, R and O; extra comma-separated PCRE arguments are format errors.
+//! Fast-pattern offsets and lengths, detection_filter,
 //! gid and rem do not affect matching. Unknown options are never discarded.
 //!
 //! Supported buffers map to existing record fields: http_method to method,
@@ -493,7 +494,8 @@
 //! Sigma source rules are counted per file even when their ids are equal.
 //! Converted rules retain this path as `source_rule_path` through serialization
 //! and recompilation; their original `source_rule_id` is unchanged. Rules without
-//! a path fall back to their id for accounting. ET Open always counts unique SIDs.
+//! a path fall back to their id for accounting. ET Open and Snort Community
+//! always count unique SIDs.
 //!
 //! `partly_never_true` counts retained output rules with a never condition
 //! in identifiers actually used by `condition`; `partly_never_true_under_not` counts those
@@ -536,14 +538,14 @@
 //! | Key | Meaning | Required |
 //! | --- | --- | --- |
 //! | `source` | `et_open`, `snort_community`, `sigma_hq`, `sigma_hq_emerging` or `agentic_attack_detections` ([`Source`]) | yes |
-//! | `source_rule_id` | the rule's id in the source (ET `sid`, Sigma `id`) | yes |
+//! | `source_rule_id` | the rule's id in the source (ET/Snort `sid`, Sigma `id`) | yes |
 //! | `source_rule_path` | source accounting path ([`Rule::source_rule_path`]) | no |
 //! | `model` | `EtSignature`, `EtPolicySignature`, `SnortSignature`, `SigmaSignature` or `AgenticAttackSignature` ([`Model`]) | yes |
 //! | `title` | the title | yes |
-//! | `source_rule_rev` | ET `rev` | no |
+//! | `source_rule_rev` | ET/Snort `rev` | no |
 //! | `license` | the rule's license | no |
 //! | `severity` | the source rule's severity, as text | no |
-//! | `classification` | ET classtype | no |
+//! | `classification` | ET/Snort classtype | no |
 //! | `techniques` | MITRE ATT&CK technique ids (`T1059`, `T1059.001`) | no |
 //! | `tactics` | MITRE ATT&CK tactic ids (`TA0001`) | no |
 //! | `author` | the author | no |
@@ -551,7 +553,8 @@
 //! | `prefilter` | a prefilter literal, kept for information only | no |
 //! | `references` | reference URLs | no |
 //!
-//! The ET models pair only with `et_open`, and `SigmaSignature` only with
+//! The ET models pair only with `et_open`, `SnortSignature` only with
+//! `snort_community`, and `SigmaSignature` only with
 //! the two SigmaHQ sources. `AgenticAttackSignature` pairs only with
 //! `agentic_attack_detections`. Other top-level keys are ignored.
 //!

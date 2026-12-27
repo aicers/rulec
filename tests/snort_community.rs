@@ -563,3 +563,84 @@ fn partial_headers_count_only_compiled_rules() {
         Err(SnortCommunityError::NoAcceptedRules)
     ));
 }
+
+#[test]
+fn pcre_rejects_content_modifiers() {
+    for modifier in [
+        "offset 5,depth 1",
+        "distance 1",
+        "within 1",
+        "nocase",
+        "fast_pattern",
+        "fast_pattern_offset 1",
+        "fast_pattern_length 1",
+        "",
+    ] {
+        dropped(
+            &format!(r#"http_uri; content:"a"; pcre:"/b/",{modifier};"#),
+            "format_error",
+        );
+    }
+    assert!(matches(
+        r#"http_uri; pcre:"/a,b/i";"#,
+        "uri.normalized",
+        b"A,B"
+    ));
+}
+
+#[test]
+fn packet_keywords_share_et_reasons_and_precedence() {
+    for keyword in ["icmp_id", "icmp_seq", "geoip"] {
+        dropped(
+            &format!(r#"http_uri; content:"x"; {keyword}:1; surprise:1;"#),
+            "payload_or_packet_condition",
+        );
+        dropped(
+            &format!(r#"http_uri; content:"x"; {keyword}:1; flowbits:set,x;"#),
+            "needs_state",
+        );
+    }
+}
+
+#[test]
+fn snort_header_actions() {
+    for action in ["alert", "block", "drop", "log", "pass", "reject"] {
+        for header in ["http", "http any any -> any any"] {
+            let text = rule(1, header, r#"http_uri; content:"x";"#).replacen("alert", action, 1);
+            assert_eq!(convert(&text).rules.len(), 1, "{action} {header}");
+        }
+    }
+}
+
+#[test]
+fn classtype_severity_table() {
+    for (classes, severity) in [
+        (
+            "attempted-user unsuccessful-user successful-user attempted-admin successful-admin shellcode-detect trojan-activity web-application-attack inappropriate-content file-format malware-cnc client-side-exploit",
+            "Major",
+        ),
+        (
+            "not-suspicious unknown string-detect network-scan protocol-command-decode misc-activity icmp-event tcp-connection",
+            "Informational",
+        ),
+        ("policy-violation misc-attack unrecognized-class", "Minor"),
+    ] {
+        for class in classes.split_whitespace() {
+            let options = format!(r#"http_uri; content:"x"; classtype:{class};"#);
+            assert_eq!(
+                accepted(&options).rules[0].severity(),
+                Some(severity),
+                "{class}"
+            );
+            assert_eq!(
+                accepted(&(options + " priority:2;")).rules[0].severity(),
+                Some("Minor"),
+                "priority overrides {class}"
+            );
+        }
+    }
+    assert_eq!(
+        accepted(r#"http_uri; content:"x";"#).rules[0].severity(),
+        Some("Minor")
+    );
+}

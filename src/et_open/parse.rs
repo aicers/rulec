@@ -6,6 +6,38 @@ use super::{
 };
 use crate::{Model, Rule, reason};
 
+/// Packet conditions shared by the Suricata and Snort readers.
+pub(crate) fn payload_or_packet_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "byte_test"
+            | "byte_jump"
+            | "byte_extract"
+            | "byte_math"
+            | "dsize"
+            | "base64_decode"
+            | "base64_data"
+            | "asn1"
+            | "stream_size"
+            | "ttl"
+            | "flags"
+            | "ip_proto"
+            | "itype"
+            | "icode"
+            | "window"
+            | "seq"
+            | "ack"
+            | "fragbits"
+            | "fragoffset"
+            | "id"
+            | "sameip"
+            | "ipopts"
+            | "geoip"
+            | "icmp_id"
+            | "icmp_seq"
+    )
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Value {
     Content(Vec<u8>),
@@ -558,11 +590,8 @@ pub(crate) fn convert(bytes: &[u8], model: Model) -> Result<(Rule, bool), String
                 sticky = None;
             }
             "flowbits" | "flowint" | "xbits" => problems.add(reason::NEEDS_STATE),
-            "byte_test" | "byte_jump" | "byte_extract" | "byte_math" | "dsize"
-            | "base64_decode" | "base64_data" | "asn1" | "stream_size" | "ttl" | "flags"
-            | "ip_proto" | "itype" | "icode" | "window" | "seq" | "ack" | "fragbits"
-            | "fragoffset" | "id" | "sameip" | "ipopts" | "geoip" | "tcp.mss" | "tcp.flags"
-            | "tcp.hdr" | "ipv4.hdr" | "ipv6.hdr" | "icmp_id" | "icmp_seq" => {
+            k if payload_or_packet_keyword(k) => problems.add(reason::PAYLOAD_OR_PACKET_CONDITION),
+            "tcp.mss" | "tcp.flags" | "tcp.hdr" | "ipv4.hdr" | "ipv6.hdr" => {
                 problems.add(reason::PAYLOAD_OR_PACKET_CONDITION)
             }
             "threshold" | "detection_filter" | "msg" | "sid" | "rev" | "gid" | "classtype"

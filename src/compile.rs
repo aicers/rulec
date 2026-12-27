@@ -74,7 +74,7 @@ impl CompileStats {
     }
 
     /// Returns the number of distinct source rules compiled, by model:
-    /// Sigma file paths when available, otherwise ids; ET Open SIDs.
+    /// Sigma file paths when available, otherwise ids; ET Open and Snort Community SIDs.
     /// A source rule compiled for several kinds counts once.
     #[must_use]
     pub fn accepted_for(&self, source: Source) -> BTreeMap<Model, usize> {

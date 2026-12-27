@@ -117,7 +117,7 @@ pub struct ConversionSummary {
     /// The number of source rules with at least one retained kind, by model.
     pub accepted: BTreeMap<Model, usize>,
     /// The source accounting keys of rules dropped, by reason name:
-    /// Sigma file paths when available, otherwise ids; ET Open SIDs.
+    /// Sigma file paths when available, otherwise ids; ET Open and Snort Community SIDs.
     /// See [`reason`] for the names `rulec` defines.
     pub dropped: BTreeMap<String, Vec<String>>,
     /// The number of retained rules, by Giganto kind name, for every source.

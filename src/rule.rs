@@ -250,7 +250,7 @@ impl Rule {
     }
 
     /// Returns the source accounting key: a Sigma file path when available,
-    /// otherwise the source id. ET Open always uses its SID.
+    /// otherwise the source id. ET Open and Snort Community always use their SIDs.
     #[must_use]
     pub fn source_rule_key(&self) -> &str {
         if matches!(self.source, Source::EtOpen | Source::SnortCommunity) {
@@ -273,7 +273,7 @@ impl Rule {
         &self.title
     }
 
-    /// Returns the revision of the rule in its source (an ET `rev`).
+    /// Returns the revision of the rule in its source (an ET/Snort `rev`).
     #[must_use]
     pub fn source_rule_rev(&self) -> Option<u64> {
         self.source_rule_rev
@@ -291,7 +291,7 @@ impl Rule {
         self.severity.as_deref()
     }
 
-    /// Returns the classification (an ET classtype).
+    /// Returns the classification (an ET/Snort classtype).
     #[must_use]
     pub fn classification(&self) -> Option<&str> {
         self.classification.as_deref()
