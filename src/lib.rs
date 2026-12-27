@@ -56,6 +56,8 @@
 //! Conversion fails if no rule survives conversion and compilation.
 //!
 //! The source `snort_community` pairs exclusively with `SnortSignature`.
+//! Both header forms accept `alert`, `block`, `drop`, `log`, `pass`, `reject`,
+//! `react` and `rewrite`; the action does not affect selection or conversion.
 //! Every converted rule has kind `http` and license `GPL-2.0`. Selection needs
 //! `policy connectivity-ips` or `policy balanced-ips` metadata, irrespective
 //! of its trailing action. The header protocol or the `service` list must
