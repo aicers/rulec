@@ -48,6 +48,17 @@ class ReductionTests(unittest.TestCase):
         self.assertEqual(result["after_version"], {"version": "lower"})
         self.assertFalse(run.snort_reduction(lower, lower)["failed"])
 
+    def test_finish_fails_only_when_reduction_exceeds_twenty_percent(self):
+        previous = archive_report(None, 100, "previous")
+        for accepted, failed in [(79, True), (80, False)]:
+            with self.subTest(accepted=accepted), tempfile.TemporaryDirectory() as name:
+                output = Path(name)
+                run.save(output / "conversion.json", [archive_report(None, accepted, "current")])
+                run.save(output / "differential.json", {"status": "completed", "errors": []})
+                run.save(output / "snort-differential.json", {"status": "completed", "errors": []})
+                self.assertIs(run.finish(output, snort_previous=previous), failed)
+                self.assertIs(run.load(output / "status.json")["failed"], failed)
+
     def test_missing_failed_or_unreadable_baseline(self):
         for baseline, error in [(None, None), (archive_report(None, 100, error="failed"), "unavailable"), ({"bad": 1}, None), (archive_report(None, 100), "cannot read")]:
             current = archive_report(None, 1)
