@@ -387,6 +387,14 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
     let blocklist = Blocklist::builtin()?;
     let mut reports = Vec::new();
     for item in inputs {
+        #[cfg(feature = "yara")]
+        if item.source == "yara_forge" {
+            let report =
+                super::yara::convert(input, item.path.as_deref(), item.now, item.error.is_some());
+            write(&output.join("yara_forge.json"), &report)?;
+            reports.push(report);
+            continue;
+        }
         let mut report = Report {
             #[cfg(feature = "endpoint")]
             endpoint_summary: None,

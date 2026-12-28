@@ -87,14 +87,18 @@ PSL/special-use policy.
 
 ## Daily source checks
 
-The independent [daily workflow](docs/daily.md) audits the latest five
+The independent [daily workflow](docs/daily.md) audits the latest six
 source conversions, compares ET Open against Suricata 7.0.3 on public
 captures and a fixed synthetic probe, and compares Snort Community against
 a hash-pinned Alpine Snort 3 on offline HTTP probes built from accepted rules.
 A Snort accepted-count decrease above 20% fails against the nearest scheduled
 successful conversion, even when that workflow failed for another reason.
 Snort results publish only identifiers, counts, classifications, reasons and
-versions. The two comparisons share the daily issue quota. HTTP response
+versions. YARA-Forge core adds license counts, string match-limit findings and benign
+DLL/PowerShell scans from a digest-pinned official .NET SDK image. The
+[daily documentation](docs/daily.md#yara-forge-core-and-benign-files) covers
+license classification, image upgrades, failures, issue markers and local runs.
+All sources share the daily issue quota. HTTP response
 coverage in the ET comparison still relies on its fixed synthetic probe, a
 documented deviation from the requirement for existing public captures.
 The documentation covers field provenance, coverage,

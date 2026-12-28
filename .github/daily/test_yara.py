@@ -1,0 +1,192 @@
+"""Synthetic audit fixtures; no network or containers."""
+import hashlib
+import io
+import json
+from pathlib import Path
+import tarfile
+import tempfile
+import unittest
+
+import run
+import yara
+from test_run import rule
+
+
+class YaraTests(unittest.TestCase):
+    def test_download_digest_and_missing_asset(self):
+        data = b'synthetic zip bytes'
+        for digest, good in [(None, True), ('sha256:' + hashlib.sha256(data).hexdigest(), True), ('sha256:' + '0' * 64, False)]:
+            def get(url):
+                return json.dumps({'assets': [{'name': 'yara-forge-rules-core.zip', 'browser_download_url': 'asset', 'digest': digest}]}).encode() if url != 'asset' else data
+            if good:
+                self.assertEqual(yara.download(get), data)
+            else:
+                with self.assertRaises(ValueError):
+                    yara.download(get)
+        with self.assertRaises(StopIteration):
+            yara.download(lambda _: b'{"assets":[]}')
+
+    def test_extract_regular_files_only_and_prefix(self):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w') as archive:
+            for name, data in [('../../escape.dll', b'x' * (128 * 1024) + b'PRIVATE'), ('opt/a.ps1', b'\xef\xbb\xbfhello'), ('other.txt', b'ignored')]:
+                entry = tarfile.TarInfo(name)
+                entry.size = len(data)
+                archive.addfile(entry, io.BytesIO(data))
+            link = tarfile.TarInfo('link.dll')
+            link.type = tarfile.SYMTYPE
+            link.linkname = '../../escape.dll'
+            archive.addfile(link)
+        buffer.seek(0)
+        with tempfile.TemporaryDirectory() as directory, tarfile.open(fileobj=buffer) as archive:
+            files = yara.extract(archive, Path(directory))
+            self.assertEqual([f['kind'] for f in files], ['dll', 'powershell', 'dll'])
+            self.assertEqual(len((Path(directory) / files[0]['local']).read_bytes()), 128 * 1024)
+            self.assertTrue(all(f['local'].startswith('corpus/') for f in files))
+
+    def fixture(self, output, logic='a', author=None):
+        rule = {'id': 'synthetic', 'logic_hash': logic, 'author': author or '@synthetic'}
+        run.save(output / 'yara_forge.json', {'summary': {'source_version': {'version': '1'}}, 'match_cap': [rule], 'unknown_licenses': [{'repository': 'synthetic', 'license_hash': 'b', 'license_kind': 'unknown', 'license_url': 'L'}]})
+        run.save(output / 'yara-scan.json', {'matches': [{**rule, 'paths': ['opt/a.dll'], 'count': 1}]})
+        return yara.candidates(output)
+
+    def test_identity_dedup_all_states_fallback_and_full_author(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            author = '@synthetic ' + 'a' * 500 + '```'
+            candidates = self.fixture(output, author=author)
+            self.assertEqual(len(candidates), 3)
+            for state in ('open', 'closed'):
+                existing = [{'state': state, 'body': c['marker']} for c in candidates]
+                self.assertEqual(run.issue_plan(candidates, existing), ([], []))
+            same = self.fixture(output, author='changed attribution')
+            self.assertEqual([c['marker'] for c in same], [c['marker'] for c in candidates])
+            changed = self.fixture(output, logic='changed')
+            self.assertNotEqual(changed[0]['marker'], candidates[0]['marker'])
+            body = yara.body(candidates[0], {'run_url': 'run'})
+            parsed = json.loads(body.split('```json\n')[1].split('\n```')[0])
+            self.assertEqual(parsed['author'], author)
+            self.assertEqual(body.count('```'), 2)
+            # The fallback is supplied by the Rust metadata projection as a text digest.
+            fallback = self.fixture(output, logic=hashlib.sha256(b'synthetic').hexdigest())
+            self.assertNotEqual(fallback[0]['marker'], changed[0]['marker'])
+
+    def test_shared_quota_and_independent_candidates_on_et_failure(self):
+        class Api:
+            def issues(self): return []
+            def create(self, *args): raise AssertionError('preview cannot write')
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            candidates = self.fixture(output)
+            combined, delayed = run.issue_plan([rule(n) for n in range(19)] + candidates, [])
+            self.assertEqual((len(combined), len(delayed)), (20, 2))
+            planned, deferred = run.issue_plan(candidates * 10, [], limit=2)
+            self.assertEqual((len(planned), len(deferred)), (2, 1))
+            run.save(output / 'differential.json', {'errors': ['ET failed'], 'rules': []})
+            result = run.publish(output, Api(), 'pull_request', 'branch', 'main', {'run_url': 'run'})
+            self.assertEqual(len(result['planned']), 3)
+            self.assertEqual(result['candidate_counts']['yara_forge'], 3)
+
+    def test_image_failure_and_source_skip_do_not_invoke_alternative(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run.save(root / 'yara_forge.json', {'error': 'failed'})
+            yara.scan(root, root, run.save, lambda *a, **k: self.fail('source failure must skip Docker'))
+            self.assertIn('skipped', run.load(root / 'yara-scan.json'))
+            run.save(root / 'yara_forge.json', {'error': None})
+            calls = []
+            def fail(args, **kwargs):
+                calls.append(args)
+                raise OSError('PRIVATE compiler source')
+            yara.scan(root, root, run.save, fail)
+            self.assertEqual(len(calls), 1)
+            self.assertIn('@sha256:', calls[0][-1])
+            self.assertNotIn('PRIVATE', (root / 'yara-scan.json').read_text())
+
+    def test_license_delta(self):
+        summary = {'source_version': {'version': '1'}, 'accepted': {'yara': 2}, 'dropped': {}}
+        old = {'source': 'yara_forge', 'error': None, 'summary': summary, 'accepted_ids': [], 'licenses': {'MIT': 2}}
+        new = {**old, 'licenses': {'MIT': 1, 'unknown': 1}}
+        self.assertEqual(run.delta([new], [old])['sources'][0]['license_delta'], {'MIT': -1, 'unknown': 1})
+
+    def test_export_never_starts_container_and_removes_private_files(self):
+        self.check_export_cleanup(False)
+
+    def test_cleanup_failure_preserves_scan_report_and_removes_private_files(self):
+        self.check_export_cleanup(True)
+
+    def check_export_cleanup(self, cleanup_fails):
+        import subprocess
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w') as archive:
+            for name in ('a.dll', 'a.ps1'):
+                info = tarfile.TarInfo(name)
+                info.size = 7
+                archive.addfile(info, io.BytesIO(b'PRIVATE'))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run.save(root / 'yara_forge.json', {'error': None})
+            (root / 'yara.bundle').write_bytes(b'PRIVATE')
+            calls = []
+            def invoke(args, **kwargs):
+                calls.append(args)
+                if args[:2] == ['docker', 'create']:
+                    return subprocess.CompletedProcess(args, 0, stdout=b'a' * 64)
+                if args[:2] == ['docker', 'export']:
+                    kwargs['stdout'].write(buffer.getvalue())
+                if args[:2] == ['docker', 'rm'] and cleanup_fails:
+                    raise OSError('PRIVATE cleanup diagnostics')
+                if args[0] == 'target/release/examples/daily':
+                    run.save(root / 'yara-scan.json', {'error': None, 'counts': {'dll': 1, 'powershell': 1}, 'matches': []})
+                return subprocess.CompletedProcess(args, 0, stdout=b'')
+            yara.scan(root, root, run.save, invoke)
+            self.assertFalse(any('start' in args or 'run' in args for args in calls))
+            self.assertEqual(calls[-1], ['docker', 'rm', '-fv', 'a' * 64])
+            self.assertFalse((root / 'corpus').exists())
+            self.assertFalse((root / 'yara.bundle').exists())
+            self.assertFalse((root / 'corpus.json').exists())
+            result = run.load(root / 'yara-scan.json')
+            if cleanup_fails:
+                self.assertEqual(result['error'], 'pinned image cleanup failed')
+            else:
+                self.assertIsNone(result['error'])
+            self.assertNotIn('PRIVATE', json.dumps(result))
+
+    def test_summary_preserves_yara_when_et_fails(self):
+        from test_run import report
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            self.fixture(output, author='@fixture ' + 'a' * 500)
+            source = run.load(output / 'yara_forge.json')
+            source.update(source='yara_forge', error=None, input_count=1, accepted_ids=['synthetic'], licenses={'unknown': 1}, conversion_time=0.1, compile_time=0.2)
+            source['summary'].update(accepted={'YaraSignature': 1}, dropped={})
+            run.save(output / 'conversion.json', [report('et_open', 'ET failed'), source])
+            run.save(output / 'differential.json', {'status': 'failed', 'errors': ['ET failed'], 'rules': []})
+            self.assertTrue(run.finish(output))
+            summary = (output / 'summary.md').read_text()
+            for value in ('conversion_time', 'compile_time', 'unknown', '@fixture ' + 'a' * 500):
+                self.assertIn(value, summary)
+            self.assertEqual(len(yara.candidates(output)), 3)
+
+    def test_identified_tls_refusal_is_not_retried(self):
+        import ssl
+        from unittest import mock
+        cause = run.urllib.error.URLError(ssl.SSLError('handshake_failure PRIVATE'))
+        with mock.patch.object(run, 'fetch_once', side_effect=cause) as fetch, mock.patch.object(run.time, 'sleep') as sleep:
+            with self.assertRaises(run.urllib.error.URLError):
+                run.fetch('https://github.com/YARAHQ/yara-forge/releases/download/tag/core.zip')
+            self.assertEqual(fetch.call_count, 1)
+            sleep.assert_not_called()
+
+    def test_image_connection_failures_have_safe_causes(self):
+        import subprocess
+        for message, expected in [(b'x509 certificate PRIVATE', 'certificate verification failed'), (b'dial tcp connection refused PRIVATE', 'TCP connection failed'), (b'handshake_failure PRIVATE', 'TLS handshake failed')]:
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                run.save(root / 'yara_forge.json', {'error': None})
+                def fail(args, **kwargs):
+                    raise subprocess.CalledProcessError(1, args, stderr=message)
+                yara.scan(root, root, run.save, fail)
+                result = run.load(root / 'yara-scan.json')
+                self.assertIn(expected, result['error'])
+                self.assertNotIn('PRIVATE', json.dumps(result))

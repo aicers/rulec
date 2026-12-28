@@ -19,6 +19,7 @@ import urllib.parse
 import zipfile
 
 import snort
+import yara
 
 HERE = Path(__file__).resolve().parent
 HOME_NET = ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12"]
@@ -107,14 +108,17 @@ def fetch(url, token=None):
         try:
             return fetch_once(url, token)
         except Exception as error:
-            if urllib.parse.urlsplit(url).hostname == "www.snort.org" and snort_download_failure(error) == "tls":
+            address = urllib.parse.urlsplit(url)
+            if (address.hostname == "www.snort.org" or "/YARAHQ/yara-forge/" in address.path) and snort_download_failure(error) == "tls":
                 if identified_tls_failure(error):
                     raise  # Identified handshake refusals never retry.
             if not is_temporary(error):
                 raise
             # The query is left out: that of a download may carry a signature.
             address = urllib.parse.urlsplit(url)
-            if address.hostname == "www.snort.org":
+            if "/YARAHQ/yara-forge/" in address.path:
+                print(f"YARA-Forge download failed; trying again in {wait} s", flush=True)
+            elif address.hostname == "www.snort.org":
                 print(f"Snort Community download failed; trying again in {wait} s", flush=True)
             else:
                 print(f"{address.hostname}{address.path}: {failure_reason(error)}; trying again in {wait} s", flush=True)
@@ -135,10 +139,14 @@ def fetch_once(url, token=None):
 def download_sources(work, get=fetch):
     work.mkdir(parents=True, exist_ok=True)
     sources = []
-    for name in ("et_open", "sigma_hq", "sigma_hq_emerging", "agentic_attack_detections", "snort_community"):
+    for name in ("et_open", "sigma_hq", "sigma_hq_emerging", "agentic_attack_detections", "snort_community", "yara_forge"):
         item = {"source": name, "path": None, "version": None, "error": None}
         try:
-            if name == "et_open":
+            if name == "yara_forge":
+                item["now"] = datetime.now(timezone.utc).isoformat()
+                data = yara.download(get)
+                path = work / "yara.zip"
+            elif name == "et_open":
                 base = "https://rules.emergingthreats.net/open/suricata-7.0.3/"
                 item["version"] = str(int(get(base + "version.txt").strip()))
                 data = get(base + "emerging.rules.tar.gz")
@@ -176,7 +184,9 @@ def download_sources(work, get=fetch):
             path.write_bytes(data)
             item["path"] = path.name
         except Exception as error:  # One source must not prevent the others.
-            item["error"] = "Snort Community download failed" if name == "snort_community" else "download failed: " + failure_reason(error)
+            item["error"] = "YARA-Forge download failed" if name == "yara_forge" else "Snort Community download failed" if name == "snort_community" else "download failed: " + failure_reason(error)
+            if name == "yara_forge" and isinstance(error, (urllib.error.URLError, OSError)) and not isinstance(error, urllib.error.HTTPError):
+                item["error"] = SNORT_DOWNLOAD_FAILURES[snort_download_failure(error)].replace("Snort Community", "YARA-Forge")
             if name == "snort_community":
                 kind = snort_download_failure(error)
                 item["snort_download_failure"] = kind
@@ -294,6 +304,9 @@ def delta(current, previous):
             return {key: b.get(key, 0) - a.get(key, 0) for key in sorted(a.keys() | b.keys())}
         old_drop = {sid for ids in before["dropped"].values() for sid in ids}
         new_drop = {sid for ids in after["dropped"].values() for sid in ids}
+        if item["source"] == "yara_forge":
+            changes.append({"source":"yara_forge", "rulec_version":{"before":before.get("rulec_version"),"after":after.get("rulec_version")}, "source_version":{"before":before["source_version"],"after":after["source_version"]}, "accepted_delta": changes_in("accepted"), "dropped_delta": changes_in("dropped"), "newly_dropped_ids": sorted(new_drop - old_drop, key=lambda sid: sid or ""), "newly_accepted_ids": sorted(set(item["accepted_ids"]) - set(old["accepted_ids"])), "private_delta":item.get("private_count",0)-old.get("private_count",0), "license_delta":{k:item["licenses"].get(k,0)-old["licenses"].get(k,0) for k in sorted(item["licenses"].keys() | old["licenses"].keys())}})
+            continue
         indicator_change = indicator_delta(item, old)
         changes.append({"source": item["source"], "source_commit": {"before": old.get("source_commit"), "after": item.get("source_commit")}, "indicators": indicator_change, "address_rules_not_in_indicators": {"before": before.get("address_rules_not_in_indicators", 0), "after": after.get("address_rules_not_in_indicators", 0), "delta": after.get("address_rules_not_in_indicators", 0) - before.get("address_rules_not_in_indicators", 0)}, "source_version": {"before": before["source_version"], "after": after["source_version"]}, "rulec_version": {"before": before["rulec_version"], "after": after["rulec_version"]}, "accepted_delta": changes_in("accepted"), "dropped_delta": changes_in("dropped"), "newly_dropped_ids": sorted(new_drop - old_drop, key=lambda sid: sid or ""), "newly_accepted_ids": sorted(set(item["accepted_ids"]) - set(old["accepted_ids"]))})
     return {"first_run": False, "sources": changes}
@@ -332,15 +345,23 @@ class Github:
 def marker(rule):
     source = rule.get("source", "et_open")
     prefix = "source=snort_community;" if source == "snort_community" else ""
+    if source == "yara_forge":
+        return rule["marker"]
     return f'<!-- rulec-differential:{prefix}sid={rule["sid"]};rev={rule["rev"]} -->'
 
 
 def issue_plan(rules, existing, limit=20):
     seen = {match.group(0).replace("source=et_open;", "") for issue in existing for match in KEY_PATTERN.finditer(issue.get("body") or "")}
+    seen.update(match.group(0) for issue in existing for match in yara.KEY_PATTERN.finditer(issue.get("body") or ""))
     planned, deferred = [], []
     for rule in rules:
         key = marker(rule)
-        eligible = any(p["classification"] != "equal" and not p["marks"] for p in rule["pairs"]) if rule.get("source") == "snort_community" else rule["classification"] != ["equal"] and not rule["input_limit"] and not rule["threshold"]
+        if rule.get("source") == "yara_forge":
+            eligible = True
+        elif rule.get("source") == "snort_community":
+            eligible = any(p["classification"] != "equal" and not p["marks"] for p in rule["pairs"])
+        else:
+            eligible = rule["classification"] != ["equal"] and not rule["input_limit"] and not rule["threshold"]
         if not eligible or key in seen:
             continue
         seen.add(key)
@@ -349,6 +370,8 @@ def issue_plan(rules, existing, limit=20):
 
 
 def issue_body(rule, context):
+    if rule.get("source") == "yara_forge":
+        return yara.body(rule, context)
     if rule.get("source") == "snort_community":
         # Strict allowlist: no upstream message, signature, record, tuple or raw output.
         details = {"source": "snort_community", "sid": rule["sid"], "rev": rule["rev"], "classification": rule["classification"], "counts": {c: sum(p["classification"] == c for p in rule["pairs"]) for c in ("equal", "snort_only", "rulec_only")}, "marks": sorted({m for p in rule["pairs"] for m in p["marks"]}), "run_url": context["run_url"], "source_version": context.get("snort_source_version")}
@@ -366,13 +389,13 @@ def publish(output, api, event, branch, default_branch, context):
     existing = api.issues()
     # Attempts of one workflow run share its run URL and its twenty-issue quota.
     run_url = json.dumps(context["run_url"], ensure_ascii=False)
-    earlier = [issue for issue in existing if KEY_PATTERN.search(issue.get("body") or "") and run_url in (issue.get("body") or "")]
+    earlier = [issue for issue in existing if (KEY_PATTERN.search(issue.get("body") or "") or yara.KEY_PATTERN.search(issue.get("body") or "")) and run_url in (issue.get("body") or "")]
     remaining = max(0, 20 - len(earlier))
     snort_result = load(output / "snort-differential.json") if (output / "snort-differential.json").exists() else {}
-    planned, deferred = issue_plan(differential.get("rules", []) + snort_result.get("rules", []), existing, limit=remaining)
+    planned, deferred = issue_plan(differential.get("rules", []) + snort_result.get("rules", []) + yara.candidates(output), existing, limit=remaining)
     allowed = event == "schedule" and branch == default_branch
-    result = {"publishing_enabled": allowed, "planned": [{"sid": r["sid"], "rev": r["rev"], "source": r.get("source", "et_open"), "title": f'{"Snort Community" if r.get("source") == "snort_community" else "ET"} 규칙 sid {r["sid"]} rev {r["rev"]} 판정 차이', "body": issue_body(r, context)} for r in planned], "deferred": [{"source": r.get("source", "et_open"), "sid": r["sid"], "rev": r["rev"]} for r in deferred], "created": []}
-    result["candidate_counts"] = {source: sum(r.get("source", "et_open") == source for r in planned + deferred) for source in ("et_open", "snort_community")}
+    result = {"publishing_enabled": allowed, "planned": [({"source":"yara_forge", "marker":r["marker"], "title": yara.title(r), "body": issue_body(r, context)} if r.get("source") == "yara_forge" else {"sid": r["sid"], "rev": r["rev"], "source": r.get("source", "et_open"), "title": f'{"Snort Community" if r.get("source") == "snort_community" else "ET"} 규칙 sid {r["sid"]} rev {r["rev"]} 판정 차이', "body": issue_body(r, context)}) for r in planned], "deferred": [({"source":"yara_forge", "marker": marker(r)} if r.get("source") == "yara_forge" else {"source": r.get("source", "et_open"), "sid":r["sid"], "rev":r["rev"]}) for r in deferred], "created": []}
+    result["candidate_counts"] = {source: sum(r.get("source", "et_open") == source for r in planned + deferred) for source in ("et_open", "snort_community", "yara_forge")}
     result["already_created_this_run"] = len(earlier)
     result["previously_created_urls"] = [issue["html_url"] for issue in earlier if issue.get("html_url")]
     save(output / "issues.json", result)
@@ -380,7 +403,7 @@ def publish(output, api, event, branch, default_branch, context):
         for candidate in result["planned"]:
             # Re-query before each write to avoid duplicates if another actor filed
             # an issue after the plan. Workflow concurrency serializes our runs.
-            rule = {"source": candidate["source"], "sid": candidate["sid"], "rev": candidate["rev"]}
+            rule = candidate
             if any(marker(rule) in (i.get("body") or "").replace("source=et_open;", "") for i in api.issues()):
                 continue
             result["created"].append(api.create(candidate["title"], candidate["body"]))
@@ -461,6 +484,11 @@ def snort_reduction(current, previous, error=None):
 
 def finish(output, previous=None, baseline_error=None, snort_previous=None, snort_baseline_error=None):
     reports = load(output / "conversion.json")
+    for report in reports:
+        if report["source"] == "yara_forge" and os.environ.get("RUN_URL"):
+            report["run_url"] = os.environ["RUN_URL"]
+            save(output / "yara_forge.json", report)
+    save(output / "conversion.json", reports)
     differential = load(output / "differential.json")
     try:
         changes = delta(reports, previous)
@@ -472,13 +500,21 @@ def finish(output, previous=None, baseline_error=None, snort_previous=None, snor
     snort_report = load(output / "snort-differential.json") if (output / "snort-differential.json").exists() else {"errors": ["Snort comparison result missing"]} if any(r["source"] == "snort_community" for r in reports) else {}
     reduction = snort_reduction(next((r for r in reports if r["source"] == "snort_community"), None), snort_previous, snort_baseline_error)
     save(output / "snort-reduction.json", reduction)
-    failed = bool(snort_report.get("errors")) or reduction["failed"] or any(r["error"] or r.get("indicator_error") for r in reports) or bool(differential.get("errors"))
+    yara_scan = load(output / "yara-scan.json") if (output / "yara-scan.json").exists() else {"error":"benign scan result missing"} if any(r["source"] == "yara_forge" for r in reports) else {}
+    failed = bool(yara_scan.get("error")) or bool(snort_report.get("errors")) or reduction["failed"] or any(r["error"] or r.get("indicator_error") for r in reports) or bool(differential.get("errors"))
     lines = ["## 원천 매일 변환과 Suricata/Snort 차분 시험", "", "| 원천 | 입력 | 모델별 받아들임 | 이유별 버림 | 상태 |", "| --- | ---: | --- | --- | --- |"]
     for report in reports:
         summary = report["summary"] or {"accepted": {}, "dropped": {}}
         accepted = ", ".join(f"{k}: {v}" for k, v in summary["accepted"].items())
         dropped = ", ".join(f"{k}: {len(v)}" for k, v in summary["dropped"].items())
         lines.append(f'| {report["source"]} | {report["input_count"]} | {accepted} | {dropped} | {report["error"] or "성공"} |')
+        if report["source"] == "yara_forge":
+            # Keep the summary small enough for GitHub; complete accepted/drop
+            # ID lists remain in the artifact and history deltas below.
+            visible = {k: v for k, v in report.items() if k != "accepted_ids"}
+            if report["summary"]:
+                visible["summary"] = {**report["summary"], "dropped": {k: len(v) for k, v in report["summary"]["dropped"].items()}}
+            lines += ["", "```json", json.dumps({"conversion":visible,"scan":yara_scan}, ensure_ascii=False, indent=2).replace("`", "\\u0060"), "```", ""]
         if report["source"] == "agentic_attack_detections":
             provenance = {"원천 판": summary.get("source_version"), "커밋": report.get("source_commit"), "rulec 판": summary.get("rulec_version"), "기준 UTC 날짜": report.get("evaluation_date"), "지표에 없는 주소 규칙": summary.get("address_rules_not_in_indicators", 0), "지표 요약": report.get("indicator_summary"), "지표 오류": report.get("indicator_error")}
             lines += ["", "```json", json.dumps(provenance, ensure_ascii=False, indent=2), "```", ""]
@@ -510,7 +546,7 @@ def finish(output, previous=None, baseline_error=None, snort_previous=None, snor
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["download", "suricata", "snort", "finish", "issues"])
+    parser.add_argument("command", choices=["download", "suricata", "snort", "yara", "finish", "issues"])
     parser.add_argument("--work", type=Path, default=Path("daily-work"))
     parser.add_argument("--output", type=Path, default=Path("daily-results"))
     args = parser.parse_args()
@@ -522,6 +558,8 @@ def main():
             run_suricata(args.work, args.output)
         except Exception as error:
             save(args.output / "differential.json", {"status": "failed", "reason": str(error), "errors": [str(error)], "rules": [], "counts": {}, "coverage": {}})
+    elif args.command == "yara":
+        yara.scan(args.work, args.output, save)
     elif args.command == "snort":
         snort.run(args.work, args.output, save)
     elif args.command == "finish":

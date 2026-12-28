@@ -8,6 +8,10 @@ mod snort;
 #[path = "daily/sources.rs"]
 mod sources;
 
+#[cfg(feature = "yara")]
+#[path = "daily/yara.rs"]
+mod yara;
+
 use std::{error::Error, fmt::Write as _, fs, path::Path};
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -56,6 +60,10 @@ fn main() -> Result<()> {
         [command, input] if command == "snort-match" => {
             // No input-derived diagnostics on the public console.
             snort::run(Path::new(input)).map_err(|_| "Snort rulec matching failed".into())
+        }
+        #[cfg(feature = "yara")]
+        [command, input, output] if command == "yara-scan" => {
+            yara::scan(Path::new(input), Path::new(output))
         }
         _ => Err("usage: daily <convert|compare> INPUT_DIRECTORY OUTPUT_DIRECTORY".into()),
     }
