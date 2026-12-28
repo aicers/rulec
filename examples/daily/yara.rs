@@ -91,27 +91,55 @@ fn license(comment: &str) -> Value {
         .position(|l| *l == "LICENSE")
         .map(|n| lines[n + 1..].join("\n").trim().to_owned())
         .unwrap_or_default();
-    let lower = text.to_lowercase();
-    let kind = if matches!(lower.as_str(), "drl 1.1" | "drl-1.1")
-        || (lower.contains("detection rule license") && lower.contains("1.1"))
+    // Only the primary heading/grant identifies the license. Later third-party
+    // notices must not override it or turn an unknown license into a known one.
+    let lower = text
+        .lines()
+        .map(|line| line.trim_start_matches('#').trim())
+        .filter(|line| line.is_empty() || line.chars().any(char::is_alphanumeric))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_lowercase();
+    let lower = lower
+        .split("\n\n")
+        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let heading = lower.split("\n\n").next().unwrap_or("");
+    // Copyright notices may precede a short license label and the opening grant.
+    let opening_grant = |prefix: &str| lower.split("\n\n").take(3).any(|p| p.starts_with(prefix));
+    let kind = if matches!(heading, "drl 1.1" | "drl-1.1")
+        || (heading.starts_with("detection rule license") && heading.contains("1.1"))
     {
         "DRL 1.1"
-    } else if lower.contains("bsd")
-        || lower.contains("redistribution and use in source and binary forms")
+    } else if heading == "bsd"
+        || heading.starts_with("bsd license")
+        || heading.starts_with("bsd 2-clause")
+        || heading.starts_with("bsd 3-clause")
+        || heading.starts_with("bsd-2-clause")
+        || heading.starts_with("bsd-3-clause")
+        || heading.starts_with("redistribution and use in source and binary forms")
+        || (heading.starts_with("copyright")
+            && opening_grant("redistribution and use in source and binary forms"))
     {
         "BSD"
-    } else if lower.contains("apache") && (lower.contains("2.0") || lower.contains("version 2")) {
+    } else if heading.starts_with("apache license")
+        && (heading.contains("2.0") || heading.contains("version 2"))
+    {
         "Apache 2.0"
-    } else if matches!(
-        lower.as_str(),
-        "gpl-3.0" | "gpl-3.0-only" | "gpl-3.0-or-later"
-    ) || (lower.contains("gnu general public license")
-        && (lower.contains("version 3") || lower.contains("gpl-3.0")))
+    } else if matches!(heading, "gpl-3.0" | "gpl-3.0-only" | "gpl-3.0-or-later")
+        || (heading.contains("gnu general public license")
+            && lower.split("\n\n").take(2).any(|p| p.contains("version 3")))
     {
         "GPL-3.0"
-    } else if lower == "mit"
-        || lower.contains("mit license")
-        || lower.contains("permission is hereby granted, free of charge")
+    } else if heading == "mit"
+        || heading.starts_with("mit license")
+        || heading.starts_with("the mit license")
+        || heading.starts_with("permission is hereby granted, free of charge")
+        || (heading.starts_with("copyright")
+            && opening_grant("permission is hereby granted, free of charge"))
     {
         "MIT"
     } else {
@@ -160,12 +188,13 @@ pub(super) fn convert(
     input: &Path,
     path: Option<&str>,
     now: Option<jiff::Timestamp>,
-    download_failed: bool,
+    download_failure: Option<&str>,
 ) -> Value {
     let mut report = json!({"source":"yara_forge", "error":null, "input_count":0,"summary":null,"accepted_ids":[],"licenses":{},"unknown_licenses":[],"match_cap":[],"conversion_time":null,"compile_time":null});
     let mut stage = "download";
     let result = (|| -> Result<()> {
-        if download_failed {
+        if let Some(reason) = download_failure {
+            report["error"] = json!(reason);
             return Err("download failed".into());
         }
         let bytes = fs::read(input.join(path.ok_or("missing archive")?))?;
@@ -280,14 +309,15 @@ pub(super) fn convert(
         fs::rename(temporary, path)?;
         Ok(())
     })();
-    if result.is_err() {
+    if result.is_err() && report["error"].is_null() {
         report["error"] = json!(format!("YARA-Forge {stage} failed"));
     }
     report
 }
 
 pub(super) fn scan(input: &Path, output: &Path) -> Result<()> {
-    let mut result = json!({"error":null,"counts":{"dll":0,"powershell":0},"matches":[]});
+    let mut result =
+        json!({"error":null,"counts":{"dll":0,"powershell":0},"matches":[],"failed_paths":[]});
     let mut matches: BTreeMap<String, Value> = BTreeMap::new();
     let scanned = (|| -> Result<()> {
         let bundle = rulec::YaraBundle::from_bytes(&fs::read(input.join("yara.bundle"))?)?;
@@ -295,96 +325,105 @@ pub(super) fn scan(input: &Path, output: &Path) -> Result<()> {
         let mut scanner = compiled.scanner()?;
         let files: Vec<Value> = read(&input.join("corpus.json"))?;
         for file in files {
-            result["failed_path"] = file["path"].clone();
-            let kind = file["kind"].as_str().ok_or("missing kind")?;
-            let mut bytes = Vec::new();
-            fs::File::open(input.join(file["local"].as_str().ok_or("missing path")?))?
-                .take(PREFIX)
-                .read_to_end(&mut bytes)?;
-            if kind == "powershell" {
-                // Decode before truncating UTF-8; no replacement of invalid input.
-                let decoded = if bytes.starts_with(&[0xff, 0xfe, 0, 0])
-                    || bytes.starts_with(&[0, 0, 0xfe, 0xff])
-                {
-                    let little = bytes.starts_with(&[0xff, 0xfe, 0, 0]);
-                    let raw = bytes.get(4..).ok_or("missing UTF-32 BOM")?;
-                    let (chunks, remainder) = raw.as_chunks::<4>();
-                    if !remainder.is_empty() {
-                        return Err("truncated UTF-32".into());
-                    }
-                    chunks
-                        .iter()
-                        .map(|word| {
-                            char::from_u32(if little {
-                                u32::from_le_bytes(*word)
-                            } else {
-                                u32::from_be_bytes(*word)
-                            })
-                        })
-                        .collect::<Option<String>>()
-                        .ok_or("invalid UTF-32")?
-                } else if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
-                    if bytes.len() % 2 != 0 {
-                        return Err("truncated UTF-16".into());
-                    }
-                    let little = bytes.starts_with(&[0xff, 0xfe]);
-                    let words = bytes
-                        .get(2..)
-                        .ok_or("missing BOM")?
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|b| {
-                            if little {
-                                u16::from_le_bytes([b[0], b[1]])
-                            } else {
-                                u16::from_be_bytes([b[0], b[1]])
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    let words = if words.last().is_some_and(|w| (0xd800..=0xdbff).contains(w))
-                        && bytes.len() == usize::try_from(PREFIX)?
+            let file_result = (|| -> Result<()> {
+                let kind = file["kind"].as_str().ok_or("missing kind")?;
+                let mut bytes = Vec::new();
+                fs::File::open(input.join(file["local"].as_str().ok_or("missing path")?))?
+                    .take(PREFIX)
+                    .read_to_end(&mut bytes)?;
+                if kind == "powershell" {
+                    // Decode before truncating UTF-8; no replacement of invalid input.
+                    let decoded = if bytes.starts_with(&[0xff, 0xfe, 0, 0])
+                        || bytes.starts_with(&[0, 0, 0xfe, 0xff])
                     {
-                        &words[..words.len() - 1]
-                    } else {
-                        &words
-                    };
-                    String::from_utf16(words)?
-                } else {
-                    let raw = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-                    match std::str::from_utf8(raw) {
-                        Ok(s) => s.to_owned(),
-                        Err(e)
-                            if e.error_len().is_none()
-                                && bytes.len() == usize::try_from(PREFIX)? =>
-                        {
-                            std::str::from_utf8(&raw[..e.valid_up_to()])?.to_owned()
+                        let little = bytes.starts_with(&[0xff, 0xfe, 0, 0]);
+                        let raw = bytes.get(4..).ok_or("missing UTF-32 BOM")?;
+                        let (chunks, remainder) = raw.as_chunks::<4>();
+                        if !remainder.is_empty() {
+                            return Err("truncated UTF-32".into());
                         }
-                        Err(e) => return Err(e.into()),
-                    }
-                };
-                bytes = decoded.into_bytes();
-                bytes.truncate(usize::try_from(PREFIX)?);
-            }
-            for found in scanner.scan(&bytes, Duration::from_secs(5))? {
-                let entry = matches.entry(found.rule.id.clone()).or_insert_with(|| {
-                    let mut v = identity(found.rule);
-                    v["paths"] = json!([]);
-                    v
-                });
-                entry["paths"]
+                        chunks
+                            .iter()
+                            .map(|word| {
+                                char::from_u32(if little {
+                                    u32::from_le_bytes(*word)
+                                } else {
+                                    u32::from_be_bytes(*word)
+                                })
+                            })
+                            .collect::<Option<String>>()
+                            .ok_or("invalid UTF-32")?
+                    } else if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+                        if bytes.len() % 2 != 0 {
+                            return Err("truncated UTF-16".into());
+                        }
+                        let little = bytes.starts_with(&[0xff, 0xfe]);
+                        let words = bytes
+                            .get(2..)
+                            .ok_or("missing BOM")?
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|b| {
+                                if little {
+                                    u16::from_le_bytes([b[0], b[1]])
+                                } else {
+                                    u16::from_be_bytes([b[0], b[1]])
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        let words = if words.last().is_some_and(|w| (0xd800..=0xdbff).contains(w))
+                            && bytes.len() == usize::try_from(PREFIX)?
+                        {
+                            &words[..words.len() - 1]
+                        } else {
+                            &words
+                        };
+                        String::from_utf16(words)?
+                    } else {
+                        let raw = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+                        match std::str::from_utf8(raw) {
+                            Ok(s) => s.to_owned(),
+                            Err(e)
+                                if e.error_len().is_none()
+                                    && bytes.len() == usize::try_from(PREFIX)? =>
+                            {
+                                std::str::from_utf8(&raw[..e.valid_up_to()])?.to_owned()
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    };
+                    bytes = decoded.into_bytes();
+                    bytes.truncate(usize::try_from(PREFIX)?);
+                }
+                for found in scanner.scan(&bytes, Duration::from_secs(5))? {
+                    let entry = matches.entry(found.rule.id.clone()).or_insert_with(|| {
+                        let mut v = identity(found.rule);
+                        v["paths"] = json!([]);
+                        v
+                    });
+                    entry["paths"]
+                        .as_array_mut()
+                        .ok_or("invalid paths")?
+                        .push(file["path"].clone());
+                }
+                let n = result["counts"][kind].as_u64().ok_or("invalid file kind")?;
+                result["counts"][kind] = json!(n + 1);
+                Ok(())
+            })();
+            if file_result.is_err() {
+                result["failed_paths"]
                     .as_array_mut()
-                    .ok_or("invalid paths")?
+                    .ok_or("invalid failed paths")?
                     .push(file["path"].clone());
             }
-            let n = result["counts"][kind].as_u64().ok_or("invalid file kind")?;
-            result["counts"][kind] = json!(n + 1);
-            result
-                .as_object_mut()
-                .ok_or("invalid scan report")?
-                .remove("failed_path");
         }
-        if result["counts"]["dll"] == 0 || result["counts"]["powershell"] == 0 {
+        if result["counts"]["dll"] == 0
+            || result["counts"]["powershell"] == 0
+            || result["failed_paths"]
+                .as_array()
+                .is_some_and(|paths| !paths.is_empty())
+        {
             return Err("empty corpus kind".into());
         }
         Ok(())
@@ -490,6 +529,12 @@ mod tests {
     fn license_classes_and_missing_text() {
         for (text, kind) in [
             ("DRL 1.1", "DRL 1.1"),
+            ("# Detection Rule License (DRL) 1.1", "DRL 1.1"),
+            ("# BSD 3-Clause License", "BSD"),
+            (
+                "GNU GENERAL PUBLIC LICENSE\n\nVersion 3, 29 June 2007\n\nThird party Apache License Version 2.0",
+                "GPL-3.0",
+            ),
             ("GPL-3.0", "GPL-3.0"),
             ("MIT", "MIT"),
             ("Detection Rule License 1.1", "DRL 1.1"),
@@ -497,7 +542,21 @@ mod tests {
             ("Apache License Version 2.0", "Apache 2.0"),
             ("GNU General Public License version 3", "GPL-3.0"),
             ("MIT License", "MIT"),
-            ("custom permission", "unknown"),
+            ("The MIT License (MIT)\n\nCopyright (c) Synthetic", "MIT"),
+            ("custom permission mentioning BSD", "unknown"),
+            ("BSD-3-Clause", "BSD"),
+            (
+                "Copyright (c) Synthetic\n\nLicense: BSD three-clause terms\n\nRedistribution and use in source and\nbinary forms, with or without modification",
+                "BSD",
+            ),
+            (
+                "Synthetic is licensed under GNU General Public License version 3.\n\nGNU General Public License\nVersion 3\n\nThird party Apache License Version 2.0",
+                "GPL-3.0",
+            ),
+            (
+                "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n\nThird party: Apache License Version 2.0",
+                "GPL-3.0",
+            ),
             ("", "unknown"),
         ] {
             let comment = format!(
@@ -512,13 +571,14 @@ mod tests {
     }
 
     #[test]
-    fn later_file_failure_preserves_prior_matches() {
+    fn file_failures_preserve_prior_and_later_matches() {
         let root = tempfile::tempdir().unwrap();
         bundle(root.path(), "$a");
         fs::write(root.path().join("hit"), b"SYNTHETIC_ONLY_104").unwrap();
         write(
             &root.path().join("corpus.json"),
             &json!([
+                {"local":"missing","path":"first.dll","kind":"dll"},
                 {"local":"hit","path":"hit.dll","kind":"dll"},
                 {"local":"missing","path":"missing.ps1","kind":"powershell"}
             ]),
@@ -528,6 +588,7 @@ mod tests {
         let result: Value = read(&root.path().join("yara-scan.json")).unwrap();
         assert!(result["error"].is_string());
         assert_eq!(result["counts"]["dll"], 1);
+        assert_eq!(result["failed_paths"], json!(["first.dll", "missing.ps1"]));
         assert_eq!(result["matches"][0]["paths"], json!(["hit.dll"]));
         assert_eq!(result["matches"][0]["count"], 1);
         assert_eq!(result["matches"][0]["author"].as_str().unwrap().len(), 509);
@@ -610,7 +671,7 @@ rule counted { meta:author="@Synthetic" license_url="L" logic_hash="counted-logi
             root.path(),
             Some("rules.zip"),
             Some("2026-12-28T00:00:00Z".parse().unwrap()),
-            false,
+            None,
         );
         assert!(report["error"].is_null(), "{report}");
         assert_eq!(report["input_count"], 4);
@@ -643,7 +704,7 @@ rule counted { meta:author="@Synthetic" license_url="L" logic_hash="counted-logi
                 root.path(),
                 Some("rules.zip"),
                 Some("2020-01-01T00:00:00Z".parse().unwrap()),
-                false
+                None
             )["error"]
                 .is_string()
         );
@@ -657,16 +718,21 @@ rule counted { meta:author="@Synthetic" license_url="L" logic_hash="counted-logi
             "$a or for all i in (1..1000000000): (uint8(i % filesize) == 0)",
         );
         fs::write(root.path().join("slow"), [0; 100]).unwrap();
+        fs::write(root.path().join("hit"), b"SYNTHETIC_ONLY_104").unwrap();
         write(
             &root.path().join("corpus.json"),
-            &json!([{"local":"slow","path":"slow.dll","kind":"dll"}]),
+            &json!([{"local":"slow","path":"slow.dll","kind":"dll"},
+                {"local":"hit","path":"later.dll","kind":"dll"},
+                {"local":"hit","path":"later.ps1","kind":"powershell"}]),
         )
         .unwrap();
         scan(root.path(), root.path()).unwrap();
         let result: Value = read(&root.path().join("yara-scan.json")).unwrap();
         assert!(result["error"].is_string());
-        assert_eq!(result["failed_path"], "slow.dll");
-        assert_eq!(result["counts"]["dll"], 0);
+        assert_eq!(result["failed_paths"], json!(["slow.dll"]));
+        assert_eq!(result["counts"]["dll"], 1);
+        assert_eq!(result["counts"]["powershell"], 1);
+        assert_eq!(result["matches"][0]["count"], 2);
     }
 
     #[test]

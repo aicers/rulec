@@ -185,8 +185,11 @@ def download_sources(work, get=fetch):
             item["path"] = path.name
         except Exception as error:  # One source must not prevent the others.
             item["error"] = "YARA-Forge download failed" if name == "yara_forge" else "Snort Community download failed" if name == "snort_community" else "download failed: " + failure_reason(error)
-            if name == "yara_forge" and isinstance(error, (urllib.error.URLError, OSError)) and not isinstance(error, urllib.error.HTTPError):
-                item["error"] = SNORT_DOWNLOAD_FAILURES[snort_download_failure(error)].replace("Snort Community", "YARA-Forge")
+            if name == "yara_forge":
+                kind = (error.kind if isinstance(error, yara.DownloadFailure) else
+                        "http" if isinstance(error, urllib.error.HTTPError) else
+                        snort_download_failure(error) if isinstance(error, (urllib.error.URLError, OSError)) else "other")
+                item["yara_download_failure"] = kind
             if name == "snort_community":
                 kind = snort_download_failure(error)
                 item["snort_download_failure"] = kind
@@ -404,14 +407,21 @@ def publish(output, api, event, branch, default_branch, context):
             # Re-query before each write to avoid duplicates if another actor filed
             # an issue after the plan. Workflow concurrency serializes our runs.
             rule = candidate
-            if any(marker(rule) in (i.get("body") or "").replace("source=et_open;", "") for i in api.issues()):
-                continue
-            result["created"].append(api.create(candidate["title"], candidate["body"]))
+            try:
+                if any(marker(rule) in (i.get("body") or "").replace("source=et_open;", "") for i in api.issues()):
+                    continue
+                result["created"].append(api.create(candidate["title"], candidate["body"]))
+            except Exception:
+                # A lost response may still have created an issue. The plan has
+                # at most the remaining quota; never replace failed candidates.
+                result.setdefault("publication_errors", []).append(marker(candidate))
             save(output / "issues.json", result)
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
         with open(summary_path, "a") as target:
             target.write("\n차분 이슈 후보: " + str(len(planned) + len(deferred)) + "; 계획: " + str(len(planned)) + "; 다음 실행으로 미룸: " + str(len(deferred)) + "\n")
+    if result.get("publication_errors"):
+        raise RuntimeError("one or more issue publications failed; see issues.json")
     return result
 
 
@@ -514,7 +524,7 @@ def finish(output, previous=None, baseline_error=None, snort_previous=None, snor
             visible = {k: v for k, v in report.items() if k != "accepted_ids"}
             if report["summary"]:
                 visible["summary"] = {**report["summary"], "dropped": {k: len(v) for k, v in report["summary"]["dropped"].items()}}
-            lines += ["", "```json", json.dumps({"conversion":visible,"scan":yara_scan}, ensure_ascii=False, indent=2).replace("`", "\\u0060"), "```", ""]
+            lines += ["", "```json", json.dumps({"conversion":visible,"scan":yara.scan_summary(yara_scan)}, ensure_ascii=False, indent=2).replace("`", "\\u0060"), "```", ""]
         if report["source"] == "agentic_attack_detections":
             provenance = {"원천 판": summary.get("source_version"), "커밋": report.get("source_commit"), "rulec 판": summary.get("rulec_version"), "기준 UTC 날짜": report.get("evaluation_date"), "지표에 없는 주소 규칙": summary.get("address_rules_not_in_indicators", 0), "지표 요약": report.get("indicator_summary"), "지표 오류": report.get("indicator_error")}
             lines += ["", "```json", json.dumps(provenance, ensure_ascii=False, indent=2), "```", ""]

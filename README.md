@@ -94,8 +94,9 @@ a hash-pinned Alpine Snort 3 on offline HTTP probes built from accepted rules.
 A Snort accepted-count decrease above 20% fails against the nearest scheduled
 successful conversion, even when that workflow failed for another reason.
 Snort results publish only identifiers, counts, classifications, reasons and
-versions. YARA-Forge core adds license counts, string match-limit findings and benign
-DLL/PowerShell scans from a digest-pinned official .NET SDK image. The
+versions. YARA-Forge core adds primary-license counts, string match-limit
+findings and benign DLL/PowerShell scans from a digest-pinned official .NET
+SDK image. The
 [daily documentation](docs/daily.md#yara-forge-core-and-benign-files) covers
 license classification, image upgrades, failures, issue markers and local runs.
 All sources share the daily issue quota. HTTP response

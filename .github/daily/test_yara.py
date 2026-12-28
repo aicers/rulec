@@ -23,7 +23,7 @@ class YaraTests(unittest.TestCase):
             else:
                 with self.assertRaises(ValueError):
                     yara.download(get)
-        with self.assertRaises(StopIteration):
+        with self.assertRaises(yara.DownloadFailure):
             yara.download(lambda _: b'{"assets":[]}')
 
     def test_extract_regular_files_only_and_prefix(self):
@@ -190,3 +190,86 @@ class YaraTests(unittest.TestCase):
                 result = run.load(root / 'yara-scan.json')
                 self.assertIn(expected, result['error'])
                 self.assertNotIn('PRIVATE', json.dumps(result))
+
+    def test_large_path_lists_are_sampled_without_losing_authors_or_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            self.fixture(output, author='@fixture ' + 'a' * 500)
+            scanned = run.load(output / 'yara-scan.json')
+            paths = ['usr/share/dotnet/' + 'x' * 70 + str(i) + '.dll' for i in range(3449)]
+            scanned['matches'][0].update(paths=paths, count=len(paths))
+            run.save(output / 'yara-scan.json', scanned)
+            candidate = yara.candidates(output)[0]
+            body = yara.body(candidate, {'run_url': 'run'})
+            data = json.loads(body.split('```json\n')[1].split('\n```')[0])
+            self.assertLess(len(body), 65536)
+            self.assertEqual(data['count'], 3449)
+            self.assertEqual(data['paths_count'], 3449)
+            self.assertEqual(len(data['paths']), 10)
+            self.assertEqual(data['author'], candidate['details']['author'])
+            self.assertEqual(len(yara.scan_summary(scanned)['matches'][0]['paths']), 10)
+            self.assertEqual(run.load(output / 'yara-scan.json')['matches'][0]['paths'], paths)
+            first = yara.candidates(output)
+            other = self.fixture(output, logic='other')
+            self.assertNotEqual(yara.title(first[0]), yara.title(other[0]))
+            self.assertIn('synthetic', yara.title(first[1]))
+            self.assertIn('synthetic', yara.title(first[2]))
+            many = {**scanned, 'matches': scanned['matches'] * 20}
+            self.assertLess(len(json.dumps(yara.scan_summary(many)).encode()), 1024 * 1024)
+
+    def test_absolute_relative_hard_and_broken_image_links(self):
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w') as archive:
+            info = tarfile.TarInfo('usr/share/real.dll')
+            info.size = 3
+            archive.addfile(info, io.BytesIO(b'DLL'))
+            for name, target, kind in [('absolute.dll', '/usr/share/real.dll', tarfile.SYMTYPE), ('usr/relative.dll', 'share/real.dll', tarfile.SYMTYPE), ('hard.dll', 'usr/share/real.dll', tarfile.LNKTYPE)]:
+                info = tarfile.TarInfo(name)
+                info.type, info.linkname = kind, target
+                archive.addfile(info)
+        buffer.seek(0)
+        with tempfile.TemporaryDirectory() as directory, tarfile.open(fileobj=buffer) as archive:
+            files = yara.extract(archive, Path(directory))
+            self.assertEqual(len(files), 4)
+            self.assertTrue(all((Path(directory) / f['local']).read_bytes() == b'DLL' for f in files))
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w') as archive:
+            info = tarfile.TarInfo('broken.dll')
+            info.type, info.linkname = tarfile.SYMTYPE, '/missing.dll'
+            archive.addfile(info)
+        buffer.seek(0)
+        with tempfile.TemporaryDirectory() as directory, tarfile.open(fileobj=buffer) as archive:
+            with self.assertRaises(yara.LinkFailure) as failure:
+                yara.extract(archive, Path(directory))
+            self.assertEqual(failure.exception.path, 'broken.dll')
+
+    def test_download_failure_categories_do_not_expose_diagnostics(self):
+        import ssl
+        import urllib.error
+        for error, kind in [(yara.DownloadFailure('digest'), 'digest'), (yara.DownloadFailure('asset'), 'asset'), (urllib.error.HTTPError('PRIVATE', 403, 'PRIVATE', None, None), 'http'), (urllib.error.URLError(ssl.SSLCertVerificationError('PRIVATE')), 'certificate'), (ConnectionRefusedError('PRIVATE'), 'tcp'), (urllib.error.URLError(ssl.SSLError('PRIVATE handshake_failure')), 'tls')]:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                def fail(_): raise error
+                source = next(s for s in run.download_sources(Path(directory), fail) if s['source'] == 'yara_forge')
+                self.assertEqual(source['yara_download_failure'], kind)
+                self.assertNotIn('PRIVATE', json.dumps(source))
+
+    def test_one_failed_yara_publication_preserves_other_candidates(self):
+        class Api:
+            def __init__(self): self.calls = 0
+            def issues(self): return []
+            def create(self, title, body):
+                self.calls += 1
+                if self.calls == 1: raise OSError('PRIVATE')
+                return 'created'
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            self.fixture(output)
+            api = Api()
+            run.save(output / "differential.json", {"rules": []})
+            with self.assertRaises(RuntimeError):
+                run.publish(output, api, 'schedule', 'main', 'main', {'run_url': 'run'})
+            result = run.load(output / 'issues.json')
+            self.assertEqual(api.calls, 3)
+            self.assertEqual(len(result['created']), 2)
+            self.assertEqual(len(result['publication_errors']), 1)
+            self.assertNotIn('PRIVATE', json.dumps(result))

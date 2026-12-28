@@ -29,6 +29,8 @@ struct Input {
     utc_date: Option<jiff::civil::Date>,
     now: Option<jiff::Timestamp>,
     snort_download_failure: Option<SnortDownloadFailure>,
+    #[cfg(feature = "yara")]
+    yara_download_failure: Option<YaraDownloadFailure>,
 }
 
 #[derive(Deserialize)]
@@ -47,6 +49,36 @@ impl SnortDownloadFailure {
             }
             Self::Certificate => "Snort Community certificate verification failed",
             Self::Tcp => "Snort Community TCP connection failed",
+        }
+    }
+}
+
+#[cfg(feature = "yara")]
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum YaraDownloadFailure {
+    Tls,
+    Certificate,
+    Tcp,
+    Digest,
+    Asset,
+    Http,
+    Other,
+}
+
+#[cfg(feature = "yara")]
+impl YaraDownloadFailure {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Tls => {
+                "TLS handshake failed: the peer may not accept TLS 1.3 and the post-quantum key exchange X25519MLKEM768"
+            }
+            Self::Certificate => "YARA-Forge certificate verification failed",
+            Self::Tcp => "YARA-Forge TCP connection failed",
+            Self::Digest => "YARA-Forge SHA-256 digest mismatch",
+            Self::Asset => "YARA-Forge release asset missing",
+            Self::Http => "YARA-Forge HTTP download failed",
+            Self::Other => "YARA-Forge download failed",
         }
     }
 }
@@ -389,8 +421,16 @@ pub(super) fn run(input: &Path, output: &Path) -> Result<()> {
     for item in inputs {
         #[cfg(feature = "yara")]
         if item.source == "yara_forge" {
-            let report =
-                super::yara::convert(input, item.path.as_deref(), item.now, item.error.is_some());
+            let report = super::yara::convert(
+                input,
+                item.path.as_deref(),
+                item.now,
+                item.error.as_ref().map(|_| {
+                    item.yara_download_failure
+                        .as_ref()
+                        .map_or("YARA-Forge download failed", YaraDownloadFailure::reason)
+                }),
+            );
             write(&output.join("yara_forge.json"), &report)?;
             reports.push(report);
             continue;
@@ -607,6 +647,39 @@ mod tests {
             let output = root.path().join("results");
             run(root.path(), &output).unwrap();
             let report: serde_json::Value = read(&output.join("snort_community.json")).unwrap();
+            assert!(report["error"].as_str().unwrap().contains(expected));
+            assert!(
+                !fs::read_to_string(output.join("conversion.json"))
+                    .unwrap()
+                    .contains("PRIVATE")
+            );
+        }
+    }
+
+    #[cfg(feature = "yara")]
+    #[test]
+    fn yara_download_categories_survive_public_report() {
+        let root = tempfile::tempdir().unwrap();
+        for (kind, expected) in [
+            ("tls", "TLS handshake failed:"),
+            ("certificate", "certificate verification failed"),
+            ("tcp", "TCP connection failed"),
+            ("digest", "SHA-256 digest mismatch"),
+            ("asset", "release asset missing"),
+            ("http", "HTTP download failed"),
+            ("other", "download failed"),
+        ] {
+            write(
+                &root.path().join("sources.json"),
+                &serde_json::json!([{
+                    "source":"yara_forge", "error":"PRIVATE compiler diagnostic",
+                    "yara_download_failure":kind
+                }]),
+            )
+            .unwrap();
+            let output = root.path().join("results");
+            run(root.path(), &output).unwrap();
+            let report: serde_json::Value = read(&output.join("yara_forge.json")).unwrap();
             assert!(report["error"].as_str().unwrap().contains(expected));
             assert!(
                 !fs::read_to_string(output.join("conversion.json"))

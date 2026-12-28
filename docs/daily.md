@@ -697,12 +697,16 @@ conversion runs separately. The audit counts declarations directly in the
 archive (including private rules, excluding includes), then requires
 `input = accepted + retained private + dropped`. Reports include rejection
 counts, conversion seconds, whole-bundle `compile_time` seconds and changes
-from the scheduled baseline.
+from the scheduled baseline. Fixed download categories preserve TLS,
+certificate, TCP, HTTP, missing-asset and digest-mismatch failures through
+the source report and summary without publishing raw diagnostics.
 
 For every retained rule, including private dependencies, the preceding
 repository comment's `LICENSE` text is classified as DRL 1.1, BSD, Apache
 2.0, GPL-3.0, MIT or `unknown`. Classification recognizes short license
-identifiers, known headings and standard grant/redistribution wording.
+identifiers, known headings and standard grant/redistribution wording in the
+primary heading or opening grant. Later third-party notices do not determine
+the primary license.
 Missing text is unknown. Counts and baseline
 changes are reported; unknown licenses do not discard rules. Repository
 and license-text hash identify unknown-license candidates. Conditions that
@@ -733,7 +737,10 @@ a failure; the job never substitutes a tag or another digest.
 Download, version, conversion, accounting and whole-bundle compilation
 failures fail the source. Image acquisition/export, an empty DLL or
 PowerShell corpus, any file read/decode/scan error or timeout fail the
-benign check. Source failure skips only its benign check, with a reason.
+benign check. File errors are collected by path while the remaining files
+continue to be scanned. Absolute links resolve against the image root;
+unresolvable links fail extraction and report their image path. Source failure
+skips only its benign check, with a reason.
 ET, Snort and other source failures preserve YARA candidates and results.
 
 YARA issues use `<!-- rulec-yara:KIND:SHA256 -->`, with kinds `benign`,
@@ -744,7 +751,13 @@ and license-text hash. Open and closed issues both suppress duplicates.
 Existing ET/Snort markers remain recognized. All sources share the limit
 of twenty issues per run, including reruns. Only default-branch scheduled
 runs publish; PRs produce a candidate plan. Complete authors are inside
-JSON code fences to prevent mentions, with backticks escaped.
+JSON code fences to prevent mentions, with backticks escaped. Issue titles
+distinguish rules by marker digest (benign), ID (cap), or repository (license).
+Issues and summaries show total path counts and at most ten paths within a
+4,096-character JSON path budget per finding; full lists remain in the
+report artifacts. Authors are always complete. A publication failure is
+recorded by marker in `issues.json`; remaining planned candidates are tried
+before the issue job fails.
 
 Public outputs contain only IDs, authors, logic hashes (or fallback
 hashes), discard reasons, counts, times, versions, run URLs, repositories,

@@ -489,16 +489,16 @@ class DailyTests(unittest.TestCase):
             output = Path(name)
             run.save(output / "differential.json", {"rules": [rule(n) for n in range(25)]})
             api = LostResponse()
-            with self.assertRaisesRegex(OSError, "response lost"):
+            with self.assertRaisesRegex(RuntimeError, "publications failed"):
                 run.publish(output, api, "schedule", "main", "main", context)
-            self.assertEqual(len(run.load(output / "issues.json")["created"]), 1)
-            self.assertEqual(len(api.existing), 2)
+            self.assertEqual(len(run.load(output / "issues.json")["created"]), 19)
+            self.assertEqual(len(api.existing), 20)
             # The server's second write survived even though verification did not.
             # A closed issue must still count against this run's quota on retry.
             api.existing[-1]["state"] = "closed"
             retry = run.publish(output, api, "schedule", "main", "main", context)
-            self.assertEqual(retry["already_created_this_run"], 2)
-            self.assertEqual(len(retry["created"]), 18)
+            self.assertEqual(retry["already_created_this_run"], 20)
+            self.assertEqual(len(retry["created"]), 0)
             self.assertEqual(len(retry["deferred"]), 5)
             self.assertEqual(len(api.writes), 20)
             self.assertEqual(len({run.KEY_PATTERN.search(body).group() for _, body in api.writes}), 20)
