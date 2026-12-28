@@ -97,9 +97,12 @@ Snort results publish only identifiers, counts, classifications, reasons and
 versions. YARA-Forge core adds primary-license counts, string match-limit
 findings and benign DLL/PowerShell scans from a digest-pinned official .NET
 SDK image. PowerShell is decoded before taking a complete UTF-8 prefix;
-match-limit findings include constant arithmetic and bitwise expressions.
-Run summaries keep counts and byte-bounded samples, with full lists in
-artifacts. The
+match-limit findings include constant arithmetic and YARA-X shift semantics.
+License names include case-insensitive Apache 2.0, GPLv3 and common BSD
+labels. Run summaries within 1 MiB retain full lists and existing formatting;
+oversized summaries shorten YARA lists first, then long strings, with
+counts and omitted counts. Full lists remain in artifacts, and the final
+fallback preserves source results, versions and failure reasons. The
 [daily documentation](docs/daily.md#yara-forge-core-and-benign-files) covers
 license classification, image upgrades, failures, issue markers and local runs.
 All sources share the daily issue quota. HTTP response

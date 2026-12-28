@@ -704,11 +704,14 @@ the source report and summary without publishing raw diagnostics.
 For every retained rule, including private dependencies, the preceding
 repository comment's `LICENSE` text is classified as DRL 1.1, BSD, Apache
 2.0, GPL-3.0, MIT or `unknown`. Classification recognizes short license
-identifiers, known headings and standard grant/redistribution wording in the
+identifiers case-insensitively (including Apache 2.0/Apache-2.0, GPLv3
+and common BSD names), known headings and standard grant/redistribution
+wording in the
 primary heading or opening grant. Later third-party notices do not determine
 the primary license. Duplicate rule IDs retain the first declaration's
 repository and license context, matching conversion.
-Missing text is unknown. Counts and baseline
+Unversioned Apache/GPL, LGPL-3.0, AGPL-3.0 and Apache License 1.1
+remain unknown. Missing text is unknown. Counts and baseline
 changes are reported; unknown licenses do not discard rules. Repository
 and license-text hash identify unknown-license candidates. Conditions that
 compare string match counts with constants at least the scanner's shared
@@ -716,7 +719,9 @@ compare string match counts with constants at least the scanner's shared
 floating-point arithmetic, bitwise operations, unary minus, parentheses,
 hexadecimal and KB constants and loops over strings. Expressions depending
 on file contents, loop variables or external values are not constants.
-Overflow and division by zero do not produce findings.
+Arithmetic overflow and division by zero do not produce findings.
+Shifts follow YARA-X: left shifts discard high bits, signed right shifts
+extend the sign, and shifts by 64 or more yield zero.
 File-size comparisons do not count.
 These findings also do not discard rules or fail the run.
 
@@ -766,10 +771,15 @@ distinguish rules by marker digest (benign), ID (cap), or repository (license).
 Issues and summaries show total path counts and at most ten paths within a
 4,096-character JSON path budget per finding; full lists remain in the
 report artifacts. The entire run summary is bounded to 1,048,576 UTF-8
-bytes: all finding and delta lists show counts, complete sampled entries
-within byte budgets, and omitted counts. Numeric totals remain visible;
-full lists stay in artifacts. Authors in sampled entries are always
-complete. A publication failure is
+bytes. Within that limit, existing source reports keep their full lists
+and original JSON formatting, including one-line classification counts.
+Only oversized summaries shorten lists: YARA lists first, longest first,
+then other lists, retaining counts, complete sampled entries and omitted
+counts. If still oversized, individual strings over 2,000 characters are
+marked as truncated; sampled authors remain complete. The final fallback
+points to the artifacts and preserves source results, versions, failure
+reasons and the image digest. Full artifacts and issue markers are unchanged.
+A publication failure is
 recorded by marker in `issues.json`; remaining planned candidates are tried
 before the issue job fails.
 

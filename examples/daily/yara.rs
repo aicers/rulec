@@ -88,11 +88,19 @@ fn constant_value(expr: &Expr<'_>) -> Option<Number> {
                 return None;
             };
             match expr {
-                // Check lost high bits too; checked_shl only checks the shift amount.
-                Expr::Shl(_) => a
-                    .checked_mul(1_i64.checked_shl(u32::try_from(b).ok()?)?.checked_abs()?)
-                    .map(Integer),
-                Expr::Shr(_) => a.checked_shr(u32::try_from(b).ok()?).map(Integer),
+                // Match YARA-X: discard high bits and yield zero for shifts >= 64.
+                Expr::Shl(_) | Expr::Shr(_) => {
+                    if b < 0 {
+                        return None;
+                    }
+                    Some(Integer(if b >= i64::from(i64::BITS) {
+                        0
+                    } else if matches!(expr, Expr::Shl(_)) {
+                        a.wrapping_shl(u32::try_from(b).ok()?)
+                    } else {
+                        a >> u32::try_from(b).ok()?
+                    }))
+                }
                 Expr::BitwiseAnd(_) => Some(Integer(a & b)),
                 Expr::BitwiseOr(_) => Some(Integer(a | b)),
                 Expr::BitwiseXor(_) => Some(Integer(a ^ b)),
@@ -198,8 +206,14 @@ fn license(comment: &str) -> Value {
         || (heading.starts_with("detection rule license") && heading.contains("1.1"))
     {
         "DRL 1.1"
-    } else if heading == "bsd"
-        || heading.starts_with("bsd license")
+    } else if matches!(
+        heading,
+        "bsd"
+            | "3-clause bsd license"
+            | "new bsd license"
+            | "simplified bsd license"
+            | "the bsd license"
+    ) || heading.starts_with("bsd license")
         || heading.starts_with("bsd 2-clause")
         || heading.starts_with("bsd 3-clause")
         || heading.starts_with("bsd-2-clause")
@@ -209,13 +223,25 @@ fn license(comment: &str) -> Value {
             && opening_grant("redistribution and use in source and binary forms"))
     {
         "BSD"
-    } else if heading.starts_with("apache license")
-        && (heading.contains("2.0") || heading.contains("version 2"))
+    } else if matches!(heading, "apache 2.0" | "apache-2.0")
+        || (heading.starts_with("apache license")
+            && (heading.contains("2.0") || heading.contains("version 2")))
     {
         "Apache 2.0"
-    } else if matches!(heading, "gpl-3.0" | "gpl-3.0-only" | "gpl-3.0-or-later")
-        || (heading.contains("gnu general public license")
-            && lower.split("\n\n").take(2).any(|p| p.contains("version 3")))
+    } else if matches!(
+        heading,
+        "gpl-3.0"
+            | "gpl-3.0-only"
+            | "gpl-3.0-or-later"
+            | "gpl-3.0+"
+            | "gplv3"
+            | "gpl v3"
+            | "gpl 3.0"
+            | "gnu gplv3"
+            | "gnu gpl v3"
+            | "gnu general public license v3.0"
+    ) || (heading.contains("gnu general public license")
+        && lower.split("\n\n").take(2).any(|p| p.contains("version 3")))
     {
         "GPL-3.0"
     } else if heading == "mit"
@@ -562,6 +588,14 @@ mod tests {
             ("for any i in (1..10): (#a > i+1000)", false),
             ("#a > 9223372036854775807+1", false),
             ("#a > 1<<64", false),
+            ("#a > (0 << 63) + 1000", true),
+            ("#a > (0 << 62) + 1000", true),
+            ("#a > (1 << 64) + 1000", true),
+            ("#a > (1 >> 64) + 1000", true),
+            ("#a > (1 << 4294967296) + 1000", true),
+            ("#a > (-1 >> 63) + 1001", true),
+            ("#a > (1 << -1) + 1000", false),
+            ("#a > (0x4000000000000001 << 10)", true),
             ("#a > 1000\\0", false),
             ("#a > 1000.0\\0.0", false),
             ("#a > 999.9", false),
@@ -802,6 +836,62 @@ mod tests {
             assert_eq!(value["license_hash"].as_str().unwrap().len(), 64);
         }
         assert_eq!(license("")["license_kind"], "unknown");
+    }
+
+    #[test]
+    fn short_license_names_are_case_insensitive() {
+        for (names, kind) in [
+            (
+                vec![
+                    "Apache 2.0",
+                    "Apache-2.0",
+                    "Apache License 2.0",
+                    "Apache License, Version 2.0",
+                ],
+                "Apache 2.0",
+            ),
+            (
+                vec![
+                    "GPLv3",
+                    "GPL v3",
+                    "GPL 3.0",
+                    "GPL-3.0+",
+                    "GNU GPLv3",
+                    "GNU GPL v3",
+                    "GNU General Public License v3.0",
+                ],
+                "GPL-3.0",
+            ),
+            (
+                vec![
+                    "3-Clause BSD License",
+                    "New BSD License",
+                    "Simplified BSD License",
+                    "The BSD License",
+                ],
+                "BSD",
+            ),
+            (
+                vec![
+                    "Apache",
+                    "GPL",
+                    "LGPL-3.0",
+                    "AGPL-3.0",
+                    "Apache License 1.1",
+                ],
+                "unknown",
+            ),
+        ] {
+            for name in names {
+                for text in [name.to_owned(), name.to_lowercase(), name.to_uppercase()] {
+                    assert_eq!(
+                        license(&format!("/* LICENSE\n{text}\n*/"))["license_kind"],
+                        kind,
+                        "{text}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

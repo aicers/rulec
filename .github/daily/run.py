@@ -495,25 +495,71 @@ def snort_reduction(current, previous, error=None):
 SUMMARY_LIMIT = 1024 * 1024
 
 
-def summary_json(value, budget):
-    """Bound every list by UTF-8 bytes, keeping complete entries and counts."""
-    def project(value):
+def summary_json(value, compact=False):
+    """Preserve the established JSON format until the complete summary exceeds its limit."""
+    return json.dumps(value, ensure_ascii=False, **({} if compact else {"indent": 2}))
+
+
+def bound_summary(template, blocks, fallback):
+    """Trim YARA lists first, longest first, without changing report artifacts."""
+    def render():
+        result = template
+        for token, value, compact, yara_source in blocks:
+            data = summary_json(value, compact)
+            result = result.replace(token, data.replace("`", "\\u0060") if yara_source else data)
+        return result
+
+    def lists(value, parent, key, yara_source):
         if isinstance(value, dict):
-            # The fixed per-source records carry totals, so only their
-            # nested finding/ID lists may be sampled.
-            return {k: [project(entry) for entry in v] if k == "sources" and isinstance(v, list) else project(v) for k, v in value.items()}
+            yara_source = yara_source or value.get("source") == "yara_forge"
+            if set(value) == {"count", "items", "omitted_count"}:
+                if value["items"]:
+                    yield yara_source, len(summary_json(value).encode()), parent, key
+                return
+            for k, v in value.items():
+                yield from lists(v, value, k, yara_source)
+        elif isinstance(value, list):
+            # Source records and fixed tuples are structural, not finding lists.
+            if value and key != "sources" and not all(isinstance(v, dict) and "source" in v for v in value):
+                yield yara_source, len(summary_json(value).encode()), parent, key
+            else:
+                for i, entry in enumerate(value):
+                    yield from lists(entry, value, i, yara_source)
+
+    result = render()
+    if len(result.encode()) <= SUMMARY_LIMIT:
+        return result
+    while True:
+        candidates = [entry for block in blocks for entry in lists(block[1], block, 1, block[3])]
+        if not candidates:
+            break
+        _, _, parent, key = max(candidates, key=lambda entry: entry[:2])
+        value = parent[key]
+        count, items = (value["count"], value["items"]) if isinstance(value, dict) else (len(value), value)
+        items = items[:len(items) // 2]
+        parent[key] = {"count": count, "items": items, "omitted_count": count - len(items)}
+        result = render()
+        if len(result.encode()) <= SUMMARY_LIMIT:
+            return result
+
+    def clip(value):
+        if isinstance(value, dict):
+            # Authors are attribution and must always remain complete.
+            return {k: v if k == "author" else clip(v) for k, v in value.items()}
         if isinstance(value, list):
-            items, size = [], 0
-            for entry in value:
-                entry = project(entry)
-                length = len(json.dumps(entry, ensure_ascii=False, indent=2).encode("utf-8"))
-                if size + length > budget:
-                    break
-                items.append(entry)
-                size += length
-            return {"count": len(value), "items": items, "omitted_count": len(value) - len(items)}
+            return [clip(v) for v in value]
+        if isinstance(value, str) and len(value) > 2000:
+            return value[:2000] + " [truncated]"
         return value
-    return json.dumps(project(value), ensure_ascii=False, indent=2).replace("`", "\\u0060")
+
+    for block in blocks:
+        block[1] = clip(block[1])
+    # Plain Markdown sections also carry errors and coverage lists.
+    template = "\n".join(clip(line) for line in template.split("\n"))
+    result = render()
+    if len(result.encode()) <= SUMMARY_LIMIT:
+        return result
+    return "## 결과 요약 (전체 결과는 daily-results 산출물)\n\n```json\n" + summary_json(clip(fallback)).replace("`", "\\u0060") + "\n```\n"
 
 
 def finish(output, previous=None, baseline_error=None, snort_previous=None, snort_baseline_error=None):
@@ -536,7 +582,14 @@ def finish(output, previous=None, baseline_error=None, snort_previous=None, snor
     save(output / "snort-reduction.json", reduction)
     yara_scan = load(output / "yara-scan.json") if (output / "yara-scan.json").exists() else {"error":"benign scan result missing"} if any(r["source"] == "yara_forge" for r in reports) else {}
     failed = bool(yara_scan.get("error")) or bool(snort_report.get("errors")) or reduction["failed"] or any(r["error"] or r.get("indicator_error") for r in reports) or bool(differential.get("errors"))
-    def render(list_budget):
+    blocks = []
+    def encoded(value, compact=False, yara_source=False):
+        token = f"\x00daily-json-{len(blocks)}\x00"
+        # Rendering projections must never mutate the artifacts or issue candidates.
+        blocks.append([token, json.loads(json.dumps(value)), compact, yara_source])
+        return token
+
+    def render():
         lines = ["## 원천 매일 변환과 Suricata/Snort 차분 시험", "", "| 원천 | 입력 | 모델별 받아들임 | 이유별 버림 | 상태 |", "| --- | ---: | --- | --- | --- |"]
         for report in reports:
             summary = report["summary"] or {"accepted": {}, "dropped": {}}
@@ -549,16 +602,16 @@ def finish(output, previous=None, baseline_error=None, snort_previous=None, snor
                 visible = {k: v for k, v in report.items() if k != "accepted_ids"}
                 if report["summary"]:
                     visible["summary"] = {**report["summary"], "dropped": {k: len(v) for k, v in report["summary"]["dropped"].items()}}
-                lines += ["", "```json", summary_json({"conversion":visible,"scan":yara.scan_summary(yara_scan)}, budget=list_budget).replace("`", "\\u0060"), "```", ""]
+                lines += ["", "```json", encoded({"conversion":visible,"scan":yara.scan_summary(yara_scan)}, yara_source=True), "```", ""]
             if report["source"] == "agentic_attack_detections":
                 provenance = {"원천 판": summary.get("source_version"), "커밋": report.get("source_commit"), "rulec 판": summary.get("rulec_version"), "기준 UTC 날짜": report.get("evaluation_date"), "지표에 없는 주소 규칙": summary.get("address_rules_not_in_indicators", 0), "지표 요약": report.get("indicator_summary"), "지표 오류": report.get("indicator_error")}
-                lines += ["", "```json", summary_json(provenance, budget=list_budget), "```", ""]
+                lines += ["", "```json", encoded(provenance), "```", ""]
         for report in reports:
             if report.get("endpoint_summary") is not None:
-                lines += ["", f'### {report["source"]} 단말 요약', "", "```json", summary_json(report["endpoint_summary"], budget=list_budget), "```", ""]
+                lines += ["", f'### {report["source"]} 단말 요약', "", "```json", encoded(report["endpoint_summary"]), "```", ""]
         # Include actual deltas and explicit per-source comparison failures in the visible report.
-        lines += ["", "```json", summary_json(changes, budget=list_budget), "```", ""]
-        lines += ["", changes.get("message", changes.get("error", "직전 성공한 예약 실행과 비교했습니다.")), "", f'Suricata: {differential.get("suricata_version", "미실행")}', f'차분 상태: {differential["status"]} {differential.get("reason") or ""}', "", "분류: " + summary_json(differential.get("counts", {}), budget=list_budget), ""]
+        lines += ["", "```json", encoded(changes), "```", ""]
+        lines += ["", changes.get("message", changes.get("error", "직전 성공한 예약 실행과 비교했습니다.")), "", f'Suricata: {differential.get("suricata_version", "미실행")}', f'차분 상태: {differential["status"]} {differential.get("reason") or ""}', "", "분류: " + encoded(differential.get("counts", {}), compact=True), ""]
         for scope, rules in differential.get("coverage", {}).items():
             rejected = differential.get("no_comparable_rules", {}).get(scope)
             if rejected:
@@ -569,29 +622,18 @@ def finish(output, previous=None, baseline_error=None, snort_previous=None, snor
             lines.append(f'- 제외한 pcap {excluded["pcap"]}: {excluded["reason"]}')
         for error in differential.get("errors", []):
             lines.append("- 실패: " + error)
-        lines += ["", "### Snort Community", "", "```json", summary_json({"reduction": reduction, **{k: v for k, v in snort_report.items() if k != "rules"}}, budget=list_budget), "```", ""]
+        lines += ["", "### Snort Community", "", "```json", encoded({"reduction": reduction, **{k: v for k, v in snort_report.items() if k != "rules"}}), "```", ""]
         summary = "\n".join(lines) + "\n"
         return summary
     save(output / "status.json", {"failed": failed})
-    list_budget = 16384
-    summary = render(list_budget)
-    while len(summary.encode("utf-8")) > SUMMARY_LIMIT:
-        list_budget //= 2
-        summary = render(list_budget)
-        if list_budget == 0:
-            break
-    # Unexpected scalar metadata must not displace totals at the platform limit.
-    if len(summary.encode("utf-8")) > SUMMARY_LIMIT:
-        def totals(value):
-            if isinstance(value, dict):
-                return {k: [totals(entry) for entry in v] if k == "sources" and isinstance(v, list) else totals(v) for k, v in value.items() if not isinstance(v, str)}
-            if isinstance(value, list):
-                return {"count": len(value), "omitted_count": len(value)}
-            return value
-        counts = {"sources": {r["source"]: totals(r) for r in reports}, "changes": totals(changes), "scan": totals(yara_scan), "differential": totals(differential), "snort": totals(snort_report), "reduction": totals(reduction)}
-        summary = "## 수 요약 (전체 목록은 daily-results 산출물)\n\n```json\n" + json.dumps(counts, ensure_ascii=False, indent=2) + "\n```\n"
-        if len(summary.encode("utf-8")) > SUMMARY_LIMIT:
-            raise ValueError("summary counts exceed platform byte limit")
+    fallback = {
+        "sources": [{"source": r["source"], "result": "failed" if r.get("error") or r.get("indicator_error") else "success", "version": (r.get("summary") or {}).get("source_version"), "reason": r.get("error"), "indicator_error": r.get("indicator_error")} for r in reports],
+        "scan": {"image": yara_scan.get("image"), "result": "failed" if yara_scan.get("error") else "success", "reason": yara_scan.get("error")},
+        "baseline_error": changes.get("error"),
+        "differential": {"status": differential.get("status"), "reason": differential.get("reason"), "errors": "\n".join(differential.get("errors", []))},
+        "snort": {"errors": "\n".join(snort_report.get("errors", [])), "reduction": reduction},
+    }
+    summary = bound_summary(render(), blocks, fallback)
     (output / "summary.md").write_text(summary)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as target:

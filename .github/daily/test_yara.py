@@ -9,7 +9,7 @@ import unittest
 
 import run
 import yara
-from test_run import rule
+from test_run import rule, report
 
 
 class YaraTests(unittest.TestCase):
@@ -84,6 +84,75 @@ class YaraTests(unittest.TestCase):
             self.assertEqual(changes['sources'][0]['accepted_delta'], {'YaraSignature': 3024})
             self.assertEqual(run.load(output / 'conversion.json')[0], source)
             self.assertEqual(run.load(output / 'yara-scan.json'), scanned)
+
+    def test_small_summary_matches_main_bytes(self):
+        # Golden hashes of main (64fbca2)'s finish(), including one-line classification,
+        # indicator tuples and a 3,000-ID delta well below the platform limit.
+        for count, expected in [(1, "41e5225c1a44a63dcd09728f9305b99936163aca2df38255c70b37fdba39fda3"), (3000, "e3fb3eaa15c5f5f651de31a108a63f1440e4f77234b70c8afc75ca9e9d07f1a8")]:
+            with tempfile.TemporaryDirectory() as directory:
+                output = Path(directory)
+                current = report('et_open')
+                current['accepted_ids'] = [str(i) for i in range(count)]
+                agentic = report('agentic_attack_detections')
+                agentic['indicator_summary'] = {'accepted': {}, 'discarded': [['KindMismatch', 1]], 'source_sha256': 'synthetic'}
+                run.save(output / 'conversion.json', [current, agentic])
+                run.save(output / 'differential.json', {'status': 'completed', 'errors': [], 'counts': {'equal': 1}})
+                self.assertFalse(run.finish(output, previous=[report('et_open'), agentic]))
+                data = (output / 'summary.md').read_bytes()
+                self.assertEqual(hashlib.sha256(data).hexdigest(), expected)
+                self.assertNotIn(b'omitted_count', data)
+
+    def test_under_limit_does_not_truncate_long_strings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            error = 'synthetic error ' + '한' * 3000
+            run.save(output / 'conversion.json', [report('et_open', error)])
+            run.save(output / 'differential.json', {'status': 'failed', 'errors': [error]})
+            self.assertTrue(run.finish(output))
+            summary = (output / 'summary.md').read_text()
+            self.assertIn(error, summary)
+            self.assertNotIn('[truncated]', summary)
+
+    def test_overflow_preserves_other_sources_artifacts_and_markers(self):
+        for scenario in ('licenses', 'error', 'fallback'):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory)
+                self.fixture(output)
+                source = report('yara_forge')
+                source.update(licenses={'unknown': 20000}, unknown_licenses=[{'repository': 'synthetic/' + str(i), 'license_hash': str(i), 'license_kind': 'unknown'} for i in range(20000)] if scenario == 'licenses' else [], conversion_time=1, compile_time=2)
+                source['match_cap'] = [{'id': 'synthetic-cap', 'author': '@synthetic', 'logic_hash': 'stable'}]
+                other = report('et_open')
+                other['accepted_ids'] = [str(i) for i in range(3000)]
+                if scenario == 'error':
+                    source['error'] = 'synthetic error ' + 'x' * (2 * 1024 * 1024)
+                if scenario == 'fallback':
+                    source['licenses'] = {str(i): 1 for i in range(80000)}
+                reports = [other, source, report('sigma_hq', 'other source failure')]
+                scan = {'image': 'sha256:synthetic-image', 'error': None, 'counts': {'dll': 1, 'powershell': 1}, 'matches': [{'id': 'synthetic', 'author': '@synthetic', 'logic_hash': 'a', 'paths': ['synthetic.dll'], 'count': 1}]}
+                run.save(output / 'conversion.json', reports)
+                run.save(output / 'yara_forge.json', source)
+                run.save(output / 'yara-scan.json', scan)
+                run.save(output / 'differential.json', {'status': 'completed', 'errors': []})
+                markers = [c['marker'] for c in yara.candidates(output)]
+                self.assertTrue(run.finish(output, previous=[report('et_open')]))
+                text = (output / 'summary.md').read_text()
+                self.assertLessEqual(len(text.encode()), run.SUMMARY_LIMIT)
+                for value in ('v1', 'sha256:synthetic-image', 'other source failure'):
+                    self.assertIn(value, text)
+                if scenario == 'licenses':
+                    self.assertIn('omitted_count', text)
+                    conversion = json.loads(text.split('```json\n')[1].split('\n```')[0])['conversion']
+                    self.assertEqual(conversion['match_cap'], source['match_cap'])
+                    delta = json.loads(text.split('```json\n')[2].split('\n```')[0])
+                    self.assertIsInstance(delta['sources'][0]['newly_accepted_ids'], list)
+                    self.assertEqual(len(delta['sources'][0]['newly_accepted_ids']), 2999)
+                if scenario == 'error':
+                    self.assertIn('[truncated]', text)
+                if scenario == 'fallback':
+                    self.assertIn('전체 결과는 daily-results', text)
+                self.assertEqual(run.load(output / 'conversion.json'), reports)
+                self.assertEqual(run.load(output / 'yara-scan.json'), scan)
+                self.assertEqual([c['marker'] for c in yara.candidates(output)], markers)
 
     def fixture(self, output, logic='a', author=None):
         rule = {'id': 'synthetic', 'logic_hash': logic, 'author': author or '@synthetic'}
