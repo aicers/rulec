@@ -52,6 +52,9 @@ const INVOCATION_EXCEPTIONS: [(&str, &str); 1] = [(
     "3be619f4-d9ec-4ea8-a173-18fdd01996ab",
     "ufw invokes iptables to change its own logging chains during routine configuration",
 )];
+// Repeated image conditions with distinct modifiers otherwise multiply maps
+// exponentially, even when the source contains no YAML aliases.
+const MAX_LINUX_IMAGE_MAPS: usize = 1024;
 
 /// An archive-level error converting or inspecting a SigmaHQ source.
 #[derive(Debug, thiserror::Error)]
@@ -1072,6 +1075,9 @@ fn accept_linux_images(
                     .flatten();
                 let paths = with_linux_forms(key, value);
                 if let Some(invocation) = invocation {
+                    if variants.len() > MAX_LINUX_IMAGE_MAPS / 2 {
+                        return Err(reason::FORMAT_ERROR.into());
+                    }
                     let mut invoked_variants = variants.clone();
                     append_conditions(&mut invoked_variants, invocation);
                     append_conditions(&mut variants, paths);
@@ -1842,6 +1848,43 @@ mod tests {
         assert!(negated_searches(&node).unwrap().contains("selection"));
         let node = yaml::load("selection: {image: /bin/rm}\ncondition: not not selection").unwrap();
         assert!(negated_searches(&node).unwrap().is_empty());
+    }
+
+    #[test]
+    fn linux_invocation_map_expansion_is_bounded() {
+        let keys = [
+            "image",
+            "image|endswith",
+            "image|cased",
+            "image|expand",
+            "image|endswith|cased",
+            "image|cased|endswith",
+            "image|endswith|expand",
+            "image|expand|endswith",
+            "image|cased|expand",
+            "image|expand|cased",
+            "image|endswith|cased|expand",
+        ];
+        for count in [10, 11] {
+            let fields = keys
+                .iter()
+                .take(count)
+                .map(|key| format!("{key}: /bin/nc"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut node =
+                yaml::load(&format!("selection: {{{fields}}}\ncondition: selection")).unwrap();
+            let result = accept_linux_images(&mut node, RawEventKind::ProcessCreate, true);
+            if count == 10 {
+                result.unwrap();
+                let Some(Node::Seq(maps)) = get(&node, "selection") else {
+                    panic!("expanded selection")
+                };
+                assert_eq!(maps.len(), MAX_LINUX_IMAGE_MAPS);
+            } else {
+                assert_eq!(result, Err(reason::FORMAT_ERROR.into()));
+            }
+        }
     }
 
     #[test]

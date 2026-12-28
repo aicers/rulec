@@ -455,6 +455,8 @@
 //! image present and unequal to `/bin/busybox` and `/usr/bin/busybox`.
 //! The original image alternative remains. Maps split into lists of maps,
 //! preserving their other conditions and their selection names.
+//! A source map requiring more than 1,024 alternatives is rejected as
+//! `format_error`, bounding expansion from repeated image conditions.
 //!
 //! Invocation alternatives are not added under `all`, `neq`, or in any
 //! selection used under an odd number of `not`s, including selection

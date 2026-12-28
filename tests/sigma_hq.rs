@@ -2607,6 +2607,178 @@ fn linux_image_alternatives_match_only_whole_names_and_allowed_invocations() {
 }
 
 #[test]
+fn linux_image_map_alternatives_preserve_conjunctions_and_selection_patterns() {
+    for condition in ["1 of selection*", "all of selection*"] {
+        let source = source_rule(
+            "map-alternatives",
+            "{product: linux, category: process_creation}",
+            &format!(
+                "  selection_a: [{{Image|endswith: /nc, ParentImage|endswith: /sh, User: root, CommandLine|contains: ' -l'}}, {{Image: /bin/cat, User: other}}]\n  selection_b: {{CommandLine|contains: ' -l'}}\n  condition: {condition}\n"
+            ),
+        );
+        let c = convert_one(&source);
+        assert_accepted(&c, 1);
+        let compiled = compile(c.rules).unwrap();
+        for image in ["/usr/bin/nc", "/usr/bin/nc.openbsd"] {
+            for parent in ["/usr/bin/sh", "/usr/bin/dash"] {
+                let event = linux_event(Some(image), "nc -l", parent, "sh").text("user", &["root"]);
+                assert!(!matched_ids(&compiled, &event, &[]).is_empty());
+            }
+        }
+        let event = linux_event(Some("/usr/lib/cargo/bin/coreutils/cat"), "cat -l", "", "")
+            .text("user", &["other"]);
+        assert!(!matched_ids(&compiled, &event, &[]).is_empty());
+        for (image, command, parent, parent_command, user) in [
+            (
+                "/usr/bin/nc.openbsd",
+                "nc -l",
+                "/usr/bin/dash",
+                "sh",
+                "other",
+            ),
+            (
+                "/usr/bin/nc.openbsd",
+                "ncat -l",
+                "/usr/bin/dash",
+                "sh",
+                "root",
+            ),
+            (
+                "/usr/bin/nc.openbsd",
+                "nc -l",
+                "/opt/other",
+                "other",
+                "root",
+            ),
+            ("/usr/bin/nc.openbsd", "nc", "/usr/bin/dash", "sh", "root"),
+            ("/usr/bin/busybox", "nc -l", "/usr/bin/dash", "sh", "root"),
+            ("/usr/bin/nc.openbsd", "nc -l", "/bin/busybox", "sh", "root"),
+            ("/usr/lib/cargo/bin/coreutils/cat", "cat -l", "", "", "root"),
+        ] {
+            let event =
+                linux_event(Some(image), command, parent, parent_command).text("user", &[user]);
+            // selection_b deliberately matches: `1 of` must still retain
+            // its independent OR semantics, while `all of` requires both.
+            let expected = condition == "1 of selection*" && command.contains(" -l");
+            assert_eq!(
+                !matched_ids(&compiled, &event, &[]).is_empty(),
+                expected,
+                "{condition}: {image} {command} {parent} {user}"
+            );
+        }
+    }
+}
+
+#[test]
+fn linux_image_alternatives_preserve_all_expand_and_shared_negation() {
+    for (fields, condition, image, command, expected) in [
+        (
+            "{Image|all: [/bin/rm, /usr/bin/rm]}",
+            "selection",
+            "/usr/bin/gnurm",
+            "gnurm",
+            true,
+        ),
+        (
+            "{Image|all: [/bin/rm, /usr/bin/rm]}",
+            "selection",
+            "/opt/other",
+            "rm",
+            false,
+        ),
+        (
+            "{Image|expand: '/bin/n\\%'}",
+            "selection",
+            "/usr/lib/cargo/bin/coreutils/n%",
+            "other",
+            true,
+        ),
+        (
+            "{Image|endswith: /nc}",
+            "not not selection",
+            "/usr/bin/nc.openbsd",
+            "nc",
+            true,
+        ),
+        (
+            "{Image|endswith: /nc}",
+            "selection or (other and not selection)",
+            "/usr/bin/nc.openbsd",
+            "nc",
+            false,
+        ),
+        (
+            "{Image|endswith: /nc}",
+            "selection or (other and not selection)",
+            "/usr/bin/nc",
+            "nc",
+            true,
+        ),
+    ] {
+        let source = source_rule(
+            "semantics",
+            "{product: linux, category: process_creation}",
+            &format!("  selection: {fields}\n  other: {{User: root}}\n  condition: {condition}\n"),
+        );
+        let c = convert_one(&source);
+        assert_accepted(&c, 1);
+        let compiled = compile(c.rules).unwrap();
+        let event = linux_event(Some(image), command, "", "").text("user", &["other"]);
+        assert_eq!(
+            !matched_ids(&compiled, &event, &[]).is_empty(),
+            expected,
+            "{fields} {condition} {image}"
+        );
+    }
+}
+
+#[test]
+fn linux_image_map_limit_rejects_only_the_oversized_rule() {
+    let fields = ["Image", "ParentImage"]
+        .into_iter()
+        .flat_map(|field| {
+            [
+                "",
+                "|endswith",
+                "|cased",
+                "|expand",
+                "|endswith|cased",
+                "|cased|endswith",
+            ]
+            .map(|modifiers| format!("{field}{modifiers}: /bin/nc"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let oversized = simple(
+        "oversized",
+        "{product: linux, category: process_creation}",
+        &format!("{{{fields}}}"),
+        "selection",
+    );
+    let ordinary = simple(
+        "ordinary",
+        "{product: linux, category: process_creation}",
+        "{Image: /bin/nc}",
+        "selection",
+    );
+    let c = convert_sigma_hq(
+        &release(&[
+            ("rules/oversized.yml", &oversized),
+            ("rules/ordinary.yml", &ordinary),
+        ]),
+        None,
+        &Blocklist::default(),
+    )
+    .unwrap();
+    assert_accepted(&c, 1);
+    assert_eq!(c.rules.first().unwrap().source_rule_id(), "ordinary");
+    assert_eq!(
+        c.summary.dropped.get(reason::FORMAT_ERROR).unwrap().len(),
+        1
+    );
+}
+
+#[test]
 fn linux_real_file_exclusions_do_not_trust_invoked_names() {
     for negative in ["Image|endswith: /rm", "Image|endswith|neq: /rm"] {
         let condition = if negative.contains("neq") {
