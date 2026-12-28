@@ -492,6 +492,28 @@ def snort_reduction(current, previous, error=None):
         return {**result, "comparison_unavailable": True, "reason": "Snort Community conversion baseline unreadable"}
 
 
+SUMMARY_LIMIT = 1024 * 1024
+
+
+def summary_json(value, budget):
+    """Bound every list by UTF-8 bytes, keeping complete entries and counts."""
+    def project(value):
+        if isinstance(value, dict):
+            return {k: project(v) for k, v in value.items()}
+        if isinstance(value, list):
+            items, size = [], 0
+            for entry in value:
+                entry = project(entry)
+                length = len(json.dumps(entry, ensure_ascii=False, indent=2).encode("utf-8"))
+                if size + length > budget:
+                    break
+                items.append(entry)
+                size += length
+            return {"count": len(value), "items": items, "omitted_count": len(value) - len(items)}
+        return value
+    return json.dumps(project(value), ensure_ascii=False, indent=2).replace("`", "\\u0060")
+
+
 def finish(output, previous=None, baseline_error=None, snort_previous=None, snort_baseline_error=None):
     reports = load(output / "conversion.json")
     for report in reports:
@@ -512,41 +534,62 @@ def finish(output, previous=None, baseline_error=None, snort_previous=None, snor
     save(output / "snort-reduction.json", reduction)
     yara_scan = load(output / "yara-scan.json") if (output / "yara-scan.json").exists() else {"error":"benign scan result missing"} if any(r["source"] == "yara_forge" for r in reports) else {}
     failed = bool(yara_scan.get("error")) or bool(snort_report.get("errors")) or reduction["failed"] or any(r["error"] or r.get("indicator_error") for r in reports) or bool(differential.get("errors"))
-    lines = ["## 원천 매일 변환과 Suricata/Snort 차분 시험", "", "| 원천 | 입력 | 모델별 받아들임 | 이유별 버림 | 상태 |", "| --- | ---: | --- | --- | --- |"]
-    for report in reports:
-        summary = report["summary"] or {"accepted": {}, "dropped": {}}
-        accepted = ", ".join(f"{k}: {v}" for k, v in summary["accepted"].items())
-        dropped = ", ".join(f"{k}: {len(v)}" for k, v in summary["dropped"].items())
-        lines.append(f'| {report["source"]} | {report["input_count"]} | {accepted} | {dropped} | {report["error"] or "성공"} |')
-        if report["source"] == "yara_forge":
-            # Keep the summary small enough for GitHub; complete accepted/drop
-            # ID lists remain in the artifact and history deltas below.
-            visible = {k: v for k, v in report.items() if k != "accepted_ids"}
-            if report["summary"]:
-                visible["summary"] = {**report["summary"], "dropped": {k: len(v) for k, v in report["summary"]["dropped"].items()}}
-            lines += ["", "```json", json.dumps({"conversion":visible,"scan":yara.scan_summary(yara_scan)}, ensure_ascii=False, indent=2).replace("`", "\\u0060"), "```", ""]
-        if report["source"] == "agentic_attack_detections":
-            provenance = {"원천 판": summary.get("source_version"), "커밋": report.get("source_commit"), "rulec 판": summary.get("rulec_version"), "기준 UTC 날짜": report.get("evaluation_date"), "지표에 없는 주소 규칙": summary.get("address_rules_not_in_indicators", 0), "지표 요약": report.get("indicator_summary"), "지표 오류": report.get("indicator_error")}
-            lines += ["", "```json", json.dumps(provenance, ensure_ascii=False, indent=2), "```", ""]
-    for report in reports:
-        if report.get("endpoint_summary") is not None:
-            lines += ["", f'### {report["source"]} 단말 요약', "", "```json", json.dumps(report["endpoint_summary"], ensure_ascii=False, indent=2), "```", ""]
-    # Include actual deltas and explicit per-source comparison failures in the visible report.
-    lines += ["", "```json", json.dumps(changes, ensure_ascii=False, indent=2), "```", ""]
-    lines += ["", changes.get("message", changes.get("error", "직전 성공한 예약 실행과 비교했습니다.")), "", f'Suricata: {differential.get("suricata_version", "미실행")}', f'차분 상태: {differential["status"]} {differential.get("reason") or ""}', "", "분류: " + json.dumps(differential.get("counts", {}), ensure_ascii=False), ""]
-    for scope, rules in differential.get("coverage", {}).items():
-        rejected = differential.get("no_comparable_rules", {}).get(scope)
-        if rejected:
-            lines.append(f'- {scope}: 견줄 규칙 없음; ' + ", ".join(f'{r["sid"]} ({r["reason"]})' for r in rejected))
-        else:
-            lines.append(f'- {scope}: ' + (", ".join(f'{r["sid"]} ({", ".join(r["classification"])})' for r in rules) or "견준 규칙 없음"))
-    for excluded in differential.get("excluded_pcaps", []):
-        lines.append(f'- 제외한 pcap {excluded["pcap"]}: {excluded["reason"]}')
-    for error in differential.get("errors", []):
-        lines.append("- 실패: " + error)
-    lines += ["", "### Snort Community", "", "```json", json.dumps({"reduction": reduction, **{k: v for k, v in snort_report.items() if k != "rules"}}, ensure_ascii=False, indent=2), "```", ""]
+    def render(list_budget):
+        lines = ["## 원천 매일 변환과 Suricata/Snort 차분 시험", "", "| 원천 | 입력 | 모델별 받아들임 | 이유별 버림 | 상태 |", "| --- | ---: | --- | --- | --- |"]
+        for report in reports:
+            summary = report["summary"] or {"accepted": {}, "dropped": {}}
+            accepted = ", ".join(f"{k}: {v}" for k, v in summary["accepted"].items())
+            dropped = ", ".join(f"{k}: {len(v)}" for k, v in summary["dropped"].items())
+            lines.append(f'| {report["source"]} | {report["input_count"]} | {accepted} | {dropped} | {report["error"] or "성공"} |')
+            if report["source"] == "yara_forge":
+                # Keep the summary small enough for GitHub; complete accepted/drop
+                # ID lists remain in the artifact and history deltas below.
+                visible = {k: v for k, v in report.items() if k != "accepted_ids"}
+                if report["summary"]:
+                    visible["summary"] = {**report["summary"], "dropped": {k: len(v) for k, v in report["summary"]["dropped"].items()}}
+                lines += ["", "```json", summary_json({"conversion":visible,"scan":yara.scan_summary(yara_scan)}, budget=list_budget).replace("`", "\\u0060"), "```", ""]
+            if report["source"] == "agentic_attack_detections":
+                provenance = {"원천 판": summary.get("source_version"), "커밋": report.get("source_commit"), "rulec 판": summary.get("rulec_version"), "기준 UTC 날짜": report.get("evaluation_date"), "지표에 없는 주소 규칙": summary.get("address_rules_not_in_indicators", 0), "지표 요약": report.get("indicator_summary"), "지표 오류": report.get("indicator_error")}
+                lines += ["", "```json", summary_json(provenance, budget=list_budget), "```", ""]
+        for report in reports:
+            if report.get("endpoint_summary") is not None:
+                lines += ["", f'### {report["source"]} 단말 요약', "", "```json", summary_json(report["endpoint_summary"], budget=list_budget), "```", ""]
+        # Include actual deltas and explicit per-source comparison failures in the visible report.
+        lines += ["", "```json", summary_json(changes, budget=list_budget), "```", ""]
+        lines += ["", changes.get("message", changes.get("error", "직전 성공한 예약 실행과 비교했습니다.")), "", f'Suricata: {differential.get("suricata_version", "미실행")}', f'차분 상태: {differential["status"]} {differential.get("reason") or ""}', "", "분류: " + summary_json(differential.get("counts", {}), budget=list_budget), ""]
+        for scope, rules in differential.get("coverage", {}).items():
+            rejected = differential.get("no_comparable_rules", {}).get(scope)
+            if rejected:
+                lines.append(f'- {scope}: 견줄 규칙 없음; ' + ", ".join(f'{r["sid"]} ({r["reason"]})' for r in rejected))
+            else:
+                lines.append(f'- {scope}: ' + (", ".join(f'{r["sid"]} ({", ".join(r["classification"])})' for r in rules) or "견준 규칙 없음"))
+        for excluded in differential.get("excluded_pcaps", []):
+            lines.append(f'- 제외한 pcap {excluded["pcap"]}: {excluded["reason"]}')
+        for error in differential.get("errors", []):
+            lines.append("- 실패: " + error)
+        lines += ["", "### Snort Community", "", "```json", summary_json({"reduction": reduction, **{k: v for k, v in snort_report.items() if k != "rules"}}, budget=list_budget), "```", ""]
+        summary = "\n".join(lines) + "\n"
+        return summary
     save(output / "status.json", {"failed": failed})
-    summary = "\n".join(lines) + "\n"
+    list_budget = 16384
+    summary = render(list_budget)
+    while len(summary.encode("utf-8")) > SUMMARY_LIMIT:
+        list_budget //= 2
+        summary = render(list_budget)
+        if list_budget == 0:
+            break
+    # Unexpected scalar metadata must not displace totals at the platform limit.
+    if len(summary.encode("utf-8")) > SUMMARY_LIMIT:
+        def totals(value):
+            if isinstance(value, dict):
+                return {k: totals(v) for k, v in value.items() if not isinstance(v, str)}
+            if isinstance(value, list):
+                return {"count": len(value), "omitted_count": len(value)}
+            return value
+        counts = {"sources": {r["source"]: totals(r) for r in reports}, "changes": totals(changes), "scan": totals(yara_scan), "differential": totals(differential), "snort": totals(snort_report), "reduction": totals(reduction)}
+        summary = "## 수 요약 (전체 목록은 daily-results 산출물)\n\n```json\n" + json.dumps(counts, ensure_ascii=False, indent=2) + "\n```\n"
+        if len(summary.encode("utf-8")) > SUMMARY_LIMIT:
+            raise ValueError("summary counts exceed platform byte limit")
     (output / "summary.md").write_text(summary)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as target:

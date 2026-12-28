@@ -68,7 +68,7 @@ def extract(archive, work):
         if not resolved.isfile():
             raise LinkFailure(path)
         with archive.extractfile(resolved) as source, target.open('wb') as dest:
-            dest.write(source.read(128 * 1024))
+            dest.write(source.read(128 * 1024 * 4 + 8 if kind == 'powershell' else 128 * 1024))
         files.append({'local': local, 'path': path, 'kind': kind})
     return files
 

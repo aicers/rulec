@@ -44,6 +44,43 @@ class YaraTests(unittest.TestCase):
             self.assertEqual(len((Path(directory) / files[0]['local']).read_bytes()), 128 * 1024)
             self.assertTrue(all(f['local'].startswith('corpus/') for f in files))
 
+    def test_extract_retains_enough_encoded_powershell(self):
+        text = 'a' * (128 * 1024 // 2 + 10) + 'SYNTHETIC_ONLY_104'
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w') as archive:
+            for encoding in ('utf-16', 'utf-32'):
+                data = text.encode(encoding)
+                entry = tarfile.TarInfo(encoding + '.ps1')
+                entry.size = len(data)
+                archive.addfile(entry, io.BytesIO(data))
+        buffer.seek(0)
+        with tempfile.TemporaryDirectory() as directory, tarfile.open(fileobj=buffer) as archive:
+            for entry in yara.extract(archive, Path(directory)):
+                encoding = entry['path'][:-4]
+                self.assertEqual((Path(directory) / entry['local']).read_bytes().decode(encoding), text)
+
+    def test_finish_bounds_all_finding_and_delta_lists_by_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            author = '@synthetic ' + '한' * 337
+            entries = [{'id': str(i), 'author': author, 'logic_hash': str(i), 'repository': 'synthetic/' + str(i), 'license_hash': str(i), 'license_kind': 'unknown', 'license_url': 'L'} for i in range(3024)]
+            source = {'source': 'yara_forge', 'error': None, 'input_count': 3024, 'private_count': 0, 'summary': {'source_version': {'version': 'synthetic'}, 'accepted': {'YaraSignature': 3024}, 'dropped': {}}, 'accepted_ids': [e['id'] for e in entries], 'licenses': {'unknown': 3024}, 'unknown_licenses': entries, 'unknown_license_rules': entries, 'match_cap': entries, 'conversion_time': 1, 'compile_time': 2}
+            # Additional simultaneous lists force the whole-summary budget to shrink.
+            source['synthetic_lists'] = {str(i): entries[:20] for i in range(100)}
+            scanned = {'error': None, 'counts': {'dll': 1, 'powershell': 1}, 'matches': [{**e, 'paths': ['synthetic.dll'], 'count': 1} for e in entries]}
+            run.save(output / 'conversion.json', [source])
+            run.save(output / 'yara-scan.json', scanned)
+            run.save(output / 'differential.json', {'status': 'completed', 'errors': []})
+            previous = [{**source, 'accepted_ids': [], 'licenses': {'unknown': 0}}]
+            self.assertFalse(run.finish(output, previous=previous))
+            summary = (output / 'summary.md').read_text()
+            self.assertLessEqual(len(summary.encode()), run.SUMMARY_LIMIT)
+            self.assertIn('3024', summary)
+            self.assertIn('omitted_count', summary)
+            self.assertIn(author, summary)
+            self.assertEqual(run.load(output / 'conversion.json')[0], source)
+            self.assertEqual(run.load(output / 'yara-scan.json'), scanned)
+
     def fixture(self, output, logic='a', author=None):
         rule = {'id': 'synthetic', 'logic_hash': logic, 'author': author or '@synthetic'}
         run.save(output / 'yara_forge.json', {'summary': {'source_version': {'version': '1'}}, 'match_cap': [rule], 'unknown_licenses': [{'repository': 'synthetic', 'license_hash': 'b', 'license_kind': 'unknown', 'license_url': 'L'}]})

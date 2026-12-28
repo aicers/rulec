@@ -706,13 +706,17 @@ repository comment's `LICENSE` text is classified as DRL 1.1, BSD, Apache
 2.0, GPL-3.0, MIT or `unknown`. Classification recognizes short license
 identifiers, known headings and standard grant/redistribution wording in the
 primary heading or opening grant. Later third-party notices do not determine
-the primary license.
+the primary license. Duplicate rule IDs retain the first declaration's
+repository and license context, matching conversion.
 Missing text is unknown. Counts and baseline
 changes are reported; unknown licenses do not discard rules. Repository
 and license-text hash identify unknown-license candidates. Conditions that
 compare string match counts with constants at least the scanner's shared
 1,000-match limit are reported, including reversed comparisons, integer and
-floating-point literals, hexadecimal and KB constants and loops over strings.
+floating-point arithmetic, bitwise operations, unary minus, parentheses,
+hexadecimal and KB constants and loops over strings. Expressions depending
+on file contents, loop variables or external values are not constants.
+Overflow and division by zero do not produce findings.
 File-size comparisons do not count.
 These findings also do not discard rules or fail the run.
 
@@ -722,8 +726,11 @@ Docker pulls that exact digest, creates a disposable container and exports
 its filesystem without starting it. Every DLL and PowerShell
 `.ps1`, `.psm1`, `.psd1` file, including links resolved inside the archive,
 is scanned with the day's complete bundle.
-Only the first 128 KiB is scanned; PowerShell BOM encodings are converted
-to UTF-8 without the BOM. Each scan has a five-second deadline. The report
+DLLs use their first 128 KiB. PowerShell BOM encodings are first converted
+to UTF-8 without the BOM, then limited to the last complete character
+within 128 KiB. Enough encoded input is retained to fill that decoded
+prefix; malformed input encountered during decoding fails the file.
+Each scan has a five-second deadline. The report
 records the image digest, counts for both file kinds, and matching IDs,
 complete authors, logic hashes, paths and counts.
 
@@ -743,6 +750,9 @@ unresolvable links fail extraction and report their image path. Source failure
 skips only its benign check, with a reason.
 ET, Snort and other source failures preserve YARA candidates and results.
 
+Known limitations: there is no deadline for the complete corpus scan, and
+symbolic links in intermediate path directories are not resolved.
+
 YARA issues use `<!-- rulec-yara:KIND:SHA256 -->`, with kinds `benign`,
 `cap`, `license`. The first two hash the rule ID and metadata `logic_hash`,
 falling back to rule-text SHA-256 only when absent. Repository commit/date
@@ -755,7 +765,11 @@ JSON code fences to prevent mentions, with backticks escaped. Issue titles
 distinguish rules by marker digest (benign), ID (cap), or repository (license).
 Issues and summaries show total path counts and at most ten paths within a
 4,096-character JSON path budget per finding; full lists remain in the
-report artifacts. Authors are always complete. A publication failure is
+report artifacts. The entire run summary is bounded to 1,048,576 UTF-8
+bytes: all finding and delta lists show counts, complete sampled entries
+within byte budgets, and omitted counts. Numeric totals remain visible;
+full lists stay in artifacts. Authors in sampled entries are always
+complete. A publication failure is
 recorded by marker in `issues.json`; remaining planned candidates are tried
 before the issue job fails.
 

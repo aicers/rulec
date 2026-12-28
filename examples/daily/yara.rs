@@ -21,6 +21,88 @@ use super::{Result, digest, read, write};
 include!("../../src/yara_limits.rs");
 const PREFIX: u64 = 128 * 1024;
 
+// Evaluate only closed numeric expressions. Invalid arithmetic is not a finding.
+#[derive(Clone, Copy)]
+enum Number {
+    Integer(i64),
+    Float(f64),
+}
+
+impl Number {
+    fn float(self) -> f64 {
+        match self {
+            // YARA promotes mixed arithmetic to f64, including its rounding.
+            Self::Integer(n) => n as f64,
+            Self::Float(n) => n,
+        }
+    }
+}
+
+fn constant_value(expr: &Expr<'_>) -> Option<Number> {
+    use Number::{Float, Integer};
+    match expr {
+        Expr::LiteralInteger(n) if !n.is_unsigned => Some(Integer(n.value)),
+        Expr::LiteralFloat(n) if n.value.is_finite() => Some(Float(n.value)),
+        Expr::Minus(n) => match constant_value(&n.operand)? {
+            Integer(n) => n.checked_neg().map(Integer),
+            Float(n) => Some(Float(-n)),
+        },
+        Expr::BitwiseNot(n) => match constant_value(&n.operand)? {
+            Integer(n) => Some(Integer(!n)),
+            Float(_) => None,
+        },
+        Expr::Add(n) | Expr::Sub(n) | Expr::Mul(n) | Expr::Div(n) | Expr::Mod(n) => {
+            let mut operands = n.operands.iter();
+            let first = constant_value(operands.next()?)?;
+            operands.try_fold(first, |lhs, rhs| {
+                let rhs = constant_value(rhs)?;
+                if let (Integer(a), Integer(b)) = (lhs, rhs) {
+                    return match expr {
+                        Expr::Add(_) => a.checked_add(b),
+                        Expr::Sub(_) => a.checked_sub(b),
+                        Expr::Mul(_) => a.checked_mul(b),
+                        Expr::Div(_) => a.checked_div(b),
+                        Expr::Mod(_) => a.checked_rem(b),
+                        _ => None,
+                    }
+                    .map(Integer);
+                }
+                let (a, b) = (lhs.float(), rhs.float());
+                let result = match expr {
+                    Expr::Add(_) => a + b,
+                    Expr::Sub(_) => a - b,
+                    Expr::Mul(_) => a * b,
+                    Expr::Div(_) if b != 0.0 => a / b,
+                    _ => return None,
+                };
+                result.is_finite().then_some(Float(result))
+            })
+        }
+        Expr::Shl(n)
+        | Expr::Shr(n)
+        | Expr::BitwiseAnd(n)
+        | Expr::BitwiseOr(n)
+        | Expr::BitwiseXor(n) => {
+            let (Integer(a), Integer(b)) = (constant_value(&n.lhs)?, constant_value(&n.rhs)?)
+            else {
+                return None;
+            };
+            match expr {
+                // Check lost high bits too; checked_shl only checks the shift amount.
+                Expr::Shl(_) => a
+                    .checked_mul(1_i64.checked_shl(u32::try_from(b).ok()?)?.checked_abs()?)
+                    .map(Integer),
+                Expr::Shr(_) => a.checked_shr(u32::try_from(b).ok()?).map(Integer),
+                Expr::BitwiseAnd(_) => Some(Integer(a & b)),
+                Expr::BitwiseOr(_) => Some(Integer(a | b)),
+                Expr::BitwiseXor(_) => Some(Integer(a ^ b)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn cap(text: &str) -> bool {
     let ast = AST::from(text);
     ast.rules().any(|rule| {
@@ -41,17 +123,19 @@ fn cap(text: &str) -> bool {
                 if !matches!(count, Expr::PatternCount(_)) {
                     return false;
                 }
-                match constant {
-                    Expr::LiteralInteger(n) => {
-                        n.is_unsigned
-                            || n.value >= i64::try_from(MAX_MATCHES).expect("match limit fits i64")
-                    }
-                    Expr::LiteralFloat(n) => {
-                        n.value
-                            >= f64::from(u32::try_from(MAX_MATCHES).expect("match limit fits u32"))
-                    }
-                    _ => false,
+                // Unsigned literals exceed any scanner count; preserve their
+                // classification without evaluating overflowing signed arithmetic.
+                if matches!(constant, Expr::LiteralInteger(n) if n.is_unsigned) {
+                    return true;
                 }
+                constant_value(constant).is_some_and(|n| match n {
+                    Number::Integer(n) => {
+                        n >= i64::try_from(MAX_MATCHES).expect("match limit fits i64")
+                    }
+                    Number::Float(n) => {
+                        n >= f64::from(u32::try_from(MAX_MATCHES).expect("match limit fits u32"))
+                    }
+                })
             };
             pair(&comparison.lhs, &comparison.rhs) || pair(&comparison.rhs, &comparison.lhs)
         })
@@ -177,7 +261,9 @@ fn inspect(text: &str) -> (usize, BTreeMap<String, Value>, BTreeSet<String>) {
             count += 1;
             next = true;
         } else if next && kind == SyntaxKind::IDENT {
-            rules.insert(token.to_owned(), context.clone());
+            rules
+                .entry(token.to_owned())
+                .or_insert_with(|| context.clone());
             next = false;
         }
     }
@@ -315,6 +401,68 @@ pub(super) fn convert(
     report
 }
 
+// Read enough source bytes for a full UTF-8 prefix even for UTF-32 ASCII.
+// Decode strictly and stop at the last complete character within the budget.
+fn powershell_prefix(bytes: &[u8]) -> Result<Vec<u8>> {
+    let limit = usize::try_from(PREFIX)?;
+    let mut output = String::new();
+    let mut append = |c: char| {
+        if output.len() + c.len_utf8() > limit {
+            return false;
+        }
+        output.push(c);
+        output.len() < limit
+    };
+    if bytes.starts_with(&[0xff, 0xfe, 0, 0]) || bytes.starts_with(&[0, 0, 0xfe, 0xff]) {
+        let little = bytes.starts_with(&[0xff, 0xfe, 0, 0]);
+        let (chunks, remainder) = bytes.get(4..).ok_or("missing BOM")?.as_chunks::<4>();
+        for word in chunks {
+            let n = if little {
+                u32::from_le_bytes(*word)
+            } else {
+                u32::from_be_bytes(*word)
+            };
+            if !append(char::from_u32(n).ok_or("invalid UTF-32")?) {
+                return Ok(output.into_bytes());
+            }
+        }
+        if !remainder.is_empty() {
+            return Err("truncated UTF-32".into());
+        }
+    } else if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        let little = bytes.starts_with(&[0xff, 0xfe]);
+        let (chunks, remainder) = bytes.get(2..).ok_or("missing BOM")?.as_chunks::<2>();
+        let words = chunks.iter().map(|b| {
+            if little {
+                u16::from_le_bytes(*b)
+            } else {
+                u16::from_be_bytes(*b)
+            }
+        });
+        for c in char::decode_utf16(words) {
+            if !append(c?) {
+                return Ok(output.into_bytes());
+            }
+        }
+        if !remainder.is_empty() {
+            return Err("truncated UTF-16".into());
+        }
+    } else {
+        let raw = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+        let text = match std::str::from_utf8(raw) {
+            Ok(s) => s,
+            Err(e) if e.valid_up_to() >= limit => std::str::from_utf8(&raw[..e.valid_up_to()])?,
+            Err(e) => return Err(e.into()),
+        };
+        for c in text.chars() {
+            if !append(c) {
+                break;
+            }
+        }
+    }
+    Ok(output.into_bytes())
+}
+
 pub(super) fn scan(input: &Path, output: &Path) -> Result<()> {
     let mut result =
         json!({"error":null,"counts":{"dll":0,"powershell":0},"matches":[],"failed_paths":[]});
@@ -329,72 +477,14 @@ pub(super) fn scan(input: &Path, output: &Path) -> Result<()> {
                 let kind = file["kind"].as_str().ok_or("missing kind")?;
                 let mut bytes = Vec::new();
                 fs::File::open(input.join(file["local"].as_str().ok_or("missing path")?))?
-                    .take(PREFIX)
+                    .take(if kind == "powershell" {
+                        PREFIX * 4 + 8
+                    } else {
+                        PREFIX
+                    })
                     .read_to_end(&mut bytes)?;
                 if kind == "powershell" {
-                    // Decode before truncating UTF-8; no replacement of invalid input.
-                    let decoded = if bytes.starts_with(&[0xff, 0xfe, 0, 0])
-                        || bytes.starts_with(&[0, 0, 0xfe, 0xff])
-                    {
-                        let little = bytes.starts_with(&[0xff, 0xfe, 0, 0]);
-                        let raw = bytes.get(4..).ok_or("missing UTF-32 BOM")?;
-                        let (chunks, remainder) = raw.as_chunks::<4>();
-                        if !remainder.is_empty() {
-                            return Err("truncated UTF-32".into());
-                        }
-                        chunks
-                            .iter()
-                            .map(|word| {
-                                char::from_u32(if little {
-                                    u32::from_le_bytes(*word)
-                                } else {
-                                    u32::from_be_bytes(*word)
-                                })
-                            })
-                            .collect::<Option<String>>()
-                            .ok_or("invalid UTF-32")?
-                    } else if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
-                        if bytes.len() % 2 != 0 {
-                            return Err("truncated UTF-16".into());
-                        }
-                        let little = bytes.starts_with(&[0xff, 0xfe]);
-                        let words = bytes
-                            .get(2..)
-                            .ok_or("missing BOM")?
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|b| {
-                                if little {
-                                    u16::from_le_bytes([b[0], b[1]])
-                                } else {
-                                    u16::from_be_bytes([b[0], b[1]])
-                                }
-                            })
-                            .collect::<Vec<_>>();
-                        let words = if words.last().is_some_and(|w| (0xd800..=0xdbff).contains(w))
-                            && bytes.len() == usize::try_from(PREFIX)?
-                        {
-                            &words[..words.len() - 1]
-                        } else {
-                            &words
-                        };
-                        String::from_utf16(words)?
-                    } else {
-                        let raw = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-                        match std::str::from_utf8(raw) {
-                            Ok(s) => s.to_owned(),
-                            Err(e)
-                                if e.error_len().is_none()
-                                    && bytes.len() == usize::try_from(PREFIX)? =>
-                            {
-                                std::str::from_utf8(&raw[..e.valid_up_to()])?.to_owned()
-                            }
-                            Err(e) => return Err(e.into()),
-                        }
-                    };
-                    bytes = decoded.into_bytes();
-                    bytes.truncate(usize::try_from(PREFIX)?);
+                    bytes = powershell_prefix(&bytes)?;
                 }
                 for found in scanner.scan(&bytes, Duration::from_secs(5))? {
                     let entry = matches.entry(found.rule.id.clone()).or_insert_with(|| {
@@ -450,6 +540,30 @@ mod tests {
         );
         for (condition, expected) in [
             ("#a > 999", false),
+            ("#a > 0xffffffffffffffff", true),
+            ("#a > 500+500", true),
+            ("#a > 2*600", true),
+            ("2*600 < #a", true),
+            ("#a > 0x200*2", true),
+            ("#a > 1KB+1", true),
+            ("#a > 1<<10", true),
+            ("#a > 1000|1", true),
+            ("#a > -(-1000)", true),
+            ("#a > 3000\\3", true),
+            ("#a > 1000.5*2.0", true),
+            ("#a > (2001 & 2047)", true),
+            ("#a > (3000 >> 1)", true),
+            ("#a > (1001 ^ 1)", true),
+            ("#a > ~(-1001)", true),
+            ("#a > (3000 % 2000)", true),
+            ("#a > 1100-200", false),
+            ("#a > filesize+1000", false),
+            ("#a > external+1000", false),
+            ("for any i in (1..10): (#a > i+1000)", false),
+            ("#a > 9223372036854775807+1", false),
+            ("#a > 1<<64", false),
+            ("#a > 1000\\0", false),
+            ("#a > 1000.0\\0.0", false),
             ("#a > 999.9", false),
             ("#a > 1000.0", true),
             ("1000.5 <= #a", true),
@@ -522,6 +636,126 @@ mod tests {
             scan(root.path(), root.path()).unwrap();
             let result: Value = read(&root.path().join("yara-scan.json")).unwrap();
             assert!(result["error"].is_string());
+        }
+    }
+
+    #[test]
+    fn powershell_decodes_before_limiting_at_character_boundary() {
+        let limit = usize::try_from(PREFIX).unwrap();
+        for character in ['é', '한', '😀'] {
+            for padding in 0..4 {
+                let text = format!(
+                    "{}{}",
+                    "a".repeat(padding),
+                    character.to_string().repeat(limit)
+                );
+                let expected: String = text
+                    .chars()
+                    .scan(0, |n, c| {
+                        *n += c.len_utf8();
+                        (*n <= limit).then_some(c)
+                    })
+                    .collect();
+                let mut variants = vec![text.as_bytes().to_vec()];
+                for little in [true, false] {
+                    let mut encoded = if little {
+                        vec![0xff, 0xfe]
+                    } else {
+                        vec![0xfe, 0xff]
+                    };
+                    for word in text.encode_utf16() {
+                        encoded.extend_from_slice(&if little {
+                            word.to_le_bytes()
+                        } else {
+                            word.to_be_bytes()
+                        });
+                    }
+                    variants.push(encoded);
+                }
+                for bytes in variants {
+                    let prefix = powershell_prefix(&bytes).unwrap();
+                    assert_eq!(std::str::from_utf8(&prefix).unwrap(), expected);
+                }
+            }
+        }
+        for little in [true, false] {
+            let text = format!("{}SYNTHETIC_ONLY_104", "a".repeat(limit / 2 + 10));
+            let mut bytes = if little {
+                vec![0xff, 0xfe]
+            } else {
+                vec![0xfe, 0xff]
+            };
+            for word in text.encode_utf16() {
+                bytes.extend_from_slice(&if little {
+                    word.to_le_bytes()
+                } else {
+                    word.to_be_bytes()
+                });
+            }
+            assert!(
+                String::from_utf8(powershell_prefix(&bytes).unwrap())
+                    .unwrap()
+                    .contains("SYNTHETIC_ONLY_104")
+            );
+        }
+        for bytes in [
+            vec![0xff],
+            vec![0xff, 0xfe, 0x00],
+            vec![0xfe, 0xff, 0xd8, 0x00],
+        ] {
+            assert!(powershell_prefix(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn duplicate_ids_keep_first_license_and_candidates() {
+        use std::io::Write;
+        for first_unknown in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let declaration = |repo: &str, license: &str| {
+                format!(
+                    "/* Repository: {repo}\nLICENSE\n{license}\n*/\nrule duplicate {{ meta: author=\"Synthetic\" license_url=\"L\" logic_hash=\"stable\" strings: $a=\"synthetic duplicate test\" condition: $a }}\n"
+                )
+            };
+            let known = declaration("synthetic/known", "MIT");
+            let unknown = declaration("synthetic/unknown", "synthetic custom permission");
+            let text = format!(
+                "/* Name: core\nCreation Date: 2026-12-27 */\n{}{}",
+                if first_unknown { &unknown } else { &known },
+                if first_unknown { &known } else { &unknown }
+            );
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file(
+                "packages/core/yara-rules-core.yar",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+            fs::write(
+                root.path().join("rules.zip"),
+                zip.finish().unwrap().into_inner(),
+            )
+            .unwrap();
+            let report = convert(
+                root.path(),
+                Some("rules.zip"),
+                Some("2026-12-28T00:00:00Z".parse().unwrap()),
+                None,
+            );
+            assert!(report["error"].is_null(), "{report}");
+            assert_eq!(report["licenses"]["unknown"], usize::from(first_unknown));
+            assert_eq!(report["licenses"]["MIT"], usize::from(!first_unknown));
+            assert_eq!(
+                report["unknown_licenses"].as_array().unwrap().len(),
+                usize::from(first_unknown)
+            );
+            if first_unknown {
+                assert_eq!(
+                    report["unknown_licenses"][0]["repository"],
+                    "synthetic/unknown"
+                );
+                assert_eq!(report["unknown_license_rules"][0]["id"], "duplicate");
+            }
         }
     }
 
