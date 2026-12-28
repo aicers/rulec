@@ -110,6 +110,9 @@ fn headers_requiring_as_sent_spacing_are_rejected() {
         "Content-Length:  12",
         "Authorization:synthetic",
         "Host|3a|probe.invalid",
+        "Host:  ",
+        "Host:|09|",
+        "Host: |0d 0a|",
         "|0d 0a|X-Synthetic:value",
         "prefix|0d 0a|X-Synthetic:  value",
         "Host: value|0d 0a|X-Synthetic:|09|value",
@@ -152,6 +155,7 @@ fn header_fragments_and_value_colons_remain_accepted() {
         "Host:",
         "Host: ",
         "Host: value",
+        "Host: |c3 a9|",
         "Name:",
         "Name: ",
         "Name: value",
@@ -192,6 +196,19 @@ fn header_fragments_and_value_colons_remain_accepted() {
     }
     accepted(r#"http_header; pcre:"/Host:value/";"#);
     accepted(r#"http_header; content:"Host:"; content:"value",distance 0;"#);
+    accepted(r#"http_header; content:"Host: value"; http_uri; content:"Host:value";"#);
+}
+
+#[test]
+fn later_header_content_requires_as_sent_spacing() {
+    for negation in ["", "!"] {
+        dropped(
+            &format!(
+                r#"http_uri; content:"sentinel"; http_header; content:"Host: value"; content:{negation}"Accept:synthetic";"#
+            ),
+            rulec::reason::NEEDS_HEADER_AS_SENT,
+        );
+    }
 }
 
 #[test]
