@@ -4,6 +4,20 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1](https://github.com/aicers/rulec/compare/0.9.0...0.9.1) - 2026-12-28
+
+### Added
+
+- add YARA-Forge core conversion and scanning ([#108](https://github.com/aicers/rulec/pull/108))
+
+### Fixed
+
+- screen escaped punctuation in YARA regexes ([#113](https://github.com/aicers/rulec/pull/113))
+
+### Other
+
+- add daily Snort Community checks and Snort 3 differential tests ([#109](https://github.com/aicers/rulec/pull/109))
+
 ## [0.9.0](https://github.com/aicers/rulec/compare/0.8.0...0.9.0) - 2026-12-27
 
 ### Added
