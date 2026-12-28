@@ -499,7 +499,9 @@ def summary_json(value, budget):
     """Bound every list by UTF-8 bytes, keeping complete entries and counts."""
     def project(value):
         if isinstance(value, dict):
-            return {k: project(v) for k, v in value.items()}
+            # The fixed per-source records carry totals, so only their
+            # nested finding/ID lists may be sampled.
+            return {k: [project(entry) for entry in v] if k == "sources" and isinstance(v, list) else project(v) for k, v in value.items()}
         if isinstance(value, list):
             items, size = [], 0
             for entry in value:
@@ -582,7 +584,7 @@ def finish(output, previous=None, baseline_error=None, snort_previous=None, snor
     if len(summary.encode("utf-8")) > SUMMARY_LIMIT:
         def totals(value):
             if isinstance(value, dict):
-                return {k: totals(v) for k, v in value.items() if not isinstance(v, str)}
+                return {k: [totals(entry) for entry in v] if k == "sources" and isinstance(v, list) else totals(v) for k, v in value.items() if not isinstance(v, str)}
             if isinstance(value, list):
                 return {"count": len(value), "omitted_count": len(value)}
             return value

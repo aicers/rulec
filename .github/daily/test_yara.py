@@ -71,13 +71,17 @@ class YaraTests(unittest.TestCase):
             run.save(output / 'conversion.json', [source])
             run.save(output / 'yara-scan.json', scanned)
             run.save(output / 'differential.json', {'status': 'completed', 'errors': []})
-            previous = [{**source, 'accepted_ids': [], 'licenses': {'unknown': 0}}]
+            previous = [{**source, 'summary': {**source['summary'], 'accepted': {'YaraSignature': 0}}, 'accepted_ids': [], 'licenses': {'unknown': 0}}]
             self.assertFalse(run.finish(output, previous=previous))
             summary = (output / 'summary.md').read_text()
             self.assertLessEqual(len(summary.encode()), run.SUMMARY_LIMIT)
             self.assertIn('3024', summary)
             self.assertIn('omitted_count', summary)
             self.assertIn(author, summary)
+            blocks = [json.loads(block.split('\n```')[0]) for block in summary.split('```json\n')[1:]]
+            changes = next(block for block in blocks if 'sources' in block)
+            self.assertEqual(changes['sources'][0]['license_delta'], {'unknown': 3024})
+            self.assertEqual(changes['sources'][0]['accepted_delta'], {'YaraSignature': 3024})
             self.assertEqual(run.load(output / 'conversion.json')[0], source)
             self.assertEqual(run.load(output / 'yara-scan.json'), scanned)
 
