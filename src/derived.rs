@@ -214,9 +214,11 @@ pub fn split_ssh_banner(banner: &[u8]) -> Option<SshBanner<'_>> {
 /// `<interface UUID>:<operation number>`, in the order of `request`.
 ///
 /// An element of `request` is `<context id>:<operation number>`, and the id
-/// means something only within its connection, so it is replaced by the
-/// interface the record's `context` gives it: the first entry with that id
-/// whose `abstract_syntax` is known (not 0), accepted or not. An element of
+/// means something only within its TCP connection or, inside SMB, within one
+/// open pipe. Records are emitted separately for each open pipe, and a pipe
+/// can have several records. The id is replaced by the interface the record's
+/// `context` gives it: the first entry with that id whose `abstract_syntax`
+/// is known (not 0), accepted or not. An element of
 /// another form, or with an id no such entry has, is left out.
 pub(crate) fn dce_rpc_operations(record: &DceRpc) -> Vec<String> {
     let mut interfaces = HashMap::new();

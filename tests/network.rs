@@ -114,6 +114,12 @@ fn columns_not_exposed(kind: RawEventKind) -> &'static [&'static str] {
             "continued",
             "previous_session_id",
             "server_guid",
+            "min_write_offset",
+            "set_file_size",
+            "rename_replaces",
+            "create_options",
+            "file_attributes",
+            "server_flags",
             "origin",
         ],
         RawEventKind::Ldap => &[
@@ -140,6 +146,10 @@ fn columns_not_exposed(kind: RawEventKind) -> &'static [&'static str] {
             "request",
             "omitted_contexts",
             "omitted_requests",
+            "pipe",
+            "session_id",
+            "fid",
+            "server_guid",
             "origin",
         ],
         RawEventKind::Ftp => &[
@@ -921,8 +931,47 @@ fn check_operations(record: &DceRpc, expected: &[(&str, u16)]) {
 }
 
 #[test]
+fn dce_rpc_pipe_text_is_not_in_any_rule_field() {
+    let record = dce_rpc();
+    assert!(!record.pipe.is_empty());
+    let mut unnamed = record.clone();
+    unnamed.pipe.clear();
+    for name in catalog_fields(record.kind()).unwrap() {
+        assert_eq!(record.field(name), unnamed.field(name), "{name}");
+        for value in record.field(name) {
+            let bytes = value.as_bytes();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains(&record.pipe), "{name}");
+        }
+    }
+}
+
+#[test]
+fn dce_rpc_operations_are_the_same_in_tcp_and_named_pipes() {
+    let mut record = dce_rpc_with(
+        vec![context(4, EPMAPPER), context(5, SVCCTL)],
+        &["4:3", "5:12", "4:3"],
+    );
+    let expected = [(EPMAPPER_UUID, 3), (SVCCTL_UUID, 12), (EPMAPPER_UUID, 3)];
+    assert!(!record.pipe.is_empty());
+    assert_ne!(record.fid, [0; 16]);
+    check_operations(&record, &expected);
+
+    // An unseen open leaves the pipe name empty, while the file ID marks it.
+    record.pipe.clear();
+    record.session_id = 0;
+    record.server_guid = [0; 16];
+    check_operations(&record, &expected);
+    check_not_exposed(&record);
+
+    // The same contexts and requests directly over TCP give the same values.
+    record.fid = [0; 16];
+    check_operations(&record, &expected);
+}
+
+#[test]
 fn dce_rpc_operations_name_the_interface() {
-    // The same operation has the same value whatever id its connection uses.
+    // The same operation has the same value whatever context id is used.
     check_operations(
         &dce_rpc_with(vec![context(0, EPMAPPER)], &["0:3"]),
         &[(EPMAPPER_UUID, 3)],
@@ -931,7 +980,7 @@ fn dce_rpc_operations_name_the_interface() {
         &dce_rpc_with(vec![context(7, EPMAPPER)], &["7:3"]),
         &[(EPMAPPER_UUID, 3)],
     );
-    // Two interfaces in one connection, in request order, with repeats.
+    // Two interfaces in one record, in request order, with repeats.
     check_operations(
         &dce_rpc_with(
             vec![context(0, EPMAPPER), context(1, SVCCTL)],

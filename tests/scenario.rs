@@ -622,6 +622,53 @@ fn only_the_listed_fields_are_known() {
     );
 }
 
+#[test]
+fn new_smb_and_dce_rpc_columns_are_unknown_in_scenarios() {
+    for (category, fields) in [
+        (
+            "smb",
+            &[
+                "min_write_offset",
+                "set_file_size",
+                "rename_replaces",
+                "create_options",
+                "file_attributes",
+                "server_flags",
+            ][..],
+        ),
+        ("dce_rpc", &["pipe", "session_id", "fid", "server_guid"]),
+    ] {
+        let unknown_group = Parts::any(category)
+            .group_by("[no_such_field]")
+            .try_read()
+            .unwrap_err();
+        for name in fields {
+            assert_unknown_field(
+                &Parts::new(category, &format!("{name}|exists: true")),
+                name,
+                "detection.c1",
+            );
+            for method in ["value_count", "value_sum"] {
+                assert_unknown_field(
+                    &Parts::any(category).count(method, Some(name), "2"),
+                    name,
+                    "correlation.condition.field",
+                );
+            }
+            // Grouping accepts only the three address combinations, so an
+            // unknown name gives the existing group-by format error.
+            assert_eq!(
+                Parts::any(category)
+                    .group_by(&format!("[{name}]"))
+                    .try_read()
+                    .unwrap_err(),
+                unknown_group,
+                "{category} {name}"
+            );
+        }
+    }
+}
+
 /// An older version of the crate has to say that it does not know a field
 /// even if the field comes with something else it does not know.
 #[test]
