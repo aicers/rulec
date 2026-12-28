@@ -715,14 +715,18 @@ certificate, TCP, HTTP, missing-asset and digest-mismatch failures through
 the source report and summary without publishing raw diagnostics.
 
 For every retained rule, including private dependencies, the preceding
-repository comment's `LICENSE` text is classified as DRL 1.1, BSD, Apache
+top-level repository header's `LICENSE` text is classified as DRL 1.1, BSD, Apache
 2.0, GPL-3.0, MIT or `unknown`. Classification recognizes short license
 identifiers case-insensitively (including Apache 2.0/Apache-2.0, GPLv3
 and common BSD names), known headings and standard grant/redistribution
 wording in the
 primary heading or opening grant. Later third-party notices do not determine
 the primary license. Duplicate rule IDs retain the first declaration's
-repository and license context, matching conversion.
+repository and license context, matching conversion. Only block comments whose
+first nonempty field is `Repository:` start a new context; decorative stars
+and whitespace are allowed. Line comments, prose, rule-body comments and
+strings do not change it. A new header with missing repository or license
+information uses `unknown` for that field instead of inheriting it.
 Unversioned Apache/GPL, LGPL-3.0, AGPL-3.0 and Apache License 1.1
 remain unknown. Missing text is unknown. Counts and baseline
 changes are reported; unknown licenses do not discard rules. Repository
@@ -730,7 +734,10 @@ and license-text hash identify unknown-license candidates. Conditions that
 compare string match counts with constants at least the scanner's shared
 1,000-match limit are reported, including reversed comparisons, integer and
 floating-point arithmetic, bitwise operations, unary minus, parentheses,
-hexadecimal and KB constants and loops over strings. Expressions depending
+hexadecimal and KB constants and loops over strings. Match-count aliases bound
+by `with`, including alias chains, follow lexical scope and name shadowing.
+Sums of counts and bindings to other values are not treated as count aliases.
+Expressions depending
 on file contents, loop variables or external values are not constants.
 Arithmetic overflow and division by zero do not produce findings.
 Shifts follow YARA-X: left shifts discard high bits, signed right shifts
