@@ -187,3 +187,17 @@ terms or conditions.
 
 Enable `endpoint` to translate converted SigmaHQ rules into senta-protocol
 endpoint rules and rejection summaries. See [the endpoint target](docs/endpoint.md).
+
+## YARA-Forge
+
+The optional `yara` feature converts caller-supplied YARA-Forge **core** zip
+bundles, selects licensed rules with ordered exclusions and CPU/broadness
+screening, and stores original YARA source in `YaraBundle`. Shared compiled
+YARA-X programs provide independent scanners for byte bodies, returning
+metadata and string offsets and lengths. Private dependencies remain in the
+bundle but never appear as detections. See the [YARA guide](docs/yara.md) for
+selection reasons and order, resource limits, metadata, and bundle APIs.
+
+Scans cap each pattern at 1,000 matches, so `#a > 1000` cannot become true.
+Timeouts round up to seconds and may stop up to one second early; scanners
+remain reusable afterward.

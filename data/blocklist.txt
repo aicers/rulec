@@ -1,6 +1,6 @@
 # Rules dropped at conversion, one per line: the source (`et_open`,
-# `snort_community`, `sigma_hq`, `sigma_hq_emerging` or
-# `agentic_attack_detections`) and the rule's id in that source,
+# `snort_community`, `sigma_hq`, `sigma_hq_emerging`,
+# `agentic_attack_detections` or `yara_forge`) and the rule's id in that source,
 # separated by whitespace. Lines starting with `#` are comments.
 
 # Suspicious DNS Z Flag Bit Set. Its core condition, that the DNS Z bit is
@@ -10,3 +10,7 @@ sigma_hq ede05abc-2c9e-4624-9944-9ff17fdc0bf5
 
 # Matches ordinary installer downloads from WordPress uploads.
 snort_community 26576
+
+# Known expensive mail/log rules that take too long to scan.
+yara_forge SIGNATURE_BASE_EXPL_CVE_2024_21413_Microsoft_Outlook_RCE_Feb24
+yara_forge SIGNATURE_BASE_EXPL_LOG_Cacti_Commandinjection_CVE_2022_46169_Dec22_1

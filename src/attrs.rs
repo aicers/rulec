@@ -22,6 +22,8 @@ pub enum Source {
     SigmaHqEmerging,
     /// Agentic attack detections (`agentic_attack_detections`).
     AgenticAttackDetections,
+    /// YARA-Forge core (`yara_forge`).
+    YaraForge,
 }
 
 impl Source {
@@ -29,6 +31,7 @@ impl Source {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::YaraForge => "yara_forge",
             Self::EtOpen => "et_open",
             Self::SnortCommunity => "snort_community",
             Self::SigmaHq => "sigma_hq",
@@ -54,6 +57,8 @@ pub enum Model {
     SigmaSignature,
     /// An agentic attack signature (`AgenticAttackSignature`).
     AgenticAttackSignature,
+    /// A byte-oriented YARA signature (`YaraSignature`).
+    YaraSignature,
 }
 
 impl Model {
@@ -61,6 +66,7 @@ impl Model {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::YaraSignature => "YaraSignature",
             Self::EtSignature => "EtSignature",
             Self::SnortSignature => "SnortSignature",
             Self::EtPolicySignature => "EtPolicySignature",
@@ -73,6 +79,7 @@ impl Model {
     #[must_use]
     pub fn pairs_with(self, source: Source) -> bool {
         match self {
+            Self::YaraSignature => source == Source::YaraForge,
             Self::SnortSignature => source == Source::SnortCommunity,
             Self::EtSignature | Self::EtPolicySignature => source == Source::EtOpen,
             Self::AgenticAttackSignature => source == Source::AgenticAttackDetections,
@@ -154,6 +161,7 @@ name_impls!(
     Source,
     "source",
     [
+        YaraForge,
         EtOpen,
         SnortCommunity,
         SigmaHq,
@@ -165,6 +173,7 @@ name_impls!(
     Model,
     "model",
     [
+        YaraSignature,
         EtSignature,
         EtPolicySignature,
         SnortSignature,
@@ -208,8 +217,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn released_discriminants_and_order_are_preserved() {
+        let sources = [
+            Source::EtOpen,
+            Source::SnortCommunity,
+            Source::SigmaHq,
+            Source::SigmaHqEmerging,
+            Source::AgenticAttackDetections,
+            Source::YaraForge,
+        ];
+        let models = [
+            Model::EtSignature,
+            Model::SnortSignature,
+            Model::EtPolicySignature,
+            Model::SigmaSignature,
+            Model::AgenticAttackSignature,
+            Model::YaraSignature,
+        ];
+        for (index, source) in sources.iter().enumerate() {
+            assert_eq!(*source as usize, index);
+        }
+        for (index, model) in models.iter().enumerate() {
+            assert_eq!(*model as usize, index);
+        }
+        assert!(sources.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(models.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
     fn names_round_trip() {
-        for s in [Source::EtOpen, Source::SigmaHq, Source::SigmaHqEmerging] {
+        for s in [
+            Source::YaraForge,
+            Source::EtOpen,
+            Source::SigmaHq,
+            Source::SigmaHqEmerging,
+        ] {
             assert_eq!(s.as_str().parse::<Source>().unwrap(), s);
             assert_eq!(
                 serde_json::to_string(&s).unwrap(),
@@ -217,6 +259,7 @@ mod tests {
             );
         }
         for m in [
+            Model::YaraSignature,
             Model::EtSignature,
             Model::EtPolicySignature,
             Model::SigmaSignature,
@@ -236,6 +279,9 @@ mod tests {
 
     #[test]
     fn pairs() {
+        assert!(Model::YaraSignature.pairs_with(Source::YaraForge));
+        assert!(!Model::SigmaSignature.pairs_with(Source::YaraForge));
+        assert!(!Model::YaraSignature.pairs_with(Source::EtOpen));
         assert!(Model::EtSignature.pairs_with(Source::EtOpen));
         assert!(Model::EtPolicySignature.pairs_with(Source::EtOpen));
         assert!(!Model::EtSignature.pairs_with(Source::SigmaHq));

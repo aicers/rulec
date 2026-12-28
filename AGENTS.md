@@ -745,6 +745,8 @@ verification must not be disabled.
     ```sh
     cargo clippy --all-targets -- -D warnings
     cargo clippy --all-targets --features endpoint -- -D warnings
+    cargo clippy --all-targets --features yara -- -D warnings
+    cargo clippy --all-targets --all-features -- -D warnings
     ```
 
   - `Rust test`:
@@ -752,6 +754,8 @@ verification must not be disabled.
     ```sh
     cargo test
     cargo test --features endpoint
+    cargo test --features yara
+    cargo test --all-features
     ```
 
   - `Rust doc`:
@@ -759,9 +763,11 @@ verification must not be disabled.
     ```sh
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
     RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features endpoint
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features yara
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
     ```
 
-  The optional `endpoint` feature is checked alongside the default
+  The optional `endpoint` and `yara` features are checked alongside the default
   configuration by clippy, test, and doc.
 - Every Rust job but `Rust format` compiles vectorscan from source, which
   needs CMake and Boost's headers; CI installs `libboost-dev` first.

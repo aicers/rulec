@@ -277,14 +277,15 @@
 //! Both order keys have no number. Only releases carry the caller's optional
 //! release name. Use [`Blocklist::builtin`] for the built-in exclusions.
 //!
-//! The built-in blocklist (`data/blocklist.txt`) takes three kinds of rules,
+//! The built-in blocklist (`data/blocklist.txt`) takes four kinds of rules,
 //! each put there by a person who read the rule: rules whose conversion is
 //! wrong, so that they differ from the original engine, and SigmaHQ rules
 //! that lost their core condition to a field with no counterpart and so
 //! match ordinary records widely. The converter does not decide which
 //! condition is the core one. A rule that only loses an exception stays.
 //! The third kind is a rule that alerts on ordinary legitimate traffic, such
-//! as Snort sid 26576 on WordPress installer downloads.
+//! as Snort sid 26576 on WordPress installer downloads. The fourth kind
+//! takes too long to scan.
 //!
 //! ## Mapping and added conditions
 //!
@@ -545,10 +546,10 @@
 //!
 //! | Key | Meaning | Required |
 //! | --- | --- | --- |
-//! | `source` | `et_open`, `snort_community`, `sigma_hq`, `sigma_hq_emerging` or `agentic_attack_detections` ([`Source`]) | yes |
+//! | `source` | `et_open`, `snort_community`, `sigma_hq`, `sigma_hq_emerging`, `agentic_attack_detections` or `yara_forge` ([`Source`]) | yes |
 //! | `source_rule_id` | the rule's id in the source (ET/Snort `sid`, Sigma `id`) | yes |
 //! | `source_rule_path` | source accounting path ([`Rule::source_rule_path`]) | no |
-//! | `model` | `EtSignature`, `EtPolicySignature`, `SnortSignature`, `SigmaSignature` or `AgenticAttackSignature` ([`Model`]) | yes |
+//! | `model` | `EtSignature`, `EtPolicySignature`, `SnortSignature`, `SigmaSignature`, `AgenticAttackSignature` or `YaraSignature` ([`Model`]) | yes |
 //! | `title` | the title | yes |
 //! | `source_rule_rev` | ET/Snort `rev` | no |
 //! | `license` | the rule's license | no |
@@ -564,7 +565,8 @@
 //! The ET models pair only with `et_open`, `SnortSignature` only with
 //! `snort_community`, and `SigmaSignature` only with
 //! the two SigmaHQ sources. `AgenticAttackSignature` pairs only with
-//! `agentic_attack_detections`. Other top-level keys are ignored.
+//! `agentic_attack_detections`. `YaraSignature` pairs only with `yara_forge`
+//! and is stored separately in a YARA bundle. Other top-level keys are ignored.
 //!
 //! ## Modifiers
 //!
@@ -1164,6 +1166,8 @@
 //!
 //! [sigma]: https://github.com/SigmaHQ/sigma-specification/tree/v2.1.0
 
+#![doc = include_str!("../docs/yara.md")]
+
 mod agentic_attack;
 mod attrs;
 mod bestfit;
@@ -1201,6 +1205,11 @@ mod values;
 mod wildcard;
 mod yaml;
 
+#[cfg(feature = "yara")]
+mod yara;
+#[cfg(feature = "yara")]
+mod yara_forge;
+
 pub use agentic_attack::{convert_agentic_attack_detections, read_agentic_attack_version};
 pub use attrs::{Model, Os, Source, UnknownName};
 pub use body::{MAX_DECODED_BODY_LEN, decode_body};
@@ -1235,6 +1244,13 @@ pub use sigma_hq::{
 pub use summary::{
     Blocklist, BlocklistError, ConversionSummary, OrderKey, SourceVersion, content_digest,
 };
+#[cfg(feature = "yara")]
+pub use yara::{
+    CompiledYara, YaraBundle, YaraCompileError, YaraMatch, YaraRule, YaraScanError, YaraScanner,
+    YaraSeverity, YaraStringMatch,
+};
+#[cfg(feature = "yara")]
+pub use yara_forge::{YaraConversion, YaraForgeError, convert_yara_forge, read_yara_forge_version};
 
 /// The version of `rulec`, as Cargo gives it. Rule bundles and conversion
 /// summaries carry it.

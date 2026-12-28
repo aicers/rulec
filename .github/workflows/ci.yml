@@ -76,6 +76,8 @@ jobs:
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo clippy --all-targets --features endpoint -- -D warnings
+          cargo clippy --all-targets --features yara -- -D warnings
+          cargo clippy --all-targets --all-features -- -D warnings
 
   rust-test:
     name: Rust test
@@ -90,6 +92,8 @@ jobs:
         run: |
           cargo test
           cargo test --features endpoint
+          cargo test --features yara
+          cargo test --all-features
 
   rust-doc:
     name: Rust doc
@@ -106,6 +110,8 @@ jobs:
         run: |
           cargo doc --no-deps
           cargo doc --no-deps --features endpoint
+          cargo doc --no-deps --features yara
+          cargo doc --no-deps --all-features
 
   gate:
     name: CI Gate
