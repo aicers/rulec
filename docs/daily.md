@@ -222,6 +222,12 @@ including cross-hits on rules other than the target. Pair counts are `equal`,
 is **untested**, not a mismatch. Generation failures are also untested. Results
 include both counts and SID lists. A rule can have several pair classifications.
 
+Rules whose `http_header` content requires headers as sent are dropped during
+Snort Community conversion as `needs_header_as_sent`, so they do not enter the
+differential test. Their count appears in the source table's **이유별 버림**
+column. Header-name and spacing cases the converter does not recognize
+remain unexplained mismatches and become issue candidates as before.
+
 The following marks describe representation differences:
 
 <!-- Keep each diagnostic mapping on one table row. -->
@@ -259,6 +265,13 @@ framing bytes and hide an unrelated body-decoding mismatch. Rules using
 responses, even when a header or cookie in that rule needs percent alignment.
 Multipart alignment supplies the extracted file buffer and preserves its
 percent escapes too.
+
+The limitation accepted in [the alignment design](https://github.com/aicers/rulec/issues/100)
+is that re-evaluation uses one representation per rule when a rule reads the same
+body through both `file_data` and `http_client_body`, or combines `http_cookie`
+and `http_raw_cookie`. An otherwise explainable difference can therefore remain
+unmarked and become an issue candidate. This can add a candidate, but cannot
+remove one.
 
 Disagreement alone does not fail. Wrong Snort version, any unloaded rule,
 nonzero engine exit, missing output, changed archive/rules/bundle/networks or

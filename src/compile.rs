@@ -392,7 +392,7 @@ fn compile_message(error: vectorscan_rs::Error) -> String {
 
 /// Returns vectorscan's message if it rejects the patterns of a rule
 /// compiled together in one database. A rule without patterns passes.
-fn check_alone(rule: &Rule) -> Result<(), String> {
+pub(crate) fn check_alone(rule: &Rule) -> Result<(), String> {
     check_expressions(rule_expressions(&rule.detection))
 }
 

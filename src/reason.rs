@@ -71,6 +71,8 @@ pub const LIMIT_EXCEEDED: &str = "limit_exceeded";
 pub const NOT_SELECTED: &str = "not_selected";
 /// The rule does not select HTTP service.
 pub const OTHER_SERVICE: &str = "other_service";
+/// The rule needs header spacing as sent, which records do not preserve.
+pub const NEEDS_HEADER_AS_SENT: &str = "needs_header_as_sent";
 
 /// The rule lacks usable author or license metadata.
 pub const NO_LICENSE: &str = "no_license";

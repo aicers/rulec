@@ -97,6 +97,170 @@ fn buffers_and_fields() {
         "mixed_directions",
     );
 }
+
+#[test]
+fn headers_requiring_as_sent_spacing_are_rejected() {
+    for literal in [
+        "Host:probe.invalid",
+        "hOsT:probe.invalid",
+        "User-Agent:  synthetic",
+        "Accept:|09|synthetic",
+        "Cookie: |09|synthetic",
+        "Referer:|09 20|synthetic",
+        "Content-Length:  12",
+        "Authorization:synthetic",
+        "Host|3a|probe.invalid",
+        "|0d 0a|X-Synthetic:value",
+        "prefix|0d 0a|X-Synthetic:  value",
+        "Host: value|0d 0a|X-Synthetic:|09|value",
+        "|0d 0a|!#$%&'*+.^_`~0-9A-Za-z-:value",
+        "|0d 0a|X|7c|Synthetic:value",
+        "Host:|0d 0a|",
+    ] {
+        for negation in ["", "!"] {
+            for modifier in ["", ",nocase"] {
+                dropped(
+                    &format!(r#"http_header; content:{negation}"{literal}"{modifier};"#),
+                    rulec::reason::NEEDS_HEADER_AS_SENT,
+                );
+            }
+        }
+    }
+    let text = rule(1, "http", r#"http_header; content:"Host:synthetic";"#)
+        + &rule(2, "http", r#"http_header; content:!"Accept:  synthetic";"#)
+        + &rule(3, "http", r#"http_uri; content:"sentinel";"#);
+    let converted = convert(&text);
+    assert_eq!(
+        converted
+            .summary
+            .dropped
+            .get(rulec::reason::NEEDS_HEADER_AS_SENT),
+        Some(&vec!["1".to_owned(), "2".to_owned()])
+    );
+    assert_eq!(converted.rules.len(), 1);
+    assert_eq!(
+        converted.summary.accepted.get(&Model::SnortSignature),
+        Some(&1)
+    );
+    assert_eq!(converted.summary.rules_by_kind.get("http"), Some(&1));
+    assert_eq!(converted.summary.header_values_partly_missing, 0);
+}
+
+#[test]
+fn header_fragments_and_value_colons_remain_accepted() {
+    for literal in [
+        "Host:",
+        "Host: ",
+        "Host: value",
+        "Name:",
+        "Name: ",
+        "Name: value",
+        "Name:value",
+        "http://probe.invalid/",
+        "urn:synthetic",
+        "C:/synthetic",
+        ":443",
+        "Host: http://probe.invalid/",
+        "value Host:synthetic",
+        "prefix:Host:synthetic",
+        "|0d 0a|Name:",
+        "|0d 0a|Name: ",
+        "|0d 0a|Name: value",
+        "|0d 0a|Bad Name:value",
+        "|0d 0a|Bad/Name:value",
+        "|0d 0a|:443",
+        "|0a|Host:value",
+        "|0d|Host:value",
+    ] {
+        for negation in ["", "!"] {
+            let converted = accepted(&format!(r#"http_header; content:{negation}"{literal}";"#));
+            assert!(converted.summary.dropped.is_empty(), "{literal}");
+            assert_eq!(converted.rules.len(), 1, "{literal}");
+        }
+    }
+    for buffer in [
+        "http_uri",
+        "http_header:field user-agent",
+        "http_client_body",
+    ] {
+        assert!(
+            accepted(&format!(r#"{buffer}; content:"Host:value";"#))
+                .summary
+                .dropped
+                .is_empty()
+        );
+    }
+    accepted(r#"http_header; pcre:"/Host:value/";"#);
+    accepted(r#"http_header; content:"Host:"; content:"value",distance 0;"#);
+}
+
+#[test]
+fn existing_rejections_precede_as_sent_headers() {
+    let header = r#"http_header; content:"Host:synthetic";"#;
+    for (options, reason) in [
+        ("flowbits:set,synthetic;".to_owned(), "needs_state"),
+        ("icmp_id:1;".to_owned(), "payload_or_packet_condition"),
+        ("surprise:1;".to_owned(), "unsupported_keyword:surprise"),
+        (
+            "http_raw_header;".to_owned(),
+            "unsupported_buffer:http_raw_header",
+        ),
+        (r#"pkt_data; content:"x";"#.to_owned(), "raw_payload"),
+        ("flow:to_server,to_client;".to_owned(), "mixed_directions"),
+        ("flow:to_client;".to_owned(), "no_response_value"),
+        (
+            r#"http_uri; pcre:"/x(?=y)/";"#.to_owned(),
+            "unsupported_regex",
+        ),
+        (r#"http_uri; pcre:"/x/z";"#.to_owned(), "unsupported_regex"),
+        (
+            r#"content:"x",offset 3,distance 2;"#.to_owned(),
+            "format_error",
+        ),
+        (r#"content:"x",offset 2049;"#.to_owned(), "limit_exceeded"),
+        (r#"pcre:"/x{2049}/";"#.to_owned(), "limit_exceeded"),
+        (r#"content:"x";"#.repeat(64), "limit_exceeded"),
+    ] {
+        dropped(&format!("{header} {options}"), reason);
+    }
+    let baseline = rule(1, "http", header);
+    for (text, reason, sid) in [
+        (
+            baseline.replace("sid:1;", "sid:26576;"),
+            "blocklist",
+            "26576",
+        ),
+        (
+            baseline.replace("balanced-ips", "security-ips"),
+            "not_selected",
+            "1",
+        ),
+        (baseline.replacen("http", "smtp", 1), "other_service", "1"),
+        (
+            baseline.replace("msg:\"synthetic\"; ", ""),
+            "missing_attribute",
+            "1",
+        ),
+        (
+            baseline.replace("http (", "http $UNKNOWN any -> any any ("),
+            "placeholder_value_missing",
+            "1",
+        ),
+        (
+            rule(
+                1,
+                "http",
+                &format!("{header} rem:\"{}\";", "x".repeat(8192)),
+            ),
+            "limit_exceeded",
+            "1",
+        ),
+    ] {
+        let converted = convert(&(text + &rule(2, "http", r#"http_uri; content:"sentinel";"#)));
+        assert_eq!(converted.summary.dropped.get(reason).unwrap(), &[sid]);
+        assert_eq!(converted.summary.dropped.len(), 1);
+    }
+}
 #[test]
 fn cursor_and_syntax() {
     assert!(matches(
