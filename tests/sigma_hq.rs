@@ -1,4 +1,4 @@
-//! Offline archives, synthetic rules and selected upstream Linux detections.
+//! Offline archives and synthetic rules.
 
 mod common;
 
@@ -2877,230 +2877,236 @@ fn linux_real_file_exclusions_do_not_trust_invoked_names() {
     }
 }
 
-// Detection sections copied verbatim from SigmaHQ r2026-07-01 (DRL-1.1).
-// Authors are retained in each fixture; source and full license links are
-// in fixtures/sigma-linux.LICENSE.
-// 30aed7b6 and 2953194b are from the tag's rules, absent from the release zip.
+// These rules are invented regression cases. Real source archives are
+// compared locally and are never embedded in the repository's fixtures.
 #[test]
-fn upstream_linux_rules_accept_real_paths_and_invoked_names() {
-    let fixtures: std::collections::BTreeMap<String, String> =
-        serde_json::from_str(include_str!("fixtures/sigma-linux.json")).unwrap();
-    let cases = [
-        ("36388120", "/usr/bin/dash", "sh stop kesl", "", ""),
-        ("7f734ed0", "/usr/bin/nc.openbsd", "nc -e /bin/sh", "", ""),
+fn synthetic_linux_path_lists_preserve_original_and_alternative_matches() {
+    for (fields, image, command) in [
         (
-            "ea3ecad2",
-            "/usr/bin/nc.openbsd",
-            "nc -z host",
-            "",
-            "bash -i",
-        ),
-        (
-            "ea3ecad2",
-            "/usr/bin/nc.openbsd",
-            "netcat -z host",
-            "",
-            "bash -i",
-        ),
-        ("86157017", "/usr/bin/vim.basic", "vi /etc/hosts", "", ""),
-        ("86157017", "/usr/bin/vim.basic", "vim /etc/hosts", "", ""),
-        ("7ab8f73a", "/usr/bin/vim.basic", "vi -c /bin/sh", "", ""),
-        ("7ab8f73a", "/usr/bin/vim.basic", "vim -c /bin/sh", "", ""),
-        ("7ab8f73a", "/usr/bin/vim.basic", "rvim -c /bin/sh", "", ""),
-        (
-            "7ab8f73a",
-            "/usr/bin/vim.basic",
-            "vimdiff -c /bin/sh",
-            "",
-            "",
-        ),
-        (
-            "818f7b24",
-            "/usr/sbin/xtables-nft-multi",
-            "iptables -L",
-            "/usr/sbin/nginx",
-            "nginx",
-        ),
-        (
-            "818f7b24",
-            "/usr/lib/cargo/bin/coreutils/cat",
-            "cat /etc/passwd",
-            "/usr/sbin/nginx",
-            "nginx",
-        ),
-        (
-            "818f7b24",
-            "/usr/lib/cargo/bin/coreutils/uname",
-            "uname -a",
-            "/usr/sbin/nginx",
-            "nginx",
-        ),
-        (
-            "3fcc9b35",
+            "{Image|endswith: [/rm, /cp, /mv, /df, /true]}",
             "/usr/bin/gnurm",
-            "rm -f /var/log/syslog",
-            "",
-            "",
+            "rm",
         ),
         (
-            "3fcc9b35",
+            "{Image|endswith: [/rm, /cp, /mv, /df, /true]}",
             "/usr/bin/gnucp",
-            "cp /dev/null /var/log/syslog",
-            "",
-            "",
+            "cp",
         ),
         (
-            "3fcc9b35",
+            "{Image|endswith: [/rm, /cp, /mv, /df, /true]}",
             "/usr/bin/gnumv",
-            "mv /var/log/syslog /tmp/x",
-            "",
-            "",
-        ),
-        ("80915f59", "/usr/bin/gnurm", "rm -f /var/log/x", "", ""),
-        (
-            "1182f3b3",
-            "/usr/bin/gnurm",
-            "rm /home/a/.bash_history",
-            "",
-            "",
+            "mv",
         ),
         (
-            "fa4aaed5",
-            "/usr/bin/gnucp",
-            "cp /etc/shadow /tmp/x",
-            "",
-            "",
-        ),
-        ("30aed7b6", "/usr/bin/gnurm", "rm /tmp/x", "", ""),
-        (
-            "2953194b",
-            "/usr/lib/cargo/bin/coreutils/dd",
-            "dd if=/dev/zero of=/tmp/x",
-            "",
-            "",
+            "{Image|endswith: [/rm, /cp, /mv, /df, /true]}",
+            "/usr/bin/gnudf",
+            "df",
         ),
         (
-            "8c1a5675",
-            "/usr/bin/gawk",
-            "awk 'BEGIN {system(\"/bin/sh\")}'",
-            "",
-            "",
+            "{Image|endswith: [/rm, /cp, /mv, /df, /true]}",
+            "/usr/bin/gnutrue",
+            "true",
         ),
         (
-            "3f0f5957",
-            "/usr/bin/python3.12",
-            "python3 -m http.server",
-            "",
-            "",
+            "{Image: [/bin/fixture-quill, /usr/bin/fixture-quill]}",
+            "/usr/lib/cargo/bin/coreutils/fixture-quill",
+            "fixture-quill",
         ),
         (
-            "c4042d54",
-            "/usr/bin/python3.12",
-            "python3 -c 'import pty; pty.spawn(\"/bin/sh\")'",
-            "",
-            "",
+            "{Image: ['*/fixture-prism', /usr/bin/fixture-quill]}",
+            "/opt/fixture-prism.real",
+            "fixture-prism",
         ),
         (
-            "2d2f44ff",
-            "/usr/bin/python3.12",
-            "python3 -c 'import os; os.system(\"/bin/sh\")'",
-            "",
-            "",
+            "{Image|endswith: [/fixture-quill, /fixture-prism]}",
+            "/opt/fixture-quill.real",
+            "fixture-quill",
         ),
-        ("297241f3", "/usr/bin/dash", "sh", "/usr/bin/rsync", "rsync"),
-        ("2fade0b6", "/usr/bin/dash", "sh", "/tmp/x", "x"),
-        (
-            "30bcce26",
-            "/usr/bin/dash",
-            "sh -c 'cp /tmp/x /tmp/y'",
-            "",
-            "",
-        ),
-    ];
-    for (id, image, command, parent, parent_command) in cases {
-        let c = convert_one(fixtures.get(id).unwrap());
-        assert_accepted(&c, 1);
-        let compiled = compile(c.rules).unwrap();
-        assert!(
-            !matched_ids(
-                &compiled,
-                &linux_event(Some(image), command, parent, parent_command),
-                &[]
-            )
-            .is_empty(),
-            "{id} {command}"
-        );
-        // Traditional executable paths still satisfy the same conditions.
-        let name = command.split(' ').next().unwrap();
-        let traditional = if id == "2953194b" {
-            "/bin/dd".into()
-        } else {
-            format!("/usr/bin/{name}")
-        };
-        assert!(
-            !matched_ids(
-                &compiled,
-                &linux_event(Some(&traditional), command, parent, parent_command),
-                &[]
-            )
-            .is_empty(),
-            "traditional {id} {command}"
-        );
-    }
-    for (id, command, parent_case) in [
-        ("30bcce26", "sh -c 'cp /tmp/x /tmp/y'", false),
-        ("6419afd1", "chmod +x /tmp/x", false),
-        ("80915f59", "rm -f /var/log/x", false),
-        ("86157017", "vi /etc/hosts", false),
-        ("297241f3", "sh", true),
     ] {
-        let compiled = compile(convert_one(fixtures.get(id).unwrap()).rules).unwrap();
-        for busybox in ["/bin/busybox", "/usr/bin/busybox"] {
-            let event = if parent_case {
-                linux_event(Some("/usr/bin/dash"), command, busybox, "rsync")
-            } else {
-                linux_event(Some(busybox), command, "", "")
-            };
+        let source = source_rule(
+            "synthetic-path-list",
+            "{product: linux, category: process_creation}",
+            &format!(
+                "  selection_path: {fields}\n  selection_marker: {{CommandLine|contains: ' --fixture-marker'}}\n  condition: all of selection_*\n"
+            ),
+        );
+        let conversion = convert_one(&source);
+        assert_accepted(&conversion, 1);
+        let compiled = compile(conversion.rules).unwrap();
+        for path in [image.to_owned(), format!("/usr/bin/{command}")] {
+            let event = linux_event(Some(&path), &format!("{command} --fixture-marker"), "", "");
             assert!(
-                matched_ids(&compiled, &event, &[]).is_empty(),
-                "busybox {id} {busybox}"
+                !matched_ids(&compiled, &event, &[]).is_empty(),
+                "{fields}: {path}"
             );
+            let missing_marker = linux_event(Some(&path), command, "", "");
+            assert!(matched_ids(&compiled, &missing_marker, &[]).is_empty());
         }
     }
-    let compiled = compile(convert_one(fixtures.get("80915f59").unwrap()).rules).unwrap();
-    for (image, expected) in [
-        ("/usr/bin/rm", false),
-        ("/usr/bin/gnurm", false),
-        ("/opt/other", true),
+}
+
+#[test]
+fn synthetic_linux_filters_expand_paths_without_trusting_invocations() {
+    let source = source_rule(
+        "synthetic-exclusion-pair",
+        "{product: linux, category: process_creation}",
+        "  selection: {Image|endswith: /rm, CommandLine|contains: ' --fixture-prune'}\n  filter_saved: {Image|endswith: /rm, CommandLine|contains: ' --fixture-save'}\n  filter_account: {User: fixture-operator}\n  condition: selection and not 1 of filter_*\n",
+    );
+    let compiled = compile(convert_one(&source).rules).unwrap();
+    for (image, command, user, expected) in [
+        ("/usr/bin/rm", "rm --fixture-prune", "fixture-user", true),
+        ("/usr/bin/gnurm", "rm --fixture-prune", "fixture-user", true),
+        (
+            "/usr/bin/rm",
+            "rm --fixture-prune --fixture-save",
+            "fixture-user",
+            false,
+        ),
+        (
+            "/usr/bin/gnurm",
+            "rm --fixture-prune --fixture-save",
+            "fixture-user",
+            false,
+        ),
+        (
+            "/opt/fixture-other",
+            "rm --fixture-prune --fixture-save",
+            "fixture-user",
+            true,
+        ),
+        (
+            "/usr/bin/gnurm",
+            "rm --fixture-prune",
+            "fixture-operator",
+            false,
+        ),
     ] {
-        let event = linux_event(Some(image), "rm -f /var/log/sysstat/x", "", "");
+        let event = linux_event(Some(image), command, "", "").text("user", &[user]);
         assert_eq!(
             !matched_ids(&compiled, &event, &[]).is_empty(),
             expected,
-            "legitimate filter {image}"
+            "{image}: {command}: {user}"
         );
     }
-    let compiled = compile(convert_one(fixtures.get("3be619f4").unwrap()).rules).unwrap();
-    for command in [
-        "iptables -F ufw-logging-deny",
-        "ip6tables -F ufw6-logging-deny",
+}
+
+#[test]
+fn synthetic_linux_invocations_exclude_busybox_but_keep_original_image_matches() {
+    for field in ["Image", "ParentImage"] {
+        let source = simple(
+            "synthetic-multicall",
+            "{product: linux, category: process_creation}",
+            &format!("{{{field}|endswith: [/fixture-quill, /fixture-prism]}}"),
+            "selection",
+        );
+        let compiled = compile(convert_one(&source).rules).unwrap();
+        for image in [
+            None,
+            Some("/bin/busybox"),
+            Some("/usr/bin/busybox"),
+            Some("/opt/fixture-real"),
+        ] {
+            let mut event = TestEvent::new(RawEventKind::ProcessCreate).os(OsFamily::Linux);
+            let (image_field, command_field) = if field == "Image" {
+                ("image", "command_line")
+            } else {
+                ("parent_image", "parent_command_line")
+            };
+            if let Some(image) = image {
+                event = event.text(image_field, &[image]);
+            }
+            event = event.text(command_field, &["fixture-prism --fixture-marker"]);
+            assert_eq!(
+                !matched_ids(&compiled, &event, &[]).is_empty(),
+                image == Some("/opt/fixture-real"),
+                "{field}: {image:?}"
+            );
+        }
+        // The busybox guard belongs only to the added invocation branch.
+        let explicit = simple(
+            "synthetic-explicit-multicall",
+            "{product: linux, category: process_creation}",
+            &format!("{{{field}: [/bin/busybox, /usr/bin/busybox]}}"),
+            "selection",
+        );
+        let compiled = compile(convert_one(&explicit).rules).unwrap();
+        for busybox in ["/bin/busybox", "/usr/bin/busybox"] {
+            let event = linux_event(Some(busybox), "fixture-prism", busybox, "fixture-prism");
+            assert!(!matched_ids(&compiled, &event, &[]).is_empty());
+        }
+    }
+}
+
+#[test]
+fn linux_invocation_exception_is_selected_by_id_with_synthetic_conditions() {
+    // Only the ID is real: the names, paths, and detection are invented.
+    for (id, invocation) in [
+        ("3be619f4-d9ec-4ea8-a173-18fdd01996ab", false),
+        ("synthetic-firewall-control", true),
     ] {
-        assert!(
-            matched_ids(
-                &compiled,
-                &linux_event(Some("/usr/sbin/xtables-nft-multi"), command, "", ""),
-                &[]
-            )
-            .is_empty()
+        let source = simple(
+            id,
+            "{product: linux, category: process_creation}",
+            "{Image|endswith: [/fixture-firewall, /fixture-firewall-legacy], CommandLine|contains: ' --fixture-reload'}",
+            "selection",
         );
-        assert!(
-            !matched_ids(
-                &compiled,
-                &linux_event(Some("/usr/sbin/xtables-legacy-multi"), command, "", ""),
-                &[]
-            )
-            .is_empty()
+        let compiled = compile(convert_one(&source).rules).unwrap();
+        for (image, expected) in [
+            ("/usr/sbin/fixture-firewall", true),
+            ("/usr/sbin/fixture-firewall-legacy", true),
+            ("/usr/sbin/fixture-firewall-multi", invocation),
+        ] {
+            let event = linux_event(Some(image), "fixture-firewall --fixture-reload", "", "");
+            assert_eq!(
+                !matched_ids(&compiled, &event, &[]).is_empty(),
+                expected,
+                "{id}: {image}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "endpoint")]
+#[test]
+fn synthetic_linux_invocation_regexes_keep_large_name_lists_within_endpoint_limits() {
+    // Expanding each name into twelve strings would exceed 256 conditions.
+    let names = (0..24)
+        .map(|index| format!("/fixture-tool-{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = simple(
+        "synthetic-many-names",
+        "{product: linux, category: process_creation}",
+        &format!("{{Image|endswith: [{names}]}}"),
+        "selection",
+    );
+    let conversion = convert_one(&format!("level: medium\n{source}"));
+    assert_accepted(&conversion, 1);
+    let (pack, summary) = rulec::endpoint::convert(
+        Source::SigmaHq,
+        &conversion.summary.source_version,
+        &conversion.rules,
+    )
+    .unwrap();
+    assert_eq!(pack.len(), 1, "{summary:?}");
+    let rule = pack.first().unwrap();
+    let conditions = rule
+        .detection
+        .selections
+        .values()
+        .flatten()
+        .map(Vec::len)
+        .sum::<usize>();
+    assert!(conditions <= 256, "{conditions}");
+    let compiled = compile(conversion.rules).unwrap();
+    for index in 0..24 {
+        let event = linux_event(
+            Some("/opt/fixture-real"),
+            &format!("fixture-tool-{index} --fixture-marker"),
+            "",
+            "",
         );
+        assert!(!matched_ids(&compiled, &event, &[]).is_empty());
     }
 }
 
