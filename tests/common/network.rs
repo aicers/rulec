@@ -285,6 +285,12 @@ pub fn smb() -> Smb {
         continued: true,
         previous_session_id: 10,
         server_guid: [2; 16],
+        min_write_offset: 17,
+        set_file_size: 23,
+        rename_replaces: true,
+        create_options: 31,
+        file_attributes: 37,
+        server_flags: 41,
     })
 }
 
@@ -362,6 +368,10 @@ pub fn dce_rpc_with(context: Vec<DceRpcContext>, request: &[&str]) -> DceRpc {
         request: strings(request),
         omitted_contexts: 13,
         omitted_requests: 14,
+        pipe: r"\\host\pipe\srvsvc".to_string(),
+        session_id: 43,
+        fid: [0x12; 16],
+        server_guid: [0xab; 16],
     })
 }
 

@@ -844,9 +844,11 @@
 //! `<interface UUID>:<operation number>`, per element of `DceRpc::request`,
 //! in order and with repeats. An element is
 //! `<context id>:<operation number>`, both decimal, such as `0:3`. A context
-//! id means something only within its connection, so it is replaced by the
-//! interface the connection gave it, and the same operation of the same
-//! interface has the same value in every connection:
+//! id means something only within its TCP connection or, inside SMB, within
+//! one open pipe. SMB records are emitted separately for each open pipe,
+//! and a pipe can have several records. The id is replaced by the interface
+//! the record's `context` gives it, so the same operation of the same
+//! interface has the same value across connections and pipes:
 //!
 //! - The interface is the `abstract_syntax` of the entry of
 //!   `DceRpc::context` with that id. An entry whose `abstract_syntax` is 0 is
