@@ -4,6 +4,17 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0](https://github.com/aicers/rulec/compare/0.9.1...0.10.0) - 2026-12-28
+
+### Upgrading
+
+The layouts of SMB and DCE/RPC records have changed. Consumers that also use `giganto-client` must upgrade it to `0.44.0` alongside rulec. The fields available to rules and scenarios and their behavior are unchanged.
+
+### Other
+
+- add daily YARA-Forge checks and benign file scans ([#114](https://github.com/aicers/rulec/pull/114))
+- *(deps)* [**breaking**] require giganto-client 0.44.0 and its new SMB and DCE/RPC record formats ([#119](https://github.com/aicers/rulec/pull/119))
+
 ## [0.9.1](https://github.com/aicers/rulec/compare/0.9.0...0.9.1) - 2026-12-28
 
 ### Added
