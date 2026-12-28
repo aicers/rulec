@@ -31,7 +31,10 @@
 # Positive non-all, non-neq conditions also accept the invoked name in the
 # first command_line (or parent_command_line) word, where that field exists,
 # excluding busybox. Negated identifiers and the documented ufw rule exception
-# keep only real-file alternatives. The converter does this, not the table.
+# keep only real-file alternatives. If the projected maps across one rule
+# conversion exceed 1,024, invocation alternatives are skipped for that rule;
+# original conditions and real-file alternatives remain. The converter does
+# this, not the table.
 # YAML aliases share data only.
 
 - logsource: {"category": "proxy"}

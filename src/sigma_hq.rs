@@ -53,7 +53,8 @@ const INVOCATION_EXCEPTIONS: [(&str, &str); 1] = [(
     "ufw invokes iptables to change its own logging chains during routine configuration",
 )];
 // Repeated image conditions with distinct modifiers otherwise multiply maps
-// exponentially, even when the source contains no YAML aliases.
+// exponentially. Count across all selections before allocating alternatives;
+// above this limit retain file forms but skip invocations for the whole rule.
 const MAX_LINUX_IMAGE_MAPS: usize = 1024;
 
 /// An archive-level error converting or inspecting a SigmaHQ source.
@@ -1052,6 +1053,8 @@ fn accept_linux_images(
     let Node::Map(entries) = detection else {
         return Err(reason::FORMAT_ERROR.into());
     };
+    let accept_invocations =
+        accept_invocations && linux_invocation_maps_fit(entries, &negated, kind);
     for (name, body) in entries {
         if name == "condition" {
             continue;
@@ -1075,9 +1078,6 @@ fn accept_linux_images(
                     .flatten();
                 let paths = with_linux_forms(key, value);
                 if let Some(invocation) = invocation {
-                    if variants.len() > MAX_LINUX_IMAGE_MAPS / 2 {
-                        return Err(reason::FORMAT_ERROR.into());
-                    }
                     let mut invoked_variants = variants.clone();
                     append_conditions(&mut invoked_variants, invocation);
                     append_conditions(&mut variants, paths);
@@ -1095,6 +1095,44 @@ fn accept_linux_images(
         };
     }
     Ok(())
+}
+
+/// Checks the total projected map count before expanding any selection.
+fn linux_invocation_maps_fit(
+    entries: &[(String, Node)],
+    negated: &BTreeSet<String>,
+    kind: RawEventKind,
+) -> bool {
+    let mut total = 0;
+    for (name, body) in entries {
+        if name == "condition" {
+            continue;
+        }
+        let maps = match body {
+            Node::Seq(items) => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        for map in maps {
+            let mut variants = 1;
+            if !negated.contains(name)
+                && let Node::Map(conditions) = map
+            {
+                for (key, value) in conditions {
+                    if invocation_condition(key, value, kind).is_some() {
+                        variants *= 2;
+                        if variants > MAX_LINUX_IMAGE_MAPS {
+                            return false;
+                        }
+                    }
+                }
+            }
+            total += variants;
+            if total > MAX_LINUX_IMAGE_MAPS {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Moves into the last map and copies only where multiple maps need the values.
@@ -1125,26 +1163,19 @@ fn same_path(left: &str, right: &str, cased: bool) -> bool {
 }
 
 /// Returns the name immediately below a standard executable directory.
-fn standard_command(path: &str, cased: bool, coreutils: bool) -> Option<&str> {
-    LINUX_COMMAND_DIRS
-        .iter()
-        .take(if coreutils {
-            2
-        } else {
-            LINUX_COMMAND_DIRS.len()
-        })
-        .find_map(|dir| {
-            let (start, name) = path.split_at_checked(dir.len())?;
-            (same_path(start, dir, cased)
-                && !name.is_empty()
-                && !name.contains(['/', '*', '?'])
-                && (coreutils || !name.chars().any(char::is_whitespace)))
-            .then_some(name)
-        })
+fn standard_command<'a>(path: &'a str, cased: bool, dirs: &[&str]) -> Option<&'a str> {
+    dirs.iter().find_map(|dir| {
+        let (start, name) = path.split_at_checked(dir.len())?;
+        (same_path(start, dir, cased) && valid_basename(name)).then_some(name)
+    })
+}
+
+fn valid_basename(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '*', '?'])
 }
 
 fn valid_command(name: &str) -> bool {
-    !name.is_empty() && !name.contains(['/', '*', '?']) && !name.chars().any(char::is_whitespace)
+    valid_basename(name) && !name.chars().any(char::is_whitespace)
 }
 
 /// Lists each path's forms beside it; `all` needs an AND of such lists.
@@ -1202,13 +1233,13 @@ fn linux_file_form(value: &Node, cased: bool) -> Option<Node> {
         path
     };
     let form = if GNU_COMMANDS.iter().any(|gnu| same_path(name, gnu, cased)) {
-        if standard_command(core_path, cased, true).is_some() {
+        if standard_command(core_path, cased, &LINUX_COMMAND_DIRS[..2]).is_some() {
             format!("{USR_BIN_DIR}gnu{name}")
         } else {
             format!("{prefix}/gnu{name}")
         }
     } else {
-        let name = standard_command(core_path, cased, true)?;
+        let name = standard_command(core_path, cased, &LINUX_COMMAND_DIRS[..2])?;
         format!("{UUTILS_DIR}{name}")
     };
     Some(match value {
@@ -1266,11 +1297,9 @@ fn invocation_condition(
         let Ok(path) = std::str::from_utf8(path) else {
             continue;
         };
-        let name = standard_command(path, cased, false).or_else(|| {
-            suffix
-                .then(|| path.strip_prefix('/').filter(|name| valid_command(name)))
-                .flatten()
-        });
+        let name = standard_command(path, cased, &LINUX_COMMAND_DIRS)
+            .or_else(|| suffix.then(|| path.strip_prefix('/')).flatten())
+            .filter(|name| valid_command(name));
         let Some(name) = name else { continue };
         let dirs = LINUX_COMMAND_DIRS.map(escape_regex).join("|");
         let regex = Node::Str(format!("^(?:-|{dirs})?{}(?: |$)", escape_regex(name)));
@@ -1850,8 +1879,7 @@ mod tests {
         assert!(negated_searches(&node).unwrap().is_empty());
     }
 
-    #[test]
-    fn linux_invocation_map_expansion_is_bounded() {
+    fn linux_image_map(count: usize) -> String {
         let keys = [
             "image",
             "image|endswith",
@@ -1865,26 +1893,96 @@ mod tests {
             "image|expand|cased",
             "image|endswith|cased|expand",
         ];
-        for count in [10, 11] {
-            let fields = keys
+        let fields = keys
+            .iter()
+            .take(count)
+            .map(|key| format!("{key}: /bin/rm"))
+            .chain(std::iter::once("parent_image|all: /bin/cat".into()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{{{fields}}}")
+    }
+
+    fn check_linux_map_limit(source: &str, expected_maps: Option<usize>) {
+        let mut node = yaml::load(source).unwrap();
+        let mut paths_only = node.clone();
+        accept_linux_images(&mut paths_only, RawEventKind::ProcessCreate, false).unwrap();
+        accept_linux_images(&mut node, RawEventKind::ProcessCreate, true).unwrap();
+        if let Some(expected_maps) = expected_maps {
+            let Node::Map(entries) = node else {
+                panic!("detection map")
+            };
+            let actual: usize = entries
                 .iter()
-                .take(count)
-                .map(|key| format!("{key}: /bin/nc"))
+                .filter(|(name, _)| name != "condition")
+                .map(|(_, body)| match body {
+                    Node::Seq(maps) => maps.len(),
+                    _ => 1,
+                })
+                .sum();
+            assert_eq!(actual, expected_maps);
+        } else {
+            assert_eq!(node, paths_only, "skip invocations across the entire rule");
+            let output = format!("{node:?}");
+            assert!(output.contains("/usr/bin/gnurm"));
+            assert!(output.contains("/usr/lib/cargo/bin/coreutils/cat"));
+        }
+    }
+
+    #[test]
+    fn linux_invocation_map_expansion_is_bounded() {
+        for (count, expected) in [(10, Some(MAX_LINUX_IMAGE_MAPS)), (11, None)] {
+            check_linux_map_limit(
+                &format!(
+                    "selection: {}\ncondition: selection",
+                    linux_image_map(count)
+                ),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn linux_invocation_map_limit_covers_all_maps_in_a_list() {
+        for (count, repeats, expected) in [
+            (9, 2, Some(MAX_LINUX_IMAGE_MAPS)),
+            (9, 3, None),
+            (10, 20, None),
+            (10, 80, None),
+        ] {
+            let aliases = std::iter::repeat_n("*map", repeats - 1)
                 .collect::<Vec<_>>()
                 .join(", ");
-            let mut node =
-                yaml::load(&format!("selection: {{{fields}}}\ncondition: selection")).unwrap();
-            let result = accept_linux_images(&mut node, RawEventKind::ProcessCreate, true);
-            if count == 10 {
-                result.unwrap();
-                let Some(Node::Seq(maps)) = get(&node, "selection") else {
-                    panic!("expanded selection")
-                };
-                assert_eq!(maps.len(), MAX_LINUX_IMAGE_MAPS);
-            } else {
-                assert_eq!(result, Err(reason::FORMAT_ERROR.into()));
-            }
+            check_linux_map_limit(
+                &format!(
+                    "selection: [&map {}, {aliases}]\ncondition: selection",
+                    linux_image_map(count)
+                ),
+                expected,
+            );
         }
+    }
+
+    #[test]
+    fn linux_invocation_map_limit_covers_all_selections() {
+        for (count, expected) in [(9, Some(MAX_LINUX_IMAGE_MAPS)), (10, None)] {
+            check_linux_map_limit(
+                &format!(
+                    "selection_a: &map {}\nselection_b: *map\ncondition: 1 of selection*",
+                    linux_image_map(count)
+                ),
+                expected,
+            );
+        }
+        // Crossing the budget in a later selection must also suppress the
+        // earlier selection's invocation alternatives.
+        check_linux_map_limit(
+            &format!(
+                "selection_a: {}\nselection_b: {{image: /bin/nc}}\ncondition: 1 of selection*",
+                linux_image_map(10)
+            ),
+            None,
+        );
     }
 
     #[test]

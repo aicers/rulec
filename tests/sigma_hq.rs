@@ -2486,6 +2486,64 @@ fn linux_event(
 }
 
 #[test]
+fn linux_invocation_budget_retains_rules_and_real_file_matches() {
+    let keys = [
+        "Image",
+        "Image|endswith",
+        "Image|cased",
+        "Image|expand",
+        "Image|endswith|cased",
+        "Image|cased|endswith",
+        "Image|endswith|expand",
+        "Image|expand|endswith",
+        "Image|cased|expand",
+        "Image|expand|cased",
+        "Image|endswith|cased|expand",
+    ];
+    let fields = keys
+        .iter()
+        .map(|key| format!("{key}: /bin/rm"))
+        .chain(std::iter::once("ParentImage: /bin/cat".into()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rule = source_rule(
+        "budget",
+        "{product: linux, category: process_creation}",
+        &format!(
+            "  selection_a: {{{fields}}}\n  selection_b: {{Image: /bin/nc}}\n  condition: 1 of selection*\n"
+        ),
+    );
+    let conversion = convert_one(&rule);
+    assert_eq!(conversion.rules.len(), 1);
+    assert!(conversion.summary.dropped.is_empty());
+    let compiled = compile(conversion.rules).unwrap();
+    for (image, command, parent, expected) in [
+        ("/bin/rm", "rm", "/bin/cat", true),
+        (
+            "/usr/bin/gnurm",
+            "rm",
+            "/usr/lib/cargo/bin/coreutils/cat",
+            true,
+        ),
+        ("/opt/renamed", "rm", "/bin/cat", false),
+        ("/bin/nc", "nc", "", true),
+        ("/usr/lib/cargo/bin/coreutils/nc", "nc", "", true),
+        ("/usr/bin/nc.openbsd", "nc", "", false),
+    ] {
+        assert_eq!(
+            !matched_ids(
+                &compiled,
+                &linux_event(Some(image), command, parent, "cat"),
+                &[]
+            )
+            .is_empty(),
+            expected,
+            "{image}"
+        );
+    }
+}
+
+#[test]
 fn linux_image_alternatives_match_only_whole_names_and_allowed_invocations() {
     for (condition, images) in [
         (
@@ -2733,7 +2791,7 @@ fn linux_image_alternatives_preserve_all_expand_and_shared_negation() {
 }
 
 #[test]
-fn linux_image_map_limit_rejects_only_the_oversized_rule() {
+fn linux_invocation_budget_is_separate_for_each_rule() {
     let fields = ["Image", "ParentImage"]
         .into_iter()
         .flat_map(|field| {
@@ -2770,12 +2828,25 @@ fn linux_image_map_limit_rejects_only_the_oversized_rule() {
         &Blocklist::default(),
     )
     .unwrap();
-    assert_accepted(&c, 1);
-    assert_eq!(c.rules.first().unwrap().source_rule_id(), "ordinary");
-    assert_eq!(
-        c.summary.dropped.get(reason::FORMAT_ERROR).unwrap().len(),
-        1
+    assert_accepted(&c, 2);
+    assert!(c.summary.dropped.is_empty());
+    let compiled = compile(c.rules).unwrap();
+    for image in ["/bin/nc", "/usr/lib/cargo/bin/coreutils/nc"] {
+        let ids = matched_ids(&compiled, &linux_event(Some(image), "nc", image, "nc"), &[]);
+        assert_eq!(ids.len(), 2, "{image}");
+    }
+    let ids = matched_ids(
+        &compiled,
+        &linux_event(
+            Some("/usr/bin/nc.openbsd"),
+            "nc",
+            "/usr/bin/nc.openbsd",
+            "nc",
+        ),
+        &[],
     );
+    assert_eq!(ids.len(), 1);
+    assert!(ids.first().unwrap().starts_with("ordinary"));
 }
 
 #[test]
@@ -2807,6 +2878,8 @@ fn linux_real_file_exclusions_do_not_trust_invoked_names() {
 }
 
 // Detection sections copied verbatim from SigmaHQ r2026-07-01 (DRL-1.1).
+// Authors are retained in each fixture; source and full license links are
+// in fixtures/sigma-linux.LICENSE.
 // 30aed7b6 and 2953194b are from the tag's rules, absent from the release zip.
 #[test]
 fn upstream_linux_rules_accept_real_paths_and_invoked_names() {
