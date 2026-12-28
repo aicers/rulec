@@ -2486,6 +2486,118 @@ fn linux_event(
 }
 
 #[test]
+fn linux_alternatives_do_not_require_the_original_prefilter_to_match() {
+    for field in ["Image", "ParentImage"] {
+        let conversion = convert_one(&simple(
+            "synthetic-prefilter",
+            "{product: linux, category: process_creation}",
+            &format!("{{{field}: /usr/bin/fixture-quill}}"),
+            "selection",
+        ));
+        assert_accepted(&conversion, 1);
+        assert_eq!(
+            conversion.rules.first().unwrap().prefilter(),
+            Some(b"/usr/bin/fixture-quill".as_slice())
+        );
+        let compiled = compile(conversion.rules).unwrap();
+        for (image, command) in [
+            ("/usr/lib/cargo/bin/coreutils/fixture-quill", "other"),
+            ("/opt/fixture-real", "fixture-quill --fixture-marker"),
+        ] {
+            let event = if field == "Image" {
+                linux_event(Some(image), command, "", "")
+            } else {
+                linux_event(None, "", image, command)
+            };
+            assert!(
+                !matched_ids(&compiled, &event, &[]).is_empty(),
+                "{field}: {image}: {command}"
+            );
+        }
+    }
+}
+
+#[test]
+fn linux_image_expansion_preserves_rules_at_the_detection_depth_limit() {
+    for (path, depth) in [("/usr/bin/fixture-quill", 32), ("/fixture-prism", 32)] {
+        let condition = format!("{}selection", "not ".repeat(depth));
+        let source = simple(
+            "synthetic-depth-boundary",
+            "{product: linux, category: process_creation}",
+            &format!("{{Image|endswith: {path}}}"),
+            &condition,
+        );
+        // The equivalent detection before conversion is within the reader's
+        // supported depth and matches the original image path.
+        let original = rulec::Rule::from_yaml(&common::rule_text_with(
+            "synthetic-depth-boundary",
+            "process_create",
+            "os: linux\n",
+            &format!("  selection: {{image|endswith: {path}}}\n  condition: {condition}\n"),
+        ))
+        .unwrap();
+        let event = linux_event(Some(path), path, "", "");
+        assert!(!matched_ids(&compile(vec![original]).unwrap(), &event, &[]).is_empty());
+        let conversion = convert_one(&source);
+        assert_accepted(&conversion, 1);
+        let bundle = rulec::RuleBundle::new(Source::SigmaHq, conversion.rules).unwrap();
+        let restored = rulec::RuleBundle::from_bytes(&bundle.to_bytes().unwrap()).unwrap();
+        assert_eq!(restored.rules(), bundle.rules());
+        let compiled = compile(restored.into_rules()).unwrap();
+        assert!(!matched_ids(&compiled, &event, &[]).is_empty());
+        let name = path.rsplit('/').next().unwrap();
+        let invoked = linux_event(Some("/opt/fixture-real"), name, "", "");
+        assert!(!matched_ids(&compiled, &invoked, &[]).is_empty());
+        if path.starts_with("/usr/bin/") {
+            let real_file = format!("/usr/lib/cargo/bin/coreutils/{name}");
+            let event = linux_event(Some(&real_file), "other", "", "");
+            assert!(!matched_ids(&compiled, &event, &[]).is_empty());
+        }
+    }
+}
+
+#[test]
+fn linux_negated_file_expansion_preserves_depth_boundary_and_source_limit() {
+    let source = source_rule(
+        "synthetic-negated-depth",
+        "{product: linux, category: process_creation}",
+        &format!(
+            "  selection: {{Image: /usr/bin/fixture-quill, User: fixture-user}}\n  condition: {}selection\n",
+            "not ".repeat(31)
+        ),
+    );
+    let conversion = convert_one(&source);
+    assert_accepted(&conversion, 1);
+    let bundle = rulec::RuleBundle::new(Source::SigmaHq, conversion.rules).unwrap();
+    let restored = rulec::RuleBundle::from_bytes(&bundle.to_bytes().unwrap()).unwrap();
+    assert_eq!(restored.rules(), bundle.rules());
+    let compiled = compile(restored.into_rules()).unwrap();
+    for (image, expected) in [
+        ("/usr/bin/fixture-quill", false),
+        ("/usr/lib/cargo/bin/coreutils/fixture-quill", false),
+        ("/opt/fixture-real", true),
+    ] {
+        let event =
+            linux_event(Some(image), "fixture-quill", "", "").text("user", &["fixture-user"]);
+        assert_eq!(!matched_ids(&compiled, &event, &[]).is_empty(), expected);
+    }
+    for (fields, not_depth) in [
+        ("{Image: /usr/bin/fixture-quill}", 33),
+        ("{Image: /usr/bin/fixture-quill, User: fixture-user}", 32),
+    ] {
+        let too_deep = simple(
+            "synthetic-invalid-depth",
+            "{product: linux, category: process_creation}",
+            fields,
+            &format!("{}selection", "not ".repeat(not_depth)),
+        );
+        let conversion = convert_one(&too_deep);
+        assert_eq!(conversion.summary.dropped_count(reason::FORMAT_ERROR), 1);
+        assert!(conversion.rules.is_empty());
+    }
+}
+
+#[test]
 fn linux_invocation_budget_retains_rules_and_real_file_matches() {
     let keys = [
         "Image",

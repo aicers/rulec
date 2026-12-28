@@ -34,7 +34,8 @@
 # keep only real-file alternatives. If the projected maps across one rule
 # conversion exceed 1,024, invocation alternatives are skipped for that rule;
 # original conditions and real-file alternatives remain. The converter does
-# this, not the table.
+# this, not the table. The source rule keeps the normal 32-level expression
+# depth limit; generated Linux alternatives reserve at most three extra levels.
 # YAML aliases share data only.
 
 - logsource: {"category": "proxy"}

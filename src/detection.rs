@@ -19,14 +19,17 @@ const HOME_NET: &str = "home_net";
 /// Each value is held to it on its own: the members of a list do not share
 /// it, and it does not limit how many members a list has.
 const MAX_EXPANSION: usize = 1024;
-/// The most `and`, `or` and `not` nodes a rule's detection may nest.
+/// The most `and`, `or` and `not` nodes a source detection may nest.
 ///
 /// A rule bundle stores the detection as JSON, and `serde_json` refuses
 /// to read JSON nested past 128 levels; an `and` or `or` takes two of
-/// them and a `not` one. Holding the detection to 32 keeps every rule a
-/// bundle writes readable, with room for the rule and field condition
-/// around it, and no Sigma rule comes near it.
+/// them and a `not` one. Holding the source detection to 32 leaves room
+/// for generated path alternatives and the enclosing rule and leaf tests.
 const MAX_DEPTH: usize = 32;
+// Path conversion adds at most a list of maps, a conjunction within each
+// map and a list of values. Even 35 expression levels leave ample room
+// below serde_json's 128-level limit for the enclosing rule and leaf tests.
+const MAX_PATH_EXPANSION_DEPTH: usize = MAX_DEPTH + 3;
 /// The characters `windash` makes interchangeable.
 const WINDASH: [char; 5] = ['-', '/', '\u{2013}', '\u{2014}', '\u{2015}'];
 /// The Base64 alphabet.
@@ -41,6 +44,16 @@ fn format_err(message: impl Into<String>) -> ReadError {
 /// every field name its search identifiers use, sorted and without
 /// repeats — those of identifiers the condition leaves out included.
 pub(crate) fn parse(detection: &Node) -> Result<(Expr, Vec<String>), ReadError> {
+    parse_with_depth(detection, MAX_DEPTH)
+}
+
+/// Reads generated path alternatives after the unexpanded rule has passed
+/// the ordinary reader, reserving bounded depth for the added expressions.
+pub(crate) fn parse_path_expansion(detection: &Node) -> Result<(Expr, Vec<String>), ReadError> {
+    parse_with_depth(detection, MAX_PATH_EXPANSION_DEPTH)
+}
+
+fn parse_with_depth(detection: &Node, max_depth: usize) -> Result<(Expr, Vec<String>), ReadError> {
     let Node::Map(entries) = detection else {
         return Err(format_err("`detection` is not a mapping"));
     };
@@ -82,9 +95,9 @@ pub(crate) fn parse(detection: &Node) -> Result<(Expr, Vec<String>), ReadError> 
         .map(|text| condition::parse(text, &searches))
         .collect::<Result<Vec<_>, _>>()?;
     let expr = Expr::or(exprs);
-    if expr.depth() > MAX_DEPTH {
+    if expr.depth() > max_depth {
         return Err(format_err(format!(
-            "the detection nests `and`, `or` and `not` more than {MAX_DEPTH} deep"
+            "the detection nests `and`, `or` and `not` more than {max_depth} deep"
         )));
     }
     let mut fields = BTreeSet::new();
@@ -984,6 +997,27 @@ fn utf16(key: &str, pieces: &[Piece], m: Modifier) -> Result<Vec<Piece>, ReadErr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_path_depth_reserve_is_bounded_and_does_not_change_source_limit() {
+        for depth in [
+            MAX_DEPTH,
+            MAX_DEPTH + 1,
+            MAX_PATH_EXPANSION_DEPTH,
+            MAX_PATH_EXPANSION_DEPTH + 1,
+        ] {
+            let node = crate::yaml::load(&format!(
+                "selection: {{image: /fixture-quill}}\ncondition: {}selection",
+                "not ".repeat(depth)
+            ))
+            .unwrap();
+            assert_eq!(parse(&node).is_ok(), depth <= MAX_DEPTH);
+            assert_eq!(
+                parse_path_expansion(&node).is_ok(),
+                depth <= MAX_PATH_EXPANSION_DEPTH
+            );
+        }
+    }
 
     #[test]
     fn base64_matches_reference() {

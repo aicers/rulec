@@ -459,6 +459,9 @@
 //! selections and map lists in this rule conversion. If the total would
 //! exceed 1,024, it skips invocation alternatives for the entire rule.
 //! The rule retains its original conditions and real-file alternatives.
+//! The unexpanded rule must pass the normal 32-level expression-depth
+//! limit. Generated Linux alternatives may add at most three levels;
+//! the resulting rule remains within the bundle reader's nesting limit.
 //!
 //! Invocation alternatives are not added under `all`, `neq`, or in any
 //! selection used under an odd number of `not`s, including selection
@@ -674,11 +677,12 @@
 //!   a limit on how many members a list has:
 //!   `f|windash|base64: ['a----', 'b----']` expands each member into 625
 //!   values, 1250 in all, and is read.
-//! - A detection nests `and`, `or` and `not` at most 32 deep, counting
+//! - A source detection nests `and`, `or` and `not` at most 32 deep, counting
 //!   those a search identifier's mappings and lists stand for, and a
 //!   `condition` nests `not` and parentheses at most 64 deep; a rule past
 //!   either is rejected as malformed. The first bound keeps every rule a
-//!   rule bundle stores readable from it.
+//!   rule bundle stores readable from it, including the three reserved
+//!   levels for generated Linux path alternatives.
 //! - A rule's YAML nests sequences and mappings at most 64 deep, the
 //!   rule's own top-level mapping included and every collection an alias
 //!   copies in counted where it lands; a rule past that is rejected as

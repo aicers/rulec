@@ -636,14 +636,21 @@ fn convert_mapping(
         // After the prefilter, so it stays a fragment of both forms.
         accept_private_paths(&mut converted);
     }
-    if mapping.os.as_deref() == Some(LINUX) {
-        accept_linux_images(&mut converted, mapping.kind, accept_invocations)?;
-    }
+    let mut linux_expanded = if mapping.os.as_deref() == Some(LINUX) {
+        let mut expanded = converted.clone();
+        accept_linux_images(&mut expanded, mapping.kind, accept_invocations)?;
+        Some(expanded)
+    } else {
+        None
+    };
     if let Some(os) = &mapping.os {
         attributes.push(("os".into(), Node::Str(os.clone())))
     }
     if let Some(add) = &mapping.add {
-        add_logsource(&mut converted, add)?
+        add_logsource(&mut converted, add)?;
+        if let Some(expanded) = &mut linux_expanded {
+            add_logsource(expanded, add)?;
+        }
     }
     attributes.push((
         "logsource".into(),
@@ -654,6 +661,12 @@ fn convert_mapping(
     ));
     attributes.push(("detection".into(), converted));
     let mut rule = Rule::from_node(Node::Map(attributes)).map_err(read_reason)?;
+    if let Some(expanded) = linux_expanded {
+        // Validate the original rule at the normal depth limit first. Only
+        // converter-generated expressions may use the path expansion reserve.
+        (rule.detection, rule.fields) =
+            detection::parse_path_expansion(&expanded).map_err(read_reason)?;
+    }
     if rule.kind() == RawEventKind::Http && request_header_nulls(&mut rule.detection) {
         rule.fields.push(REQUEST_HEADER_NAMES.into());
         rule.fields.sort_unstable();
