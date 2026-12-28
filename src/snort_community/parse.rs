@@ -10,6 +10,61 @@ use crate::et_open::{
 };
 use crate::{Blocklist, Rule, Source, reason};
 
+// Recognized request headers at the start of a content fragment. Unknown names
+// require a preceding CRLF so value fragments such as URI schemes stay values.
+const REQUEST_HEADERS: &[&[u8]] = &[
+    b"accept",
+    b"accept-charset",
+    b"accept-encoding",
+    b"accept-language",
+    b"access-control-request-headers",
+    b"access-control-request-method",
+    b"authorization",
+    b"cache-control",
+    b"connection",
+    b"content-encoding",
+    b"content-language",
+    b"content-length",
+    b"content-location",
+    b"content-type",
+    b"cookie",
+    b"dnt",
+    b"expect",
+    b"forwarded",
+    b"from",
+    b"host",
+    b"if-match",
+    b"if-modified-since",
+    b"if-none-match",
+    b"if-range",
+    b"if-unmodified-since",
+    b"max-forwards",
+    b"origin",
+    b"pragma",
+    b"proxy-authorization",
+    b"range",
+    b"referer",
+    b"sec-fetch-dest",
+    b"sec-fetch-mode",
+    b"sec-fetch-site",
+    b"sec-fetch-user",
+    b"sec-websocket-extensions",
+    b"sec-websocket-key",
+    b"sec-websocket-protocol",
+    b"sec-websocket-version",
+    b"te",
+    b"trailer",
+    b"transfer-encoding",
+    b"upgrade",
+    b"upgrade-insecure-requests",
+    b"user-agent",
+    b"via",
+    b"x-forwarded-for",
+    b"x-forwarded-host",
+    b"x-forwarded-proto",
+    b"x-requested-with",
+];
+
 fn header(text: &str) -> Option<Header<'_>> {
     let head = text.split_once('(')?.0;
     let short: Vec<_> = head.split_whitespace().collect();
@@ -487,11 +542,74 @@ pub(super) fn convert(bytes: &[u8], blocklist: &Blocklist) -> Result<(Rule, bool
         detection.yaml
     ));
     let rule = Rule::from_yaml(&yaml).map_err(|error| error.reason().to_string())?;
+    if patterns.iter().any(|p| {
+        p.buffer.as_deref() == Some("http.header")
+            && matches!(&p.value, Value::Content(bytes) if needs_header_as_sent(bytes))
+    }) {
+        // Compilation normally follows conversion. Check these rules before
+        // dropping them so an existing regex rejection keeps its precedence.
+        crate::compile::check_alone(&rule).map_err(|_| reason::UNSUPPORTED_REGEX.to_string())?;
+        return Err(reason::NEEDS_HEADER_AS_SENT.to_string());
+    }
     let partial_header = patterns.iter().any(|p| {
         p.buffer.as_deref() == Some("http.header")
             && matches!(&p.value, Value::Content(bytes) if conditions::partial_header(bytes))
     });
     Ok((rule, partial_header))
+}
+
+fn needs_header_as_sent(bytes: &[u8]) -> bool {
+    let mut starts = std::iter::once(0).chain(
+        bytes
+            .windows(2)
+            .enumerate()
+            .filter(|(_, pair)| *pair == b"\r\n")
+            .map(|(index, _)| index + 2),
+    );
+    starts.any(|start| {
+        let Some(line) = bytes.get(start..) else {
+            return false;
+        };
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return false;
+        };
+        let (name, rest) = line.split_at(colon);
+        if name.is_empty()
+            || !name.iter().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            })
+            || (start == 0
+                && !REQUEST_HEADERS
+                    .iter()
+                    .any(|known| name.eq_ignore_ascii_case(known)))
+        {
+            return false;
+        }
+        // `rest` starts with the colon found above. A colon alone or followed
+        // by one trailing space does not constrain the value's first byte.
+        match rest {
+            b":" | b": " => false,
+            [b':', b' ', first, ..] if !first.is_ascii_whitespace() => false,
+            _ => true,
+        }
+    })
 }
 
 fn buffer(key: &str, value: &str) -> Option<Result<&'static str, ()>> {

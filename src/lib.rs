@@ -93,6 +93,18 @@
 //! directions, partial-header counting, literal and position chains, and
 //! address conditions share the ET definitions; record values are unchanged.
 //!
+//! `header_block` reconstructs headers with exactly one space after each colon.
+//! A rule with positive or negated `http_header` content requiring different
+//! spacing is dropped as `needs_header_as_sent`; its SID appears under that
+//! reason in the conversion summary. A nonempty RFC 9110 token before a colon
+//! is a header name immediately after CRLF, or at the start of the content if
+//! it is a known request header name (case-insensitive, listed in the converter).
+//! When bytes follow that colon, they must start with one space and a
+//! non-whitespace byte. Content ending at the colon or its single space remains
+//! accepted, as do value fragments such as `http://`, `urn:`, `C:/` and `:443`.
+//! Content is never rewritten. PCRE and header names/values split across content
+//! conditions are not checked for this reason.
+//!
 //! Rejections record one reason per physical rule, using sid when readable
 //! and otherwise `snort3-community.rules:<line>`. The precedence is:
 //!
@@ -109,6 +121,8 @@
 //! 7. `limit_exceeded` for more than 64 content/PCRE conditions, absolute
 //!    position arguments over 2,048, or any explicit PCRE repetition bound over
 //!    2,048. Nested repeats are not multiplied; stars and pluses are uncounted.
+//! 8. `needs_header_as_sent`, after every existing rejection, including regex
+//!    compilation failures.
 //!
 //! Compilation rejections are `unsupported_regex` under sid. Flowbits,
 //! including set-only rules, require state. No buffer or pkt_data means raw
