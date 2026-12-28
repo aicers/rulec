@@ -429,7 +429,7 @@ fn regex_prefix(source: &str) -> Vec<u8> {
                 Some(b'f') => prefix.push(b'\x0c'),
                 Some(b'v') => prefix.push(b'\x0b'),
                 Some(b'a') => prefix.push(b'\x07'),
-                Some(c) if b"\\.^$|?*+()[]{}-/".contains(&c) => prefix.push(c),
+                Some(c) if c.is_ascii_punctuation() => prefix.push(c),
                 _ => break,
             },
             b'{' => {
@@ -1329,6 +1329,18 @@ mod boundaries {
                 severity
             );
         }
+        let text = source(
+            r#"rule without_score { meta: author="A" license_url="L"
+                strings: $a="marker_112" condition: $a }"#,
+        );
+        let converted = convert_yara_forge(
+            &archive(&[("a.yar", text.as_bytes())]),
+            &Blocklist::default(),
+        )
+        .unwrap();
+        let without_score = converted.bundle.rules.first().unwrap();
+        assert_eq!(without_score.score, None);
+        assert_eq!(without_score.severity, YaraSeverity::Informational);
         for bad in ["", "N/A", "  "] {
             assert_eq!(
                 analyze(
@@ -1371,6 +1383,84 @@ mod boundaries {
             STRESS_PATTERNS
         );
     }
+    #[test]
+    fn escaped_punctuation_prefixes() {
+        for punctuation in (0..=127_u8).filter(u8::is_ascii_punctuation) {
+            let literal = char::from(punctuation);
+            for leading in ["", "abc"] {
+                let regex = format!(r"{leading}\{literal}token[a-z]+");
+                let expected = format!("{leading}{literal}token");
+                assert_eq!(regex_prefix(&regex), expected.as_bytes(), "{regex}");
+                let text = format!("rule seed {{ strings: $a=/{regex}/ condition: $a }}");
+                let ast = AST::from(text.as_str());
+                assert!(ast.errors().is_empty(), "{regex}");
+                let rule = ast.rules().next().unwrap();
+                let pattern = rule.patterns.as_ref().unwrap().first().unwrap();
+                assert_eq!(stress(pattern), expected.as_bytes(), "{regex}");
+                // Check the pinned engine agrees that this escape is literal.
+                let rules = compile_sources(&[], [("seed", text.as_str())]).unwrap();
+                let mut scanner = yara_x::Scanner::new(&rules);
+                assert_eq!(
+                    scanner
+                        .scan(format!("{expected}z").as_bytes())
+                        .unwrap()
+                        .matching_rules()
+                        .count(),
+                    1,
+                    "{regex}"
+                );
+            }
+            for quantifier in ["*", "?", "{0,2}"] {
+                let regex = format!(r"abc\{literal}{quantifier}");
+                assert_eq!(regex_prefix(&regex), b"abc", "{regex}");
+            }
+        }
+        assert_eq!(regex_prefix(r#"abc\"def"#), b"abc\"def");
+        for escape in [r"\d", r"\w", r"\s", r"\b", r"\B"] {
+            assert!(regex_prefix(escape).is_empty());
+            assert_eq!(regex_prefix(&format!("abc{escape}def")), b"abc");
+            let text = format!("rule seed {{ strings: $a=/{escape}token/ condition: $a }}");
+            let ast = AST::from(text.as_str());
+            let rule = ast.rules().next().unwrap();
+            assert_eq!(
+                stress(rule.patterns.as_ref().unwrap().first().unwrap()),
+                b"a"
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_punctuation_activates_slow_condition() {
+        let slow = r#"rule slow { meta: author="A" license_url="L"
+            strings: $a=/\"token/
+            condition: $a and for all i in (1..1000000000): (uint8(i % filesize) >= 0) }"#;
+        let candidates = analyze(slow);
+        let rules = compile_one(0, &candidates, &[]).unwrap();
+        let mut scanner = yara_x::Scanner::new(&rules);
+        scanner
+            .max_matches_per_pattern(MAX_MATCHES)
+            .set_timeout(STRESS_TIMEOUT);
+        let budget = baseline().unwrap() * CPU_MULTIPLIER;
+        let start = ThreadTime::now();
+        assert_eq!(
+            scanner
+                .scan(&vec![b'a'; STRESS_BYTES])
+                .unwrap()
+                .matching_rules()
+                .count(),
+            0
+        );
+        assert!(start.elapsed() < budget, "fallback body must be fast");
+        let zip = archive(&[("a.yar", source(&format!(
+            "{slow} rule ok {{ meta: author=\"A\" license_url=\"L\" strings: $a=\"marker_112\" condition: $a }}"
+        )).as_bytes())]);
+        let converted = convert_yara_forge(&zip, &Blocklist::default()).unwrap();
+        assert_eq!(
+            converted.summary.dropped.get(reason::TOO_SLOW).unwrap(),
+            &["slow"]
+        );
+    }
+
     #[test]
     fn parser_fuel_boundary_rejects_the_entire_archive() {
         // Dense but small rules exhaust the pinned parser's global fuel before

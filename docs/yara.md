@@ -50,8 +50,11 @@ public retained rules. Compilation time measures the final joint compilation.
 
 CPU screening fills a 128 KiB body from each of the first 256 strings,
 using fixed prefixes for regex and hex patterns and `a` when no prefix
-exists. Rules without strings use one body filled with `a`, so expensive
-conditions without patterns are screened too. Wide-only strings use
+exists. Regex prefixes include every backslash-escaped ASCII punctuation
+character as a literal, including `<` and `>`; character classes and
+boundary escapes end the prefix. Rules without strings use one body filled
+with `a`, so expensive conditions without patterns are screened too.
+Wide-only strings use
 UTF-16LE; fullword strings have separating
 spaces. Each rule is compiled with its dependencies. The budget is a named
 multiple of the median of five same-thread baseline scans, measured using
@@ -60,8 +63,9 @@ pattern scans and timer overhead do not dominate calibration. This fixed,
 bounded reference has no wall deadline, so scheduling delays cannot invalidate
 CPU calibration. The starting
 multiple is 15, calibrated in a release build against the 2026-12-27 core
-package (about 55 ms against a 3.67 ms baseline, with the slowest eligible
-public rule near 24 ms). Each body also has a
+package, rechecked on macOS ARM64 after including escaped punctuation
+(about 106 ms against a 7.07 ms baseline, with the slowest accepted
+public rule near 49.74 ms). Each body also has a
 two-second wall timeout. Benign script scans use the same timeout and
 consecutive-timeout policy, so a rule that times out only on small bodies is
 also rejected as `too_slow`. These limits

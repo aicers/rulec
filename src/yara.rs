@@ -313,17 +313,22 @@ mod tests {
     }
     #[test]
     fn public_scanner_caps_pattern_matches() {
-        let mut b = bundle("#a > 1000");
-        Arc::make_mut(&mut b.rules).first_mut().unwrap().text =
-            r#"rule sample { strings: $a="a" condition: #a > 1000 }"#.into();
-        let compiled = b.compile().unwrap();
-        let mut scanner = compiled.scanner().unwrap();
-        assert!(
-            scanner
-                .scan(&vec![b'a'; MAX_MATCHES + 1], Duration::from_secs(5))
-                .unwrap()
-                .is_empty()
-        );
+        for (condition, matches, expected_hits) in [("#a == 1000", 1000, 1), ("#a > 1000", 1001, 0)]
+        {
+            let mut b = bundle(condition);
+            Arc::make_mut(&mut b.rules).first_mut().unwrap().text =
+                format!(r#"rule sample {{ strings: $a="a" condition: {condition} }}"#);
+            let compiled = b.compile().unwrap();
+            let mut scanner = compiled.scanner().unwrap();
+            assert_eq!(
+                scanner
+                    .scan(&vec![b'a'; matches], Duration::from_secs(5))
+                    .unwrap()
+                    .len(),
+                expected_hits,
+                "{matches} matches with {condition}"
+            );
+        }
     }
     #[test]
     fn private_strings_and_version() {
