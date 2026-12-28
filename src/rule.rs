@@ -322,7 +322,10 @@ impl Rule {
         self.os
     }
 
-    /// Returns the prefilter literal, which the engine does not use.
+    /// Returns the informational prefilter literal, which the engine does not use.
+    ///
+    /// Source converters compute it before adding path and invocation
+    /// alternatives; matching those alternatives need not contain it.
     #[must_use]
     pub fn prefilter(&self) -> Option<&[u8]> {
         self.prefilter.as_deref()

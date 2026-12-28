@@ -1,4 +1,4 @@
-//! Synthetic source rules and zip files; no upstream rule text is stored here.
+//! Offline archives, synthetic rules and selected upstream Linux detections.
 
 mod common;
 
@@ -2465,5 +2465,426 @@ fn header_nulls_in_alternative_maps_preserve_other_conditions() {
             };
             assert_eq!(matches(&c, &request), expected);
         }
+    }
+}
+
+fn linux_event(
+    image: Option<&str>,
+    command: &str,
+    parent: &str,
+    parent_command: &str,
+) -> TestEvent {
+    let mut event = TestEvent::new(RawEventKind::ProcessCreate)
+        .os(OsFamily::Linux)
+        .text("command_line", &[command])
+        .text("parent_image", &[parent])
+        .text("parent_command_line", &[parent_command]);
+    if let Some(image) = image {
+        event = event.text("image", &[image]);
+    }
+    event
+}
+
+#[test]
+fn linux_image_alternatives_match_only_whole_names_and_allowed_invocations() {
+    for (condition, images) in [
+        (
+            "{Image|endswith: /rm}",
+            vec!["/usr/bin/rm", "/usr/bin/gnurm"],
+        ),
+        (
+            "{Image: /usr/bin/id}",
+            vec!["/usr/bin/id", "/usr/lib/cargo/bin/coreutils/id"],
+        ),
+        (
+            "{Image|endswith: /bin/cat}",
+            vec!["/bin/cat", "/usr/lib/cargo/bin/coreutils/cat"],
+        ),
+        ("{Image: '*/rm'}", vec!["/usr/bin/rm", "/usr/bin/gnurm"]),
+    ] {
+        let conversion = convert_one(&simple(
+            "x",
+            "{product: linux, category: process_creation}",
+            condition,
+            "selection",
+        ));
+        let compiled = compile(conversion.rules).unwrap();
+        for image in images {
+            assert!(
+                !matched_ids(&compiled, &linux_event(Some(image), image, "", ""), &[]).is_empty(),
+                "{condition} {image}"
+            );
+        }
+        for image in [
+            "/usr/bin/gnurmdir",
+            "/usr/bin/xgnurm",
+            "/opt/gnu/rm-helper",
+            "/home/a/coreutils/id",
+        ] {
+            assert!(
+                matched_ids(&compiled, &linux_event(Some(image), image, "", ""), &[]).is_empty(),
+                "{condition} {image}"
+            );
+        }
+    }
+    for field in ["Image", "ParentImage"] {
+        let conversion = convert_one(&simple(
+            "x",
+            "{product: linux, category: process_creation}",
+            &format!("{{{field}|endswith: /nc}}"),
+            "selection",
+        ));
+        let compiled = compile(conversion.rules).unwrap();
+        for (command, matched) in [
+            ("nc -l 1", true),
+            ("/bin/nc -l 1", true),
+            ("nc", true),
+            ("/usr/bin/nc", true),
+            ("/sbin/nc", true),
+            ("/usr/sbin/nc", true),
+            ("ncat -l", false),
+            ("echo nc", false),
+            ("/tmp/nc", false),
+            ("x/nc", false),
+            ("nc\t-l", false),
+            ("/bin/sub/nc", false),
+            ("NC -l", true),
+        ] {
+            let event = if field == "Image" {
+                linux_event(Some("/usr/bin/nc.openbsd"), command, "", "")
+            } else {
+                linux_event(Some("/bin/true"), "true", "/usr/bin/nc.openbsd", command)
+            };
+            assert_eq!(
+                !matched_ids(&compiled, &event, &[]).is_empty(),
+                matched,
+                "{field} {command}"
+            );
+        }
+        for busybox in ["/bin/busybox", "/usr/bin/busybox"] {
+            let event = if field == "Image" {
+                linux_event(Some(busybox), "nc", "", "")
+            } else {
+                linux_event(Some("/bin/true"), "true", busybox, "nc")
+            };
+            assert!(matched_ids(&compiled, &event, &[]).is_empty());
+        }
+        let missing = if field == "Image" {
+            linux_event(None, "nc", "", "")
+        } else {
+            TestEvent::new(RawEventKind::ProcessCreate)
+                .os(OsFamily::Linux)
+                .text("parent_command_line", &["nc"])
+        };
+        assert!(matched_ids(&compiled, &missing, &[]).is_empty());
+    }
+    for (condition, command, expected) in [
+        ("{Image|endswith: /sh}", "-sh", true),
+        ("{Image|endswith|cased: /sh}", "SH", false),
+        ("{Image|endswith: /sh}", "SH", true),
+        ("{Image: '/bin/n.c+[x]'}", "n.c+[x]", true),
+        ("{Image: '/bin/n.c+[x]'}", "nXcccx", false),
+        ("{Image|expand: '/bin/n\\%'}", "n%", true),
+    ] {
+        let c = convert_one(&simple(
+            "x",
+            "{product: linux, category: process_creation}",
+            condition,
+            "selection",
+        ));
+        let compiled = compile(c.rules).unwrap();
+        assert_eq!(
+            !matched_ids(
+                &compiled,
+                &linux_event(Some("/opt/other"), command, "", ""),
+                &[]
+            )
+            .is_empty(),
+            expected,
+            "{condition} {command}"
+        );
+    }
+}
+
+#[test]
+fn linux_real_file_exclusions_do_not_trust_invoked_names() {
+    for negative in ["Image|endswith: /rm", "Image|endswith|neq: /rm"] {
+        let condition = if negative.contains("neq") {
+            "selection"
+        } else {
+            "not selection"
+        };
+        let c = convert_one(&simple(
+            "x",
+            "{product: linux, category: process_creation}",
+            &format!("{{{negative}}}"),
+            condition,
+        ));
+        let compiled = compile(c.rules).unwrap();
+        for (image, command, expected) in [
+            ("/usr/bin/rm", "rm", false),
+            ("/usr/bin/gnurm", "rm", false),
+            ("/opt/other", "rm", true),
+        ] {
+            assert_eq!(
+                !matched_ids(&compiled, &linux_event(Some(image), command, "", ""), &[]).is_empty(),
+                expected
+            );
+        }
+    }
+}
+
+// Detection sections copied verbatim from SigmaHQ r2026-07-01 (DRL-1.1).
+// 30aed7b6 and 2953194b are from the tag's rules, absent from the release zip.
+#[test]
+fn upstream_linux_rules_accept_real_paths_and_invoked_names() {
+    let fixtures: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(include_str!("fixtures/sigma-linux.json")).unwrap();
+    let cases = [
+        ("36388120", "/usr/bin/dash", "sh stop kesl", "", ""),
+        ("7f734ed0", "/usr/bin/nc.openbsd", "nc -e /bin/sh", "", ""),
+        (
+            "ea3ecad2",
+            "/usr/bin/nc.openbsd",
+            "nc -z host",
+            "",
+            "bash -i",
+        ),
+        (
+            "ea3ecad2",
+            "/usr/bin/nc.openbsd",
+            "netcat -z host",
+            "",
+            "bash -i",
+        ),
+        ("86157017", "/usr/bin/vim.basic", "vi /etc/hosts", "", ""),
+        ("86157017", "/usr/bin/vim.basic", "vim /etc/hosts", "", ""),
+        ("7ab8f73a", "/usr/bin/vim.basic", "vi -c /bin/sh", "", ""),
+        ("7ab8f73a", "/usr/bin/vim.basic", "vim -c /bin/sh", "", ""),
+        ("7ab8f73a", "/usr/bin/vim.basic", "rvim -c /bin/sh", "", ""),
+        (
+            "7ab8f73a",
+            "/usr/bin/vim.basic",
+            "vimdiff -c /bin/sh",
+            "",
+            "",
+        ),
+        (
+            "818f7b24",
+            "/usr/sbin/xtables-nft-multi",
+            "iptables -L",
+            "/usr/sbin/nginx",
+            "nginx",
+        ),
+        (
+            "818f7b24",
+            "/usr/lib/cargo/bin/coreutils/cat",
+            "cat /etc/passwd",
+            "/usr/sbin/nginx",
+            "nginx",
+        ),
+        (
+            "818f7b24",
+            "/usr/lib/cargo/bin/coreutils/uname",
+            "uname -a",
+            "/usr/sbin/nginx",
+            "nginx",
+        ),
+        (
+            "3fcc9b35",
+            "/usr/bin/gnurm",
+            "rm -f /var/log/syslog",
+            "",
+            "",
+        ),
+        (
+            "3fcc9b35",
+            "/usr/bin/gnucp",
+            "cp /dev/null /var/log/syslog",
+            "",
+            "",
+        ),
+        (
+            "3fcc9b35",
+            "/usr/bin/gnumv",
+            "mv /var/log/syslog /tmp/x",
+            "",
+            "",
+        ),
+        ("80915f59", "/usr/bin/gnurm", "rm -f /var/log/x", "", ""),
+        (
+            "1182f3b3",
+            "/usr/bin/gnurm",
+            "rm /home/a/.bash_history",
+            "",
+            "",
+        ),
+        (
+            "fa4aaed5",
+            "/usr/bin/gnucp",
+            "cp /etc/shadow /tmp/x",
+            "",
+            "",
+        ),
+        ("30aed7b6", "/usr/bin/gnurm", "rm /tmp/x", "", ""),
+        (
+            "2953194b",
+            "/usr/lib/cargo/bin/coreutils/dd",
+            "dd if=/dev/zero of=/tmp/x",
+            "",
+            "",
+        ),
+        (
+            "8c1a5675",
+            "/usr/bin/gawk",
+            "awk 'BEGIN {system(\"/bin/sh\")}'",
+            "",
+            "",
+        ),
+        (
+            "3f0f5957",
+            "/usr/bin/python3.12",
+            "python3 -m http.server",
+            "",
+            "",
+        ),
+        (
+            "c4042d54",
+            "/usr/bin/python3.12",
+            "python3 -c 'import pty; pty.spawn(\"/bin/sh\")'",
+            "",
+            "",
+        ),
+        (
+            "2d2f44ff",
+            "/usr/bin/python3.12",
+            "python3 -c 'import os; os.system(\"/bin/sh\")'",
+            "",
+            "",
+        ),
+        ("297241f3", "/usr/bin/dash", "sh", "/usr/bin/rsync", "rsync"),
+        ("2fade0b6", "/usr/bin/dash", "sh", "/tmp/x", "x"),
+        (
+            "30bcce26",
+            "/usr/bin/dash",
+            "sh -c 'cp /tmp/x /tmp/y'",
+            "",
+            "",
+        ),
+    ];
+    for (id, image, command, parent, parent_command) in cases {
+        let c = convert_one(fixtures.get(id).unwrap());
+        assert_accepted(&c, 1);
+        let compiled = compile(c.rules).unwrap();
+        assert!(
+            !matched_ids(
+                &compiled,
+                &linux_event(Some(image), command, parent, parent_command),
+                &[]
+            )
+            .is_empty(),
+            "{id} {command}"
+        );
+        // Traditional executable paths still satisfy the same conditions.
+        let name = command.split(' ').next().unwrap();
+        let traditional = if id == "2953194b" {
+            "/bin/dd".into()
+        } else {
+            format!("/usr/bin/{name}")
+        };
+        assert!(
+            !matched_ids(
+                &compiled,
+                &linux_event(Some(&traditional), command, parent, parent_command),
+                &[]
+            )
+            .is_empty(),
+            "traditional {id} {command}"
+        );
+    }
+    for (id, command, parent_case) in [
+        ("30bcce26", "sh -c 'cp /tmp/x /tmp/y'", false),
+        ("6419afd1", "chmod +x /tmp/x", false),
+        ("80915f59", "rm -f /var/log/x", false),
+        ("86157017", "vi /etc/hosts", false),
+        ("297241f3", "sh", true),
+    ] {
+        let compiled = compile(convert_one(fixtures.get(id).unwrap()).rules).unwrap();
+        for busybox in ["/bin/busybox", "/usr/bin/busybox"] {
+            let event = if parent_case {
+                linux_event(Some("/usr/bin/dash"), command, busybox, "rsync")
+            } else {
+                linux_event(Some(busybox), command, "", "")
+            };
+            assert!(
+                matched_ids(&compiled, &event, &[]).is_empty(),
+                "busybox {id} {busybox}"
+            );
+        }
+    }
+    let compiled = compile(convert_one(fixtures.get("80915f59").unwrap()).rules).unwrap();
+    for (image, expected) in [
+        ("/usr/bin/rm", false),
+        ("/usr/bin/gnurm", false),
+        ("/opt/other", true),
+    ] {
+        let event = linux_event(Some(image), "rm -f /var/log/sysstat/x", "", "");
+        assert_eq!(
+            !matched_ids(&compiled, &event, &[]).is_empty(),
+            expected,
+            "legitimate filter {image}"
+        );
+    }
+    let compiled = compile(convert_one(fixtures.get("3be619f4").unwrap()).rules).unwrap();
+    for command in [
+        "iptables -F ufw-logging-deny",
+        "ip6tables -F ufw6-logging-deny",
+    ] {
+        assert!(
+            matched_ids(
+                &compiled,
+                &linux_event(Some("/usr/sbin/xtables-nft-multi"), command, "", ""),
+                &[]
+            )
+            .is_empty()
+        );
+        assert!(
+            !matched_ids(
+                &compiled,
+                &linux_event(Some("/usr/sbin/xtables-legacy-multi"), command, "", ""),
+                &[]
+            )
+            .is_empty()
+        );
+    }
+}
+
+#[test]
+fn agentic_linux_rules_share_image_alternatives() {
+    let rule = simple(
+        "agentic",
+        "{product: linux, category: process_creation}",
+        "{Image: /bin/rm}",
+        "selection",
+    );
+    let bytes = archive(
+        &[("wrapper/sigma/linux.yml", rule.as_bytes())],
+        SHA,
+        &[Some(MTIME)],
+    );
+    let c = convert_agentic_attack_detections(&bytes, None, &Blocklist::default()).unwrap();
+    assert_accepted(&c, 1);
+    assert_eq!(
+        c.rules.first().unwrap().source(),
+        Source::AgenticAttackDetections
+    );
+    let compiled = compile(c.rules).unwrap();
+    for (image, command) in [
+        ("/usr/bin/gnurm", "gnurm /tmp/x"),
+        ("/opt/other", "rm /tmp/x"),
+    ] {
+        assert!(
+            !matched_ids(&compiled, &linux_event(Some(image), command, "", ""), &[]).is_empty()
+        );
     }
 }

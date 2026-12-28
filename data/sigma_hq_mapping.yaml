@@ -24,7 +24,14 @@
 # no_input_kind_macos if its product is macos and as no_input_kind otherwise.
 # In entries with os macos, equality and startswith conditions on image,
 # parent_image and target_filename also accept a /tmp, /var or /etc value
-# under /private; the converter does this, not the table.
+# under /private. In entries with os linux, equality and endswith image and
+# parent_image conditions also accept GNU-prefixed rm/cp/mv/df/true paths and
+# /usr/lib/cargo/bin/coreutils paths for names directly under /bin or /usr/bin.
+# Records hold the actual executable reached through distribution symlinks.
+# Positive non-all, non-neq conditions also accept the invoked name in the
+# first command_line (or parent_command_line) word, where that field exists,
+# excluding busybox. Negated identifiers and the documented ufw rule exception
+# keep only real-file alternatives. The converter does this, not the table.
 # YAML aliases share data only.
 
 - logsource: {"category": "proxy"}
