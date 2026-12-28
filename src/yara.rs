@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{BundleError, VERSION};
 
-pub(crate) const MAX_MATCHES: usize = 1_000; // Unmeasured starting limit.
+include!("yara_limits.rs");
 const MAGIC: &[u8; 8] = b"YARACBDL";
 
 /// Severity derived from a YARA-Forge score.

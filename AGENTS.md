@@ -716,6 +716,11 @@ verification must not be disabled.
   the run summary. It distinguishes TLS handshake, certificate and TCP
   failures without retaining signed URLs or exception text. Identified
   handshake refusals are not retried.
+- `.github/daily/yara.py` invokes Docker toward `mcr.microsoft.com` to
+  obtain the digest-pinned official .NET SDK image. Docker exposes no
+  supported-group setting and retains library defaults. Acquisition and
+  export failures appear in `yara-scan.json` and the run summary; raw
+  Docker diagnostics stay private.
 - `.github/daily/snort.py` invokes Docker to obtain the pinned Alpine
   image from Docker Hub, including registry authentication and content
   redirects. `.github/daily/snort.Dockerfile` obtains locked APKs from

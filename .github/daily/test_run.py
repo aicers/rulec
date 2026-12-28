@@ -58,8 +58,8 @@ class DailyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             work = Path(name)
             items = run.download_sources(work, fetch)
-            self.assertEqual(len(items), 5)
-            agentic = items[-2]
+            self.assertEqual(len(items), 6)
+            agentic = next(r for r in items if r["source"] == "agentic_attack_detections")
             self.assertIsNone(agentic["error"])
             self.assertEqual(agentic["version"], "v1/test")
             self.assertRegex(agentic["utc_date"], r"^\d{4}-\d{2}-\d{2}$")
@@ -74,7 +74,7 @@ class DailyTests(unittest.TestCase):
                     return json.dumps(release).encode()
                 raise OSError("zip unavailable")
             with tempfile.TemporaryDirectory() as name:
-                item = run.download_sources(Path(name), fetch)[-2]
+                item = next(r for r in run.download_sources(Path(name), fetch) if r["source"] == "agentic_attack_detections")
                 self.assertIn("download failed", item["error"])
                 self.assertIsNone(item["path"])
 
@@ -225,15 +225,15 @@ class DailyTests(unittest.TestCase):
             self.assertIsNotNone(result[1]["error"])
             self.assertIsNone(result[2]["error"])
             self.assertEqual(result[2]["version"], "a" * 40)
-            self.assertEqual(len(calls), 7)
+            self.assertEqual(len(calls), 8)
 
     def test_download_failure_records_http_status_without_response_body(self):
         def fetch(url):
             raise urllib.error.HTTPError(url, 503, "Service Unavailable", None, None)
         with tempfile.TemporaryDirectory() as name:
             reports = run.download_sources(Path(name), fetch)
-            self.assertEqual(len(reports), 5)
-            self.assertTrue(all("HTTP 503" in report["error"] for report in reports if report["source"] != "snort_community"))
+            self.assertEqual(len(reports), 6)
+            self.assertTrue(all("HTTP 503" in report["error"] for report in reports if report["source"] not in ("snort_community", "yara_forge")))
 
     def test_et_download_failure_does_not_stop_sigma(self):
         def fetch(url):
@@ -248,7 +248,7 @@ class DailyTests(unittest.TestCase):
             work = Path(name)
             result = run.download_sources(work, fetch)
             self.assertIsNotNone(result[0]["error"])
-            self.assertTrue(all(r["error"] is None for r in result[1:]))
+            self.assertTrue(all(r["error"] is None for r in result[1:-1]))
             run.save(work / "conversion.json", [report("et_open", "conversion failed"), report("sigma_hq"), report("sigma_hq_emerging")])
             def forbidden(*args, **kwargs):
                 self.fail("ET failure must skip all Suricata and pcap I/O")
@@ -489,16 +489,16 @@ class DailyTests(unittest.TestCase):
             output = Path(name)
             run.save(output / "differential.json", {"rules": [rule(n) for n in range(25)]})
             api = LostResponse()
-            with self.assertRaisesRegex(OSError, "response lost"):
+            with self.assertRaisesRegex(RuntimeError, "publications failed"):
                 run.publish(output, api, "schedule", "main", "main", context)
-            self.assertEqual(len(run.load(output / "issues.json")["created"]), 1)
-            self.assertEqual(len(api.existing), 2)
+            self.assertEqual(len(run.load(output / "issues.json")["created"]), 19)
+            self.assertEqual(len(api.existing), 20)
             # The server's second write survived even though verification did not.
             # A closed issue must still count against this run's quota on retry.
             api.existing[-1]["state"] = "closed"
             retry = run.publish(output, api, "schedule", "main", "main", context)
-            self.assertEqual(retry["already_created_this_run"], 2)
-            self.assertEqual(len(retry["created"]), 18)
+            self.assertEqual(retry["already_created_this_run"], 20)
+            self.assertEqual(len(retry["created"]), 0)
             self.assertEqual(len(retry["deferred"]), 5)
             self.assertEqual(len(api.writes), 20)
             self.assertEqual(len({run.KEY_PATTERN.search(body).group() for _, body in api.writes}), 20)

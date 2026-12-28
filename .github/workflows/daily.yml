@@ -47,24 +47,27 @@ jobs:
       - name: Test workflow orchestration without network
         run: python3 -m unittest discover -s .github/daily -p 'test_*.py'
       - name: Build offline tool
-        run: cargo build --release --example daily --features endpoint
-      - name: Download all five sources independently
+        run: cargo build --release --example daily --features endpoint,yara
+      - name: Download all six sources independently
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/daily/run.py download
+        run: python3 .github/daily/run.py download --work "${{ runner.temp }}/daily-work"
       - name: Convert and audit all sources independently
-        run: target/release/examples/daily convert daily-work daily-results
+        run: target/release/examples/daily convert "${{ runner.temp }}/daily-work" daily-results
+      - name: Scan pinned benign image independently
+        run: python3 .github/daily/run.py yara --work "${{ runner.temp }}/daily-work"
       - name: Replay verified pcaps
         env:
           SOURCE_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: python3 .github/daily/run.py suricata
+        run: python3 .github/daily/run.py suricata --work "${{ runner.temp }}/daily-work"
       - name: Compare by pcap, flow and sid
-        run: target/release/examples/daily compare daily-work daily-results
+        run: target/release/examples/daily compare "${{ runner.temp }}/daily-work" daily-results
       - name: Compare Snort Community independently
-        run: python3 .github/daily/run.py snort
+        run: python3 .github/daily/run.py snort --work "${{ runner.temp }}/daily-work"
       - name: Compare scheduled baselines and summarize
         env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: python3 .github/daily/run.py finish
@@ -78,6 +81,9 @@ jobs:
           retention-days: 90
           overwrite: true
           if-no-files-found: error
+      - name: Remove private inputs
+        if: ${{ always() }}
+        run: rm -rf "${{ runner.temp }}/daily-work"
       - name: Assert source, pcap and coverage checks
         run: |
           python3 - <<'PY'

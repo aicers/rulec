@@ -416,7 +416,7 @@ class OrchestrationTests(unittest.TestCase):
                 with self.subTest(kind=kind, wrapped=wrapped), tempfile.TemporaryDirectory() as name:
                     def fetch(url):
                         raise error
-                    result = run.download_sources(Path(name), fetch)[-1]
+                    result = next(r for r in run.download_sources(Path(name), fetch) if r["source"] == "snort_community")
                     self.assertEqual(result["snort_download_failure"], kind)
                     self.assertEqual(result["error"], run.SNORT_DOWNLOAD_FAILURES.get(kind, "Snort Community download failed"))
                     self.assertNotIn("PRIVATE", json.dumps(result))
@@ -657,7 +657,7 @@ class OrchestrationTests(unittest.TestCase):
             raise ValueError("other source")
         with tempfile.TemporaryDirectory() as name:
             items = run.download_sources(Path(name), fetch)
-            community = items[-1]
+            community = next(r for r in items if r["source"] == "snort_community")
             self.assertIsNone(community["error"])
             self.assertIsNotNone(community["now"])
             self.assertEqual(community["path"], "snort.tar.gz")

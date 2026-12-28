@@ -18,7 +18,8 @@ converts the **tag source zip**, including Sigma rules and
 `iocs/indicators.csv`. Its `utc_date` input fixes the UTC date used for
 indicator expiry; the downloader records today's UTC date. See the
 [agentic source contract and pinned replay](agentic-attacks.md).
-Archives remain in the runner's working directory.
+Archives and bundles remain in the runner's temporary directory until the
+workflow's final cleanup.
 The Rust example consumes local files; the library and Rust tests never
 make network requests. Only development dependencies support the example.
 GitHub API metadata requests use the job's read-only token to avoid the
@@ -647,12 +648,15 @@ root:
 sudo apt-get install -y suricata=1:7.0.3-1build3
 python3 -m unittest discover -s .github/daily -p 'test_*.py'
 cargo test
-cargo build --release --example daily --features endpoint
-python3 .github/daily/run.py download
-target/release/examples/daily convert daily-work daily-results
-python3 .github/daily/run.py suricata
-target/release/examples/daily compare daily-work daily-results
-python3 .github/daily/run.py snort
+cargo build --release --example daily --features endpoint,yara
+daily_input=$(mktemp -d)
+trap 'rm -rf "$daily_input"' EXIT
+python3 .github/daily/run.py download --work "$daily_input"
+target/release/examples/daily convert "$daily_input" daily-results
+python3 .github/daily/run.py yara --work "$daily_input"
+python3 .github/daily/run.py suricata --work "$daily_input"
+target/release/examples/daily compare "$daily_input" daily-results
+python3 .github/daily/run.py snort --work "$daily_input"
 python3 .github/daily/run.py finish
 python3 -c 'import json; raise SystemExit(int(json.load(open("daily-results/status.json"))["failed"]))'
 ```
@@ -683,3 +687,114 @@ equal the number of converted input rules; the example fails on any mismatch.
 The visible daily report also includes this endpoint summary, including rejection
 identities. The conversion summary is preserved if endpoint conversion fails.
 This accounts for endpoint targeting separately from upstream conversion.
+
+## YARA-Forge core and benign files
+
+The sixth source downloads `yara-forge-rules-core.zip` from the latest
+`YARAHQ/yara-forge` GitHub release. An API `digest`, when present, must
+match SHA-256. The fixed download clock is passed to version inspection;
+conversion runs separately. The audit counts declarations directly in the
+archive (including private rules, excluding includes), then requires
+`input = accepted + retained private + dropped`. Reports include rejection
+counts, conversion seconds, whole-bundle `compile_time` seconds and changes
+from the scheduled baseline. Fixed download categories preserve TLS,
+certificate, TCP, HTTP, missing-asset and digest-mismatch failures through
+the source report and summary without publishing raw diagnostics.
+
+For every retained rule, including private dependencies, the preceding
+repository comment's `LICENSE` text is classified as DRL 1.1, BSD, Apache
+2.0, GPL-3.0, MIT or `unknown`. Classification recognizes short license
+identifiers case-insensitively (including Apache 2.0/Apache-2.0, GPLv3
+and common BSD names), known headings and standard grant/redistribution
+wording in the
+primary heading or opening grant. Later third-party notices do not determine
+the primary license. Duplicate rule IDs retain the first declaration's
+repository and license context, matching conversion.
+Unversioned Apache/GPL, LGPL-3.0, AGPL-3.0 and Apache License 1.1
+remain unknown. Missing text is unknown. Counts and baseline
+changes are reported; unknown licenses do not discard rules. Repository
+and license-text hash identify unknown-license candidates. Conditions that
+compare string match counts with constants at least the scanner's shared
+1,000-match limit are reported, including reversed comparisons, integer and
+floating-point arithmetic, bitwise operations, unary minus, parentheses,
+hexadecimal and KB constants and loops over strings. Expressions depending
+on file contents, loop variables or external values are not constants.
+Arithmetic overflow and division by zero do not produce findings.
+Shifts follow YARA-X: left shifts discard high bits, signed right shifts
+extend the sign, and shifts by 64 or more yield zero.
+File-size comparisons do not count.
+These findings also do not discard rules or fail the run.
+
+The benign corpus is the official `mcr.microsoft.com/dotnet/sdk` image,
+pinned to a Linux amd64 manifest digest in `.github/daily/yara.py` (`IMAGE`).
+Docker pulls that exact digest, creates a disposable container and exports
+its filesystem without starting it. Every DLL and PowerShell
+`.ps1`, `.psm1`, `.psd1` file, including links resolved inside the archive,
+is scanned with the day's complete bundle.
+DLLs use their first 128 KiB. PowerShell BOM encodings are first converted
+to UTF-8 without the BOM, then limited to the last complete character
+within 128 KiB. Enough encoded input is retained to fill that decoded
+prefix; malformed input encountered during decoding fails the file.
+Each scan has a five-second deadline. The report
+records the image digest, counts for both file kinds, and matching IDs,
+complete authors, logic hashes, paths and counts.
+
+To update the image, select an official SDK tag, query its manifest at
+`mcr.microsoft.com/v2/dotnet/sdk/manifests/TAG`, select the Linux amd64
+manifest digest and replace `IMAGE` in a reviewed PR. Run the offline tests
+and the PR daily check, inspect both nonzero file counts and all findings,
+and record the new digest and results in the PR. A missing pinned image is
+a failure; the job never substitutes a tag or another digest.
+
+Download, version, conversion, accounting and whole-bundle compilation
+failures fail the source. Image acquisition/export, an empty DLL or
+PowerShell corpus, any file read/decode/scan error or timeout fail the
+benign check. File errors are collected by path while the remaining files
+continue to be scanned. Absolute links resolve against the image root;
+unresolvable links fail extraction and report their image path. Source failure
+skips only its benign check, with a reason.
+ET, Snort and other source failures preserve YARA candidates and results.
+
+Known limitations: there is no deadline for the complete corpus scan, and
+symbolic links in intermediate path directories are not resolved.
+
+YARA issues use `<!-- rulec-yara:KIND:SHA256 -->`, with kinds `benign`,
+`cap`, `license`. The first two hash the rule ID and metadata `logic_hash`,
+falling back to rule-text SHA-256 only when absent. Repository commit/date
+changes therefore do not repeat an issue. License issues hash repository
+and license-text hash. Open and closed issues both suppress duplicates.
+Existing ET/Snort markers remain recognized. All sources share the limit
+of twenty issues per run, including reruns. Only default-branch scheduled
+runs publish; PRs produce a candidate plan. Complete authors are inside
+JSON code fences to prevent mentions, with backticks escaped. Issue titles
+distinguish rules by marker digest (benign), ID (cap), or repository (license).
+Issues and summaries show total path counts and at most ten paths within a
+4,096-character JSON path budget per finding; full lists remain in the
+report artifacts. The entire run summary is bounded to 1,048,576 UTF-8
+bytes. Within that limit, existing source reports keep their full lists
+and original JSON formatting, including one-line classification counts.
+Only oversized summaries shorten lists: YARA lists first, longest first,
+then other lists, retaining counts, complete sampled entries and omitted
+counts. If still oversized, individual strings over 2,000 characters are
+marked as truncated; sampled authors remain complete. The final fallback
+points to the artifacts and preserves source results, versions, failure
+reasons and the image digest. Full artifacts and issue markers are unchanged.
+A publication failure is
+recorded by marker in `issues.json`; remaining planned candidates are tried
+before the issue job fails.
+
+Public outputs contain only IDs, authors, logic hashes (or fallback
+hashes), discard reasons, counts, times, versions, run URLs, repositories,
+license URLs/kinds/text hashes, image digest and file paths. Source text,
+archives, serialized bundles and image files stay in temporary storage and
+are deleted after execution. Compiler diagnostics are never published.
+
+For a local run, build `cargo build --release --example daily --features
+endpoint,yara`. Use an external temporary directory for inputs, download
+sources with `run.py download --work DIR`, convert with
+`target/release/examples/daily convert DIR daily-results`, then run
+`python3 .github/daily/run.py yara --work DIR`. Remove `DIR` afterwards.
+Docker must be available; no container is executed. Orchestration fixtures
+run without network or containers using
+`python3 -m unittest discover -s .github/daily -p 'test_*.py'`; Rust audit
+fixtures run with `cargo test --example daily --features yara`.
