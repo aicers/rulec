@@ -236,6 +236,7 @@ mod tests {
         Expr::Leaf(Leaf {
             field: name.to_string(),
             test: Test::Any,
+            outline_selected: true,
         })
     }
 

@@ -698,6 +698,7 @@ fn request_header_nulls(expr: &mut Expr) -> bool {
         Expr::Leaf(Leaf {
             field,
             test: Test::Null,
+            ..
         }) => {
             let header = match field.as_str() {
                 "referer" => "Referer",
@@ -709,6 +710,7 @@ fn request_header_nulls(expr: &mut Expr) -> bool {
                 Expr::Leaf(Leaf {
                     field: REQUEST_HEADER_NAMES.into(),
                     test,
+                    outline_selected: true,
                 })
             };
             let present = names(Test::Str(StrPattern {

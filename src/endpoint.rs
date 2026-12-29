@@ -861,6 +861,7 @@ mod tests {
         // and expression depth limits.
         let wildcard = Expr::Leaf(crate::expr::Leaf {
             field: "image".into(),
+            outline_selected: true,
             test: Test::Str(StrPattern {
                 pieces: vec![Piece::AnyStr, Piece::AnyStr],
                 cased: false,
@@ -880,6 +881,7 @@ mod tests {
         );
         let oversized_value = Expr::Leaf(crate::expr::Leaf {
             field: "image".into(),
+            outline_selected: true,
             test: Test::Str(StrPattern {
                 pieces: vec![Piece::Lit(vec![b'a'; MAX_VALUE_BYTES + 1])],
                 cased: false,
@@ -903,6 +905,7 @@ mod tests {
         rule.detection = Expr::and(vec![
             Expr::Leaf(crate::expr::Leaf {
                 field: "image".into(),
+                outline_selected: true,
                 test: Test::Str(StrPattern {
                     pieces: vec![Piece::Lit(vec![b'a'; MAX_VALUE_BYTES + 1])],
                     cased: false,
@@ -910,6 +913,7 @@ mod tests {
             }),
             Expr::Leaf(crate::expr::Leaf {
                 field: "image".into(),
+                outline_selected: true,
                 test: Test::Regex(RegexPattern {
                     expr: "(?=a)".into(),
                     content_chain: None,

@@ -1,8 +1,8 @@
 //! Synthetic rules exercising the public outline contract.
 mod common;
 
-use common::{rule_text, rule_text_with};
-use rulec::{Os, OutlineCondition as C, OutlineText, Rule, RuleBundle, Source};
+use common::{TestEvent, matched_ids, rule_text, rule_text_with};
+use rulec::{Os, OutlineCondition as C, OutlineText, Rule, RuleBundle, Source, compile};
 
 fn text(value: &str, open_start: bool, open_end: bool, cased: bool) -> C {
     C::Text(OutlineText {
@@ -33,7 +33,11 @@ fn wrap(mut condition: C, nots: usize) -> C {
 }
 
 fn assert_case(key: &str, value: &str, positive: C, negative: C) {
-    for depth in [0, 1, 2, 5, 32] {
+    assert_case_depths(key, value, positive, negative, &[0, 1, 2, 5, 32]);
+}
+
+fn assert_case_depths(key: &str, value: &str, positive: C, negative: C, depths: &[usize]) {
+    for &depth in depths {
         let rule = read(key, value, depth);
         let expected = if depth == 0 { &positive } else { &negative };
         let outline = rule.outline();
@@ -194,6 +198,135 @@ fn windash_choices_and_limit() {
         panic!("missing alternatives")
     };
     assert_eq!(items.len(), 625);
+}
+
+#[test]
+fn windash_choices_survive_encoding() {
+    for (modifiers, first, alternatives) in [
+        (
+            "windash|base64",
+            "YS1i",
+            ["YS1i", "YS9i", "YeKAk2I=", "YeKAlGI=", "YeKAlWI="],
+        ),
+        (
+            "windash|utf16le|base64",
+            "YQAtAGIA",
+            ["YQAtAGIA", "YQAvAGIA", "YQATIGIA", "YQAUIGIA", "YQAVIGIA"],
+        ),
+        (
+            "windash|utf16le",
+            "a\0-\0b\0",
+            [
+                "a\0-\0b\0",
+                "a\0/\0b\0",
+                "a\0\u{13} b\0",
+                "a\0\u{14} b\0",
+                "a\0\u{15} b\0",
+            ],
+        ),
+    ] {
+        let key = format!("uri.normalized|{modifiers}");
+        let all = C::Or(
+            alternatives
+                .iter()
+                .map(|value| text(value, false, false, false))
+                .collect(),
+        );
+        // Encoded alternatives add an Or, leaving room for 31 Not nodes.
+        assert_case_depths(
+            &key,
+            "'a-b'",
+            text(first, false, false, false),
+            all,
+            &[0, 1, 2, 5, 31],
+        );
+        // Outlining selects one branch; matching still accepts every branch,
+        // both before and after serialization.
+        let rule = read(&key, "'a-b'", 0);
+        let fields = rule.fields();
+        let prefilter = rule.prefilter();
+        let bundle = RuleBundle::new(rule.source(), vec![rule.clone()]).unwrap();
+        let restored = RuleBundle::from_bytes(&bundle.to_bytes().unwrap()).unwrap();
+        assert_eq!(restored.rules().first().unwrap().fields(), fields);
+        assert_eq!(restored.rules().first().unwrap().prefilter(), prefilter);
+        for rules in [vec![rule], restored.into_rules()] {
+            let compiled = compile(rules).unwrap();
+            assert_eq!(compiled.stats().accepted(), 1);
+            for value in alternatives {
+                let event = TestEvent::http().text("uri.normalized", &[value]);
+                assert_eq!(matched_ids(&compiled, &event, &[]), ["outline"]);
+            }
+            let event = TestEvent::http().text("uri.normalized", &["different"]);
+            assert!(matched_ids(&compiled, &event, &[]).is_empty());
+        }
+    }
+    let offsets = [
+        "IC1lbm",
+        "AtZW5j",
+        "gLWVuY",
+        "IC9lbm",
+        "AvZW5j",
+        "gL2VuY",
+        "IOKAk2VuY",
+        "DigJNlbm",
+        "g4oCTZW5j",
+        "IOKAlGVuY",
+        "DigJRlbm",
+        "g4oCUZW5j",
+        "IOKAlWVuY",
+        "DigJVlbm",
+        "g4oCVZW5j",
+    ];
+    assert_case_depths(
+        "uri.normalized|windash|base64offset|contains",
+        "' -enc'",
+        C::Or(
+            offsets
+                .iter()
+                .take(3)
+                .map(|s| text(s, true, true, false))
+                .collect(),
+        ),
+        C::Or(offsets.iter().map(|s| text(s, true, true, false)).collect()),
+        &[0, 1, 2, 5, 31],
+    );
+    // Short offset forms can become Any rather than Str; their provenance
+    // must still distinguish selected and unselected windash alternatives.
+    let short_offsets = [
+        "L", "", "t", "L", "", "v", "4oCT", "KAk", "igJ", "4oCU", "KAl", "igJ", "4oCV", "KAl",
+        "igJ",
+    ];
+    let short_text = |value: &&str| {
+        if value.is_empty() {
+            C::Unread
+        } else {
+            text(value, true, true, false)
+        }
+    };
+    assert_case_depths(
+        "uri.normalized|windash|base64offset|contains",
+        "'-'",
+        C::Or(short_offsets.iter().take(3).map(short_text).collect()),
+        C::Or(short_offsets.iter().map(short_text).collect()),
+        &[0, 1, 2, 5, 31],
+    );
+    // The provenance belongs to each value, including a conjunction of values.
+    assert_eq!(
+        read("uri.normalized|windash|base64|all", "['a-b', 'c/d']", 0)
+            .outline()
+            .condition,
+        C::And(vec![
+            text("YS1i", false, false, false),
+            text("Yy1k", false, false, false)
+        ])
+    );
+    // Every dash position uses its first choice before the value is encoded.
+    assert_eq!(
+        read("uri.normalized|windash|base64", "'a-b/c'", 0)
+            .outline()
+            .condition,
+        text("YS1iLWM=", false, false, false)
+    );
 }
 
 #[test]

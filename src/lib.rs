@@ -46,6 +46,8 @@
 //! the original ASCII case behavior. Only UTF-8 text is exposed: an invalid
 //! fragment becomes `Unread` without discarding its siblings. Encoding
 //! modifiers expose the bytes they produced, interpreted as UTF-8.
+//! `windash` choices remain identifiable after encoding: outside `Not`, only
+//! the first choices are outlined, while all `base64offset` forms are retained.
 //!
 //! The following table applies at every depth. “Under `Not`” includes all
 //! descendants, even below another `Not`.
@@ -69,10 +71,7 @@
 //! prefilters, endpoint translation or detection scenarios.
 //!
 //! [`RuleBundle`] preserves the outline on round trips. Bundles remain readable
-//! only by the release that wrote them. The content provenance changes the
-//! stored format: bundle writers and readers must upgrade and deploy together
-//! with the same release containing this change. There is no older-bundle
-//! migration path.
+//! only by the release that wrote them.
 //!
 //! # Offline indicators
 //!

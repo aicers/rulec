@@ -94,6 +94,9 @@ impl Expr {
 pub(crate) struct Leaf {
     pub(crate) field: String,
     pub(crate) test: Test,
+    /// Whether this encoded alternative used the first choice of every
+    /// expanded `windash` position. Only outlining reads this flag.
+    pub(crate) outline_selected: bool,
 }
 
 /// What a field condition tests.

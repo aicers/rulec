@@ -98,6 +98,11 @@ pub(crate) fn condition(expr: &Expr, under_not: bool) -> OutlineCondition {
         Expr::And(items) | Expr::Or(items) => group(
             items
                 .iter()
+                .filter(|item| {
+                    under_not
+                        || !matches!(expr, Expr::Or(_))
+                        || !matches!(item, Expr::Leaf(leaf) if !leaf.outline_selected)
+                })
                 .map(|item| condition(item, under_not))
                 .collect(),
             matches!(expr, Expr::And(_)),
@@ -228,6 +233,7 @@ mod tests {
     fn retained_chain_below_any_negation_and_at_bundle_depth_limit() {
         let chain = Expr::Leaf(Leaf {
             field: "uri".into(),
+            outline_selected: true,
             test: Test::Regex(RegexPattern {
                 expr: "abc".into(),
                 content_chain: Some(vec![ContentFragment {

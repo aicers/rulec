@@ -206,12 +206,11 @@ fn buffer_anchors_and_pcre_remain_distinct() {
     for source in [Source::EtOpen, Source::SnortCommunity] {
         let rule = converted(source, r#"pcre:"/\x61\x62\x63/";"#);
         let outlined = rule.outline();
-        assert!(!contains(
-            &outlined.condition,
-            &text("abc", true, true, true)
-        ));
-        let expected = C::Unread;
-        assert!(contains(&outlined.condition, &expected));
+        assert_eq!(
+            outlined.condition,
+            C::And(vec![C::Or(vec![C::Unread, C::Unread]), C::Unread]),
+            "{source:?}: the PCRE must remain unread after the endpoint conditions"
+        );
         // This is exactly the expression emitted for content:"abc" with
         // depth 3; authored regexes still have no content provenance.
         let direct = Rule::from_yaml(&rule_text(
