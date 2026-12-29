@@ -4,6 +4,23 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0](https://github.com/aicers/rulec/compare/0.10.0...0.11.0) - 2026-12-29
+
+### Added
+
+- [**breaking**] expose text-only rule outlines ([#129](https://github.com/aicers/rulec/pull/129))
+
+### Fixed
+
+- match Linux executable aliases and invoked names ([#126](https://github.com/aicers/rulec/pull/126))
+- attribute daily YARA rules to their package repository and license ([#128](https://github.com/aicers/rulec/pull/128))
+- correct daily YARA header context and count alias checks ([#124](https://github.com/aicers/rulec/pull/124))
+- reject Snort Community rules requiring original header spacing ([#122](https://github.com/aicers/rulec/pull/122))
+
+### Other
+
+- *(deps)* [**breaking**] upgrade senta-protocol to 0.11.2 ([#131](https://github.com/aicers/rulec/pull/131))
+
 ## [0.10.0](https://github.com/aicers/rulec/compare/0.9.1...0.10.0) - 2026-12-28
 
 ### Upgrading
