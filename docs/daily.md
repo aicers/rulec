@@ -722,10 +722,16 @@ and common BSD names), known headings and standard grant/redistribution
 wording in the
 primary heading or opening grant. Later third-party notices do not determine
 the primary license. Duplicate rule IDs retain the first declaration's
-repository and license context, matching conversion. Only block comments whose
-first nonempty field is `Repository:` start a new context; decorative stars
-and whitespace are allowed. Line comments, prose, rule-body comments and
-strings do not change it. A new header with missing repository or license
+repository and license context, matching conversion. Only top-level block
+comments whose first nonempty line, after removing decorative stars and
+whitespace, is `YARA Rule Set` or begins with `Repository:` start a new
+context. In the usual package header `YARA Rule Set` is followed by
+`Repository Name:`, `Repository:`, other package fields and `LICENSE`; the
+`Repository:` field need not come first and is read from the lines before
+`LICENSE`. The short `/* Repository: ...` form is also recognized. Blocks
+opening with other text, even if a later line begins with `Repository:`,
+line comments, prose, rule-body comments and strings do not change the
+context. Every new header resets it: missing repository or license
 information uses `unknown` for that field instead of inheriting it.
 Unversioned Apache/GPL, LGPL-3.0, AGPL-3.0 and Apache License 1.1
 remain unknown. Missing text is unknown. Counts and baseline

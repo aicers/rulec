@@ -205,6 +205,11 @@ fn identity(rule: &rulec::YaraRule) -> Value {
     json!({"id": rule.id, "author": rule.author, "logic_hash": logic.unwrap_or_else(|| digest(rule.text.as_bytes()))})
 }
 
+// Decoration may surround a header field, as in a boxed comment.
+fn header_field(line: &str) -> &str {
+    line.trim_matches(|c: char| c == '*' || c.is_whitespace())
+}
+
 fn license(comment: &str) -> Value {
     let comment = comment.strip_prefix("/*").unwrap_or(comment);
     let comment = comment.strip_suffix("*/").unwrap_or(comment);
@@ -212,15 +217,16 @@ fn license(comment: &str) -> Value {
         .lines()
         .map(|l| l.trim().trim_start_matches('*').trim())
         .collect();
+    let marker = lines.iter().position(|l| header_field(l) == "LICENSE");
+    // License text may itself mention a repository; only package fields count.
     let repository = lines
         .iter()
-        .find_map(|l| l.strip_prefix("Repository:"))
+        .take(marker.unwrap_or(lines.len()))
+        .find_map(|l| header_field(l).strip_prefix("Repository:"))
         .map(str::trim)
         .filter(|repository| !repository.is_empty())
         .unwrap_or("unknown");
-    let text = lines
-        .iter()
-        .position(|l| *l == "LICENSE")
+    let text = marker
         .map(|n| lines[n + 1..].join("\n").trim().to_owned())
         .unwrap_or_default();
     // Only the primary heading/grant identifies the license. Later third-party
@@ -299,18 +305,18 @@ fn license(comment: &str) -> Value {
 }
 
 fn repository_header(comment: &str) -> bool {
-    // Package headers begin with a Repository field, optionally on the opening
-    // line and with decorative stars. Prose and line comments are not headers.
+    // Package headers open with the YARA-Forge title or directly with a
+    // Repository field. Any other opening line makes the block an ordinary note.
     comment
         .strip_prefix("/*")
         .and_then(|block| block.strip_suffix("*/"))
         .and_then(|block| {
             block
                 .lines()
-                .map(|line| line.trim().trim_start_matches('*').trim())
+                .map(header_field)
                 .find(|line| !line.is_empty())
         })
-        .is_some_and(|line| line.starts_with("Repository:"))
+        .is_some_and(|line| line == "YARA Rule Set" || line.starts_with("Repository:"))
 }
 
 fn validate_count(input: usize, accepted: usize, private: usize, dropped: usize) -> Result<()> {
@@ -936,9 +942,131 @@ rule missing { condition: false }"#;
         }
     }
 
+    fn convert_core(input: &Path, text: &str) -> Value {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file(
+            "packages/core/yara-rules-core.yar",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+        fs::write(input.join("rules.zip"), zip.finish().unwrap().into_inner()).unwrap();
+        convert(
+            input,
+            Some("rules.zip"),
+            Some("2026-12-28T00:00:00Z".parse().unwrap()),
+            None,
+        )
+    }
+
+    #[test]
+    fn package_headers_attribute_every_retained_rule() {
+        let rule = |id: &str| {
+            format!(
+                "rule {id} {{ meta: author=\"Synthetic\" license_url=\"L\" logic_hash=\"{id}\" strings: $a=\"synthetic {id} fixture\" condition: $a }}\n"
+            )
+        };
+        let starred = |repo: &str, license: &str| {
+            format!(
+                "/*\n * YARA Rule Set\n * Repository Name: Synthetic\n * Repository: {repo}\n * Retrieval Date: 2026-12-27\n * Number of Rules: 2\n *\n * \n * LICENSE\n * \n * {license}\n */\n"
+            )
+        };
+        let known = [
+            "/*\n * YARA-Forge YARA Rule Package\n * Name: core\n * Creation Date: 2026-12-27\n */\n",
+            &starred("synthetic/first", "MIT License"),
+            "private ",
+            &rule("helper"),
+            &rule("duplicate"),
+            // The second supported decoration has no stars.
+            "/*\nYARA Rule Set\nRepository Name: Synthetic\nRepository: synthetic/second\n\nLICENSE\n\nBSD License\n*/\n",
+            &rule("second"),
+            &rule("duplicate"),
+            "/* An ordinary note.\n * YARA Rule Set\n * Repository: synthetic/note\n * LICENSE\n * custom\n */\n",
+            "/* YARA Rule Set notes\nRepository: synthetic/prose */\n// YARA Rule Set\n// Repository: synthetic/line\n",
+            "rule inside { meta: author=\"Synthetic\" license_url=\"L\" strings: $a=\"/* YARA Rule Set */\"\n/* YARA Rule Set\nRepository: synthetic/body */\ncondition: $a }\n",
+            &rule("later"),
+            &rule("last"),
+            "/* Repository: synthetic/opening\nLICENSE\nApache 2.0\n*/\n",
+            &rule("opening"),
+        ]
+        .concat();
+        let root = tempfile::tempdir().unwrap();
+        let report = convert_core(root.path(), &known);
+        assert!(report["error"].is_null(), "{report}");
+        assert_eq!(
+            report["licenses"],
+            json!({"MIT":2,"BSD":4,"Apache 2.0":1,"DRL 1.1":0,"GPL-3.0":0,"unknown":0})
+        );
+        assert_eq!(report["private_count"], 1);
+        assert_eq!(report["unknown_licenses"], json!([]));
+        assert_eq!(report["unknown_license_rules"], json!([]));
+
+        let text = [
+            known.as_str(),
+            &starred("synthetic/custom", "synthetic custom permission"),
+            &rule("custom_one"),
+            &rule("custom_two"),
+            &starred("synthetic/restored", "GPL-3.0"),
+            &rule("restored"),
+            // A Repository field inside the license text is not the package's.
+            "/*\n * YARA Rule Set\n * Repository Name: Synthetic\n * LICENSE\n * DRL 1.1\n *\n * Repository: synthetic/license-text\n */\n",
+            &rule("no_repository"),
+            "/*\n * YARA Rule Set\n */\n",
+            &rule("bare"),
+            "/***********************\n * YARA Rule Set       *\n * Repository: synthetic/boxed *\n ***********************/\n",
+            &rule("boxed"),
+        ]
+        .concat();
+        let (count, contexts, _) = inspect(&text);
+        assert_eq!(count, 14);
+        for (id, repository, kind) in [
+            ("helper", "synthetic/first", "MIT"),
+            ("duplicate", "synthetic/first", "MIT"),
+            ("second", "synthetic/second", "BSD"),
+            ("inside", "synthetic/second", "BSD"),
+            ("later", "synthetic/second", "BSD"),
+            ("last", "synthetic/second", "BSD"),
+            ("opening", "synthetic/opening", "Apache 2.0"),
+            ("custom_one", "synthetic/custom", "unknown"),
+            ("custom_two", "synthetic/custom", "unknown"),
+            ("restored", "synthetic/restored", "GPL-3.0"),
+            ("no_repository", "unknown", "DRL 1.1"),
+            ("bare", "unknown", "unknown"),
+            ("boxed", "synthetic/boxed", "unknown"),
+        ] {
+            let context = contexts.get(id).unwrap();
+            assert_eq!(context["repository"], repository, "{id}");
+            assert_eq!(context["license_kind"], kind, "{id}");
+        }
+        let report = convert_core(root.path(), &text);
+        assert!(report["error"].is_null(), "{report}");
+        assert_eq!(
+            report["licenses"],
+            json!({"MIT":2,"BSD":4,"Apache 2.0":1,"DRL 1.1":1,"GPL-3.0":1,"unknown":4})
+        );
+        let groups: Vec<_> = report["unknown_licenses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|group| (&group["repository"], &group["license_hash"]))
+            .collect();
+        let empty = json!(digest(b""));
+        assert_eq!(
+            groups,
+            [
+                (&json!("synthetic/boxed"), &empty),
+                (
+                    &json!("synthetic/custom"),
+                    &json!(digest(b"synthetic custom permission"))
+                ),
+                (&json!("unknown"), &empty),
+            ]
+        );
+    }
+
     #[test]
     fn duplicate_ids_keep_first_license_and_candidates() {
-        use std::io::Write;
         for first_unknown in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let declaration = |repo: &str, license: &str| {
@@ -953,24 +1081,7 @@ rule missing { condition: false }"#;
                 if first_unknown { &unknown } else { &known },
                 if first_unknown { &known } else { &unknown }
             );
-            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-            zip.start_file(
-                "packages/core/yara-rules-core.yar",
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-            zip.write_all(text.as_bytes()).unwrap();
-            fs::write(
-                root.path().join("rules.zip"),
-                zip.finish().unwrap().into_inner(),
-            )
-            .unwrap();
-            let report = convert(
-                root.path(),
-                Some("rules.zip"),
-                Some("2026-12-28T00:00:00Z".parse().unwrap()),
-                None,
-            );
+            let report = convert_core(root.path(), &text);
             assert!(report["error"].is_null(), "{report}");
             assert_eq!(report["licenses"]["unknown"], usize::from(first_unknown));
             assert_eq!(report["licenses"]["MIT"], usize::from(!first_unknown));
@@ -1156,7 +1267,6 @@ rule custom {condition:false}"#,
 
     #[test]
     fn archive_accounting_private_drop_include_and_privacy() {
-        use std::io::Write;
         let root = tempfile::tempdir().unwrap();
         let text = r#"/* Name: core
 Creation Date: 2026-12-27 */
@@ -1174,24 +1284,7 @@ rule rejected { condition: missing_fixture_identifier }
  */
 rule counted { meta:author="@Synthetic" license_url="L" logic_hash="counted-logic" strings: $a="unique_cap_fixture_104" condition:$a and #a < 1001 }
 "#;
-        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        zip.start_file(
-            "packages/core/yara-rules-core.yar",
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
-        zip.write_all(text.as_bytes()).unwrap();
-        fs::write(
-            root.path().join("rules.zip"),
-            zip.finish().unwrap().into_inner(),
-        )
-        .unwrap();
-        let report = convert(
-            root.path(),
-            Some("rules.zip"),
-            Some("2026-12-28T00:00:00Z".parse().unwrap()),
-            None,
-        );
+        let report = convert_core(root.path(), text);
         assert!(report["error"].is_null(), "{report}");
         assert_eq!(report["input_count"], 4);
         assert_eq!(report["private_count"], 1);

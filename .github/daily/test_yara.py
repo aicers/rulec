@@ -181,6 +181,19 @@ class YaraTests(unittest.TestCase):
             fallback = self.fixture(output, logic=hashlib.sha256(b'synthetic').hexdigest())
             self.assertNotEqual(fallback[0]['marker'], changed[0]['marker'])
 
+    def test_license_candidates_follow_unknown_groups(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            source = {'summary': {'source_version': {'version': '1'}}, 'match_cap': [], 'licenses': {'MIT': 2, 'unknown': 0}, 'unknown_licenses': []}
+            run.save(output / 'yara_forge.json', source)
+            self.assertEqual(yara.candidates(output), [])
+            groups = [('synthetic/custom', 'a'), ('synthetic/custom', 'b'), ('unknown', 'a')]
+            source['unknown_licenses'] = [{'repository': repository, 'license_hash': digest, 'license_kind': 'unknown', 'license_url': 'L'} for repository, digest in groups]
+            run.save(output / 'yara_forge.json', source)
+            candidates = yara.candidates(output)
+            self.assertEqual([(c['details']['repository'], c['details']['license_hash']) for c in candidates], groups)
+            self.assertEqual([c['marker'] for c in candidates], [f'<!-- rulec-yara:license:{hashlib.sha256(json.dumps(group).encode()).hexdigest()} -->' for group in groups])
+
     def test_shared_quota_and_independent_candidates_on_et_failure(self):
         class Api:
             def issues(self): return []
