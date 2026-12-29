@@ -1,12 +1,12 @@
 //! Reads the `detection` section of a rule: search identifiers, field
 //! conditions with their modifiers, and the condition.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     cidr::Cidr,
     condition,
-    expr::{Cmp, Expr, Leaf, Piece, RegexPattern, StrPattern, Test},
+    expr::{Cmp, ContentFragment, Expr, Leaf, Piece, RegexPattern, StrPattern, Test},
     rule::ReadError,
     yaml::Node,
 };
@@ -44,16 +44,27 @@ fn format_err(message: impl Into<String>) -> ReadError {
 /// every field name its search identifiers use, sorted and without
 /// repeats — those of identifiers the condition leaves out included.
 pub(crate) fn parse(detection: &Node) -> Result<(Expr, Vec<String>), ReadError> {
-    parse_with_depth(detection, MAX_DEPTH)
+    parse_with_chains(detection, &BTreeMap::new())
 }
 
 /// Reads generated path alternatives after the unexpanded rule has passed
 /// the ordinary reader, reserving bounded depth for the added expressions.
 pub(crate) fn parse_path_expansion(detection: &Node) -> Result<(Expr, Vec<String>), ReadError> {
-    parse_with_depth(detection, MAX_PATH_EXPANSION_DEPTH)
+    parse_with_depth(detection, MAX_PATH_EXPANSION_DEPTH, &BTreeMap::new())
 }
 
-fn parse_with_depth(detection: &Node, max_depth: usize) -> Result<(Expr, Vec<String>), ReadError> {
+pub(crate) fn parse_with_chains(
+    detection: &Node,
+    chains: &BTreeMap<String, Vec<ContentFragment>>,
+) -> Result<(Expr, Vec<String>), ReadError> {
+    parse_with_depth(detection, MAX_DEPTH, chains)
+}
+
+fn parse_with_depth(
+    detection: &Node,
+    max_depth: usize,
+    chains: &BTreeMap<String, Vec<ContentFragment>>,
+) -> Result<(Expr, Vec<String>), ReadError> {
     let Node::Map(entries) = detection else {
         return Err(format_err("`detection` is not a mapping"));
     };
@@ -64,7 +75,14 @@ fn parse_with_depth(detection: &Node, max_depth: usize) -> Result<(Expr, Vec<Str
         if name == "condition" {
             conditions = Some(body);
         } else {
-            let expr = search(name, body)?;
+            let mut expr = search(name, body)?;
+            if let Expr::Leaf(Leaf {
+                test: Test::Regex(regex),
+                ..
+            }) = &mut expr
+            {
+                regex.content_chain = chains.get(name).cloned();
+            }
             searches.push((name.as_str(), expr));
         }
     }
@@ -386,13 +404,17 @@ pub(crate) fn field_condition(key: &str, value: &Node) -> Result<Expr, ReadError
     }
 
     let kind = kind_of(key, &mods)?;
-    let mut per_value: Vec<Vec<Test>> = Vec::with_capacity(values.len());
+    let mut per_value = Vec::with_capacity(values.len());
     for v in &values {
         per_value.push(value_tests(key, kind, &mods, cased, v)?);
     }
 
     if neq {
-        let tests: Vec<Test> = per_value.into_iter().flatten().collect();
+        let tests: Vec<Test> = per_value
+            .into_iter()
+            .flatten()
+            .map(|(test, _)| test)
+            .collect();
         if tests
             .iter()
             .any(|t| matches!(t, Test::Null | Test::Exists(_)))
@@ -404,12 +426,14 @@ pub(crate) fn field_condition(key: &str, value: &Node) -> Result<Expr, ReadError
         return Ok(Expr::Leaf(Leaf {
             field: field.to_string(),
             test: Test::Neq(tests),
+            outline_selected: true,
         }));
     }
-    let leaf = |test| {
+    let leaf = |(test, outline_selected)| {
         Expr::Leaf(Leaf {
             field: field.to_string(),
             test,
+            outline_selected,
         })
     };
     let nodes: Vec<Expr> = per_value
@@ -583,7 +607,7 @@ fn value_tests(
     mods: &[Modifier],
     cased: bool,
     value: &Node,
-) -> Result<Vec<Test>, ReadError> {
+) -> Result<Vec<(Test, bool)>, ReadError> {
     let wrong = |what: &str| format_err(format!("`{key}` takes {what}, not {}", value.type_name()));
     let test = match kind {
         Kind::Exists => match value {
@@ -615,6 +639,7 @@ fn value_tests(
             };
             Test::Regex(RegexPattern {
                 expr,
+                content_chain: None,
                 caseless: mods.contains(&Modifier::ReI),
                 multiline: mods.contains(&Modifier::ReM),
                 dotall: mods.contains(&Modifier::ReS),
@@ -634,7 +659,7 @@ fn value_tests(
         },
         Kind::Plain => return plain_tests(key, mods, cased, value),
     };
-    Ok(vec![test])
+    Ok(vec![(test, true)])
 }
 
 /// Builds the tests of a value under string modifiers, or of a plain value.
@@ -643,7 +668,7 @@ fn plain_tests(
     mods: &[Modifier],
     cased: bool,
     value: &Node,
-) -> Result<Vec<Test>, ReadError> {
+) -> Result<Vec<(Test, bool)>, ReadError> {
     let transforms = mods.iter().any(|m| m.is_encoding() || m.is_position());
     let expand = mods.contains(&Modifier::Expand);
     let pieces = match value {
@@ -653,9 +678,9 @@ fn plain_tests(
                     "`{key}`: a `null` value takes no modifiers"
                 )));
             }
-            return Ok(vec![Test::Null]);
+            return Ok(vec![(Test::Null, true)]);
         }
-        Node::Int(n) if !transforms => return Ok(vec![Test::Num(Cmp::Eq, *n)]),
+        Node::Int(n) if !transforms => return Ok(vec![(Test::Num(Cmp::Eq, *n), true)]),
         Node::Bytes(bytes) => vec![Piece::Lit(bytes.clone())],
         Node::Str(text) => sigma_string(text, expand),
         other => match scalar_text(other) {
@@ -670,7 +695,7 @@ fn plain_tests(
     };
     let is_bytes = matches!(value, Node::Bytes(_));
 
-    let mut alternatives = vec![pieces];
+    let mut alternatives = vec![(pieces, true)];
     for m in mods {
         alternatives = match m {
             Modifier::Windash => {
@@ -679,19 +704,22 @@ fn plain_tests(
                         "`{key}`: a `!bytes` value takes no `windash`"
                     )));
                 }
-                alternatives.into_iter().map(windash).collect()
+                alternatives
+                    .into_iter()
+                    .map(|(pieces, selected)| (windash(pieces), selected))
+                    .collect()
             }
             Modifier::Base64 => expand_literals(key, alternatives)?
                 .into_iter()
-                .map(|bytes| vec![Piece::Lit(base64(&bytes))])
+                .map(|(bytes, selected)| (vec![Piece::Lit(base64(&bytes))], selected))
                 .collect(),
             Modifier::Base64Offset => {
                 let mut out = Vec::new();
-                for bytes in expand_literals(key, alternatives)? {
+                for (bytes, selected) in expand_literals(key, alternatives)? {
                     out.extend(
                         base64_offsets(&bytes)
                             .into_iter()
-                            .map(|b| vec![Piece::Lit(b)]),
+                            .map(|b| (vec![Piece::Lit(b)], selected)),
                     );
                 }
                 if out.len() > MAX_EXPANSION {
@@ -707,19 +735,19 @@ fn plain_tests(
                 }
                 alternatives
                     .into_iter()
-                    .map(|pieces| utf16(key, &pieces, *m))
+                    .map(|(pieces, selected)| utf16(key, &pieces, *m).map(|p| (p, selected)))
                     .collect::<Result<_, _>>()?
             }
             Modifier::Contains | Modifier::StartsWith | Modifier::EndsWith => alternatives
                 .into_iter()
-                .map(|mut pieces| {
+                .map(|(mut pieces, selected)| {
                     if *m != Modifier::StartsWith {
                         pieces.insert(0, Piece::AnyStr);
                     }
                     if *m != Modifier::EndsWith {
                         pieces.push(Piece::AnyStr);
                     }
-                    pieces
+                    (pieces, selected)
                 })
                 .collect(),
             _ => alternatives,
@@ -728,7 +756,7 @@ fn plain_tests(
 
     Ok(alternatives
         .into_iter()
-        .map(|pieces| finish(pieces, cased))
+        .map(|(pieces, selected)| (finish(pieces, cased), selected))
         .collect())
 }
 
@@ -863,14 +891,19 @@ fn windash(pieces: Vec<Piece>) -> Vec<Piece> {
 
 /// Expands values of literal pieces and alternatives into byte strings,
 /// for an encoding that needs the bytes. Wildcards cannot be encoded.
-fn expand_literals(key: &str, values: Vec<Vec<Piece>>) -> Result<Vec<Vec<u8>>, ReadError> {
+/// The flag retains whether only first `windash` choices were used, for
+/// outlining outside negation; encoding offset forms all keep that flag.
+fn expand_literals(
+    key: &str,
+    values: Vec<(Vec<Piece>, bool)>,
+) -> Result<Vec<(Vec<u8>, bool)>, ReadError> {
     let mut out = Vec::new();
-    for pieces in values {
-        let mut partial: Vec<Vec<u8>> = vec![Vec::new()];
+    for (pieces, selected) in values {
+        let mut partial = vec![(Vec::new(), selected)];
         for piece in pieces {
             match piece {
                 Piece::Lit(bytes) => {
-                    for p in &mut partial {
+                    for (p, _) in &mut partial {
                         p.extend_from_slice(&bytes);
                     }
                 }
@@ -880,11 +913,11 @@ fn expand_literals(key: &str, values: Vec<Vec<Piece>>) -> Result<Vec<Vec<u8>>, R
                     }
                     partial = partial
                         .iter()
-                        .flat_map(|p| {
-                            choices.iter().map(move |c| {
+                        .flat_map(|(p, selected)| {
+                            choices.iter().enumerate().map(move |(i, c)| {
                                 let mut next = p.clone();
                                 next.extend_from_slice(c);
-                                next
+                                (next, *selected && i == 0)
                             })
                         })
                         .collect();

@@ -94,6 +94,9 @@ impl Expr {
 pub(crate) struct Leaf {
     pub(crate) field: String,
     pub(crate) test: Test,
+    /// Whether this encoded alternative used the first choice of every
+    /// expanded `windash` position. Only outlining reads this flag.
+    pub(crate) outline_selected: bool,
 }
 
 /// What a field condition tests.
@@ -176,7 +179,18 @@ pub(crate) struct StrPattern {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RegexPattern {
     pub(crate) expr: String,
+    /// Source fragments retained only for outlining converted content chains.
+    pub(crate) content_chain: Option<Vec<ContentFragment>>,
     pub(crate) caseless: bool,
     pub(crate) multiline: bool,
     pub(crate) dotall: bool,
+}
+
+/// One original condition in a converted content chain; `None` denotes PCRE.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ContentFragment {
+    pub(crate) bytes: Option<Vec<u8>>,
+    pub(crate) open_start: bool,
+    pub(crate) open_end: bool,
+    pub(crate) cased: bool,
 }

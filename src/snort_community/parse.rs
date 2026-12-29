@@ -541,7 +541,9 @@ pub(super) fn convert(bytes: &[u8], blocklist: &Blocklist) -> Result<(Rule, bool
         "logsource:\n  category: {kind}\ndetection:\n{}  condition: {condition}\n",
         detection.yaml
     ));
-    let rule = Rule::from_yaml(&yaml).map_err(|error| error.reason().to_string())?;
+    let rule = detection
+        .read_rule(&yaml)
+        .map_err(|error| error.reason().to_string())?;
     if patterns.iter().any(|p| {
         p.buffer.as_deref() == Some("http.header")
             && matches!(&p.value, Value::Content(bytes) if needs_header_as_sent(bytes))

@@ -779,7 +779,9 @@ pub(crate) fn convert(bytes: &[u8], model: Model) -> Result<(Rule, bool), String
         "logsource:\n  category: {kind}\ndetection:\n{}  condition: {condition}\n",
         detection.yaml
     ));
-    let rule = Rule::from_yaml(&yaml).map_err(|error| error.reason().to_string())?;
+    let rule = detection
+        .read_rule(&yaml)
+        .map_err(|error| error.reason().to_string())?;
     let partial_header = patterns.iter().any(|p| {
         p.buffer.as_deref() == Some("http.header")
             && matches!(&p.value, Value::Content(bytes) if conditions::partial_header(bytes))

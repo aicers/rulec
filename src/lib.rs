@@ -31,6 +31,48 @@
 //! [`convert_sigma_hq_emerging`]), and agentic attack source zips
 //! ([`convert_agentic_attack_detections`], [`read_agentic_attack_version`]).
 //!
+//! # Rule outlines
+//!
+//! [`Rule::outline`] returns a [`RuleOutline`] containing the rule's unchanged
+//! metadata and a text-only [`OutlineCondition`]. It describes which literal
+//! text is sought in which crate field; consumers decide how to use it.
+//! It does not evaluate events. `Unread` means a condition exists whose truth
+//! the outline cannot determine; `Never` means an always-false condition.
+//! Boolean `And`, `Or` and `Not` structure is retained. Groups are nonempty;
+//! a group with one item is represented by that item.
+//!
+//! [`OutlineText::open_start`] and [`OutlineText::open_end`] say whether the
+//! field may continue before or after the literal. `case_sensitive` retains
+//! the original ASCII case behavior. Only UTF-8 text is exposed: an invalid
+//! fragment becomes `Unread` without discarding its siblings. Encoding
+//! modifiers expose the bytes they produced, interpreted as UTF-8.
+//! `windash` choices remain identifiable after encoding: outside `Not`, only
+//! the first choices are outlined, while all `base64offset` forms are retained.
+//!
+//! The following table applies at every depth. “Under `Not`” includes all
+//! descendants, even below another `Not`.
+//!
+//! | Detection condition | Outside `Not` | Under `Not` |
+//! | --- | --- | --- |
+//! | Plain value, `contains`, `startswith`, `endswith`, with no wildcard except edge `*` | One `Text`; plain values close both ends, `contains` opens both, `startswith` opens the end, `endswith` opens the start; edge `*` also opens that edge | Same |
+//! | Interior `*`, or `?` anywhere | Split at wildcards into an `And` of texts, opening each split boundary | `Unread` |
+//! | `windash` alternatives | Choose the first alternative at each position, then produce text | An `Or` of texts for every combination; `Unread` above 1,024 combinations |
+//! | `windash` with interior wildcards | Choose first alternatives, then split | `Unread` |
+//! | A converted regex content chain, including a single positional content | An `And` of original content fragments; PCRE entries stay `Unread` in place | `Unread` |
+//! | `!never` | `Never` | `Never` |
+//! | Original `pcre` or `re`, numbers, lengths, addresses, `exists`, `null`, empty values, any value (`*`), `neq`, `fieldref` | `Unread` | `Unread` |
+//!
+//! If splitting leaves no literal (for example `???`), the result is `Unread`.
+//! Content fragments retain their individual bytes and case behavior. Their
+//! ends are open except when the content must match at the buffer's very
+//! beginning or end. Their retained provenance distinguishes converted chains
+//! from original regular expressions, even when the regex text is identical.
+//! This provenance is informational and never used by matching, field lists,
+//! prefilters, endpoint translation or detection scenarios.
+//!
+//! [`RuleBundle`] preserves the outline on round trips. Bundles remain readable
+//! only by the release that wrote them.
+//!
 //! # Offline indicators
 //!
 //! The separate [`indicator`] API extracts IP networks, domains, URLs, JA3, SHA-256
@@ -1249,6 +1291,7 @@ pub mod indicator;
 mod matcher;
 mod network;
 mod normalize;
+mod outline;
 pub mod reason;
 mod rule;
 mod scenario;
@@ -1286,6 +1329,7 @@ pub use et_open::{
 pub use event::{Event, FieldValue};
 pub use matcher::{MatchError, Matcher, RuleMatch};
 pub use normalize::{normalize_host, normalize_uri};
+pub use outline::{OutlineCondition, OutlineText, RuleOutline};
 pub use rule::{ReadError, Rule, read_rules};
 pub use scenario::{
     CompiledScenarios, CountMethod, CountedValues, ExcludedScenario, GroupBy, Scenario,
