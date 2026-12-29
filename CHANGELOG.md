@@ -4,6 +4,12 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1](https://github.com/aicers/rulec/compare/0.11.0...0.11.1) - 2026-12-29
+
+### Fixed
+
+- correct daily YARA license attribution and bound threshold detection ([#133](https://github.com/aicers/rulec/pull/133))
+
 ## [0.11.0](https://github.com/aicers/rulec/compare/0.10.0...0.11.0) - 2026-12-29
 
 ### Added
