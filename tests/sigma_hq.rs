@@ -1,4 +1,4 @@
-//! Synthetic source rules and zip files; no upstream rule text is stored here.
+//! Offline archives and synthetic rules.
 
 mod common;
 
@@ -2465,5 +2465,789 @@ fn header_nulls_in_alternative_maps_preserve_other_conditions() {
             };
             assert_eq!(matches(&c, &request), expected);
         }
+    }
+}
+
+fn linux_event(
+    image: Option<&str>,
+    command: &str,
+    parent: &str,
+    parent_command: &str,
+) -> TestEvent {
+    let mut event = TestEvent::new(RawEventKind::ProcessCreate)
+        .os(OsFamily::Linux)
+        .text("command_line", &[command])
+        .text("parent_image", &[parent])
+        .text("parent_command_line", &[parent_command]);
+    if let Some(image) = image {
+        event = event.text("image", &[image]);
+    }
+    event
+}
+
+#[test]
+fn linux_alternatives_do_not_require_the_original_prefilter_to_match() {
+    for field in ["Image", "ParentImage"] {
+        let conversion = convert_one(&simple(
+            "synthetic-prefilter",
+            "{product: linux, category: process_creation}",
+            &format!("{{{field}: /usr/bin/fixture-quill}}"),
+            "selection",
+        ));
+        assert_accepted(&conversion, 1);
+        assert_eq!(
+            conversion.rules.first().unwrap().prefilter(),
+            Some(b"/usr/bin/fixture-quill".as_slice())
+        );
+        let compiled = compile(conversion.rules).unwrap();
+        for (image, command) in [
+            ("/usr/lib/cargo/bin/coreutils/fixture-quill", "other"),
+            ("/opt/fixture-real", "fixture-quill --fixture-marker"),
+        ] {
+            let event = if field == "Image" {
+                linux_event(Some(image), command, "", "")
+            } else {
+                linux_event(None, "", image, command)
+            };
+            assert!(
+                !matched_ids(&compiled, &event, &[]).is_empty(),
+                "{field}: {image}: {command}"
+            );
+        }
+    }
+}
+
+#[test]
+fn linux_image_expansion_preserves_rules_at_the_detection_depth_limit() {
+    for (path, depth) in [("/usr/bin/fixture-quill", 32), ("/fixture-prism", 32)] {
+        let condition = format!("{}selection", "not ".repeat(depth));
+        let source = simple(
+            "synthetic-depth-boundary",
+            "{product: linux, category: process_creation}",
+            &format!("{{Image|endswith: {path}}}"),
+            &condition,
+        );
+        // The equivalent detection before conversion is within the reader's
+        // supported depth and matches the original image path.
+        let original = rulec::Rule::from_yaml(&common::rule_text_with(
+            "synthetic-depth-boundary",
+            "process_create",
+            "os: linux\n",
+            &format!("  selection: {{image|endswith: {path}}}\n  condition: {condition}\n"),
+        ))
+        .unwrap();
+        let event = linux_event(Some(path), path, "", "");
+        assert!(!matched_ids(&compile(vec![original]).unwrap(), &event, &[]).is_empty());
+        let conversion = convert_one(&source);
+        assert_accepted(&conversion, 1);
+        let bundle = rulec::RuleBundle::new(Source::SigmaHq, conversion.rules).unwrap();
+        let restored = rulec::RuleBundle::from_bytes(&bundle.to_bytes().unwrap()).unwrap();
+        assert_eq!(restored.rules(), bundle.rules());
+        let compiled = compile(restored.into_rules()).unwrap();
+        assert!(!matched_ids(&compiled, &event, &[]).is_empty());
+        let name = path.rsplit('/').next().unwrap();
+        let invoked = linux_event(Some("/opt/fixture-real"), name, "", "");
+        assert!(!matched_ids(&compiled, &invoked, &[]).is_empty());
+        if path.starts_with("/usr/bin/") {
+            let real_file = format!("/usr/lib/cargo/bin/coreutils/{name}");
+            let event = linux_event(Some(&real_file), "other", "", "");
+            assert!(!matched_ids(&compiled, &event, &[]).is_empty());
+        }
+    }
+}
+
+#[test]
+fn linux_negated_file_expansion_preserves_depth_boundary_and_source_limit() {
+    let source = source_rule(
+        "synthetic-negated-depth",
+        "{product: linux, category: process_creation}",
+        &format!(
+            "  selection: {{Image: /usr/bin/fixture-quill, User: fixture-user}}\n  condition: {}selection\n",
+            "not ".repeat(31)
+        ),
+    );
+    let conversion = convert_one(&source);
+    assert_accepted(&conversion, 1);
+    let bundle = rulec::RuleBundle::new(Source::SigmaHq, conversion.rules).unwrap();
+    let restored = rulec::RuleBundle::from_bytes(&bundle.to_bytes().unwrap()).unwrap();
+    assert_eq!(restored.rules(), bundle.rules());
+    let compiled = compile(restored.into_rules()).unwrap();
+    for (image, expected) in [
+        ("/usr/bin/fixture-quill", false),
+        ("/usr/lib/cargo/bin/coreutils/fixture-quill", false),
+        ("/opt/fixture-real", true),
+    ] {
+        let event =
+            linux_event(Some(image), "fixture-quill", "", "").text("user", &["fixture-user"]);
+        assert_eq!(!matched_ids(&compiled, &event, &[]).is_empty(), expected);
+    }
+    for (fields, not_depth) in [
+        ("{Image: /usr/bin/fixture-quill}", 33),
+        ("{Image: /usr/bin/fixture-quill, User: fixture-user}", 32),
+    ] {
+        let too_deep = simple(
+            "synthetic-invalid-depth",
+            "{product: linux, category: process_creation}",
+            fields,
+            &format!("{}selection", "not ".repeat(not_depth)),
+        );
+        let conversion = convert_one(&too_deep);
+        assert_eq!(conversion.summary.dropped_count(reason::FORMAT_ERROR), 1);
+        assert!(conversion.rules.is_empty());
+    }
+}
+
+#[test]
+fn linux_invocation_budget_retains_rules_and_real_file_matches() {
+    let keys = [
+        "Image",
+        "Image|endswith",
+        "Image|cased",
+        "Image|expand",
+        "Image|endswith|cased",
+        "Image|cased|endswith",
+        "Image|endswith|expand",
+        "Image|expand|endswith",
+        "Image|cased|expand",
+        "Image|expand|cased",
+        "Image|endswith|cased|expand",
+    ];
+    let fields = keys
+        .iter()
+        .map(|key| format!("{key}: /bin/rm"))
+        .chain(std::iter::once("ParentImage: /bin/cat".into()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rule = source_rule(
+        "budget",
+        "{product: linux, category: process_creation}",
+        &format!(
+            "  selection_a: {{{fields}}}\n  selection_b: {{Image: /bin/nc}}\n  condition: 1 of selection*\n"
+        ),
+    );
+    let conversion = convert_one(&rule);
+    assert_eq!(conversion.rules.len(), 1);
+    assert!(conversion.summary.dropped.is_empty());
+    let compiled = compile(conversion.rules).unwrap();
+    for (image, command, parent, expected) in [
+        ("/bin/rm", "rm", "/bin/cat", true),
+        (
+            "/usr/bin/gnurm",
+            "rm",
+            "/usr/lib/cargo/bin/coreutils/cat",
+            true,
+        ),
+        ("/opt/renamed", "rm", "/bin/cat", false),
+        ("/bin/nc", "nc", "", true),
+        ("/usr/lib/cargo/bin/coreutils/nc", "nc", "", true),
+        ("/usr/bin/nc.openbsd", "nc", "", false),
+    ] {
+        assert_eq!(
+            !matched_ids(
+                &compiled,
+                &linux_event(Some(image), command, parent, "cat"),
+                &[]
+            )
+            .is_empty(),
+            expected,
+            "{image}"
+        );
+    }
+}
+
+#[test]
+fn linux_image_alternatives_match_only_whole_names_and_allowed_invocations() {
+    for (condition, images) in [
+        (
+            "{Image|endswith: /rm}",
+            vec!["/usr/bin/rm", "/usr/bin/gnurm"],
+        ),
+        (
+            "{Image: /usr/bin/id}",
+            vec!["/usr/bin/id", "/usr/lib/cargo/bin/coreutils/id"],
+        ),
+        (
+            "{Image|endswith: /bin/cat}",
+            vec!["/bin/cat", "/usr/lib/cargo/bin/coreutils/cat"],
+        ),
+        ("{Image: '*/rm'}", vec!["/usr/bin/rm", "/usr/bin/gnurm"]),
+    ] {
+        let conversion = convert_one(&simple(
+            "x",
+            "{product: linux, category: process_creation}",
+            condition,
+            "selection",
+        ));
+        let compiled = compile(conversion.rules).unwrap();
+        for image in images {
+            assert!(
+                !matched_ids(&compiled, &linux_event(Some(image), image, "", ""), &[]).is_empty(),
+                "{condition} {image}"
+            );
+        }
+        for image in [
+            "/usr/bin/gnurmdir",
+            "/usr/bin/xgnurm",
+            "/opt/gnu/rm-helper",
+            "/home/a/coreutils/id",
+        ] {
+            assert!(
+                matched_ids(&compiled, &linux_event(Some(image), image, "", ""), &[]).is_empty(),
+                "{condition} {image}"
+            );
+        }
+    }
+    for field in ["Image", "ParentImage"] {
+        let conversion = convert_one(&simple(
+            "x",
+            "{product: linux, category: process_creation}",
+            &format!("{{{field}|endswith: /nc}}"),
+            "selection",
+        ));
+        let compiled = compile(conversion.rules).unwrap();
+        for (command, matched) in [
+            ("nc -l 1", true),
+            ("/bin/nc -l 1", true),
+            ("nc", true),
+            ("/usr/bin/nc", true),
+            ("/sbin/nc", true),
+            ("/usr/sbin/nc", true),
+            ("ncat -l", false),
+            ("echo nc", false),
+            ("/tmp/nc", false),
+            ("x/nc", false),
+            ("nc\t-l", false),
+            ("/bin/sub/nc", false),
+            ("NC -l", true),
+        ] {
+            let event = if field == "Image" {
+                linux_event(Some("/usr/bin/nc.openbsd"), command, "", "")
+            } else {
+                linux_event(Some("/bin/true"), "true", "/usr/bin/nc.openbsd", command)
+            };
+            assert_eq!(
+                !matched_ids(&compiled, &event, &[]).is_empty(),
+                matched,
+                "{field} {command}"
+            );
+        }
+        for busybox in ["/bin/busybox", "/usr/bin/busybox"] {
+            let event = if field == "Image" {
+                linux_event(Some(busybox), "nc", "", "")
+            } else {
+                linux_event(Some("/bin/true"), "true", busybox, "nc")
+            };
+            assert!(matched_ids(&compiled, &event, &[]).is_empty());
+        }
+        let missing = if field == "Image" {
+            linux_event(None, "nc", "", "")
+        } else {
+            TestEvent::new(RawEventKind::ProcessCreate)
+                .os(OsFamily::Linux)
+                .text("parent_command_line", &["nc"])
+        };
+        assert!(matched_ids(&compiled, &missing, &[]).is_empty());
+    }
+    for (condition, command, expected) in [
+        ("{Image|endswith: /sh}", "-sh", true),
+        ("{Image|endswith|cased: /sh}", "SH", false),
+        ("{Image|endswith: /sh}", "SH", true),
+        ("{Image: '/bin/n.c+[x]'}", "n.c+[x]", true),
+        ("{Image: '/bin/n.c+[x]'}", "nXcccx", false),
+        ("{Image|expand: '/bin/n\\%'}", "n%", true),
+    ] {
+        let c = convert_one(&simple(
+            "x",
+            "{product: linux, category: process_creation}",
+            condition,
+            "selection",
+        ));
+        let compiled = compile(c.rules).unwrap();
+        assert_eq!(
+            !matched_ids(
+                &compiled,
+                &linux_event(Some("/opt/other"), command, "", ""),
+                &[]
+            )
+            .is_empty(),
+            expected,
+            "{condition} {command}"
+        );
+    }
+}
+
+#[test]
+fn linux_image_map_alternatives_preserve_conjunctions_and_selection_patterns() {
+    for condition in ["1 of selection*", "all of selection*"] {
+        let source = source_rule(
+            "map-alternatives",
+            "{product: linux, category: process_creation}",
+            &format!(
+                "  selection_a: [{{Image|endswith: /nc, ParentImage|endswith: /sh, User: root, CommandLine|contains: ' -l'}}, {{Image: /bin/cat, User: other}}]\n  selection_b: {{CommandLine|contains: ' -l'}}\n  condition: {condition}\n"
+            ),
+        );
+        let c = convert_one(&source);
+        assert_accepted(&c, 1);
+        let compiled = compile(c.rules).unwrap();
+        for image in ["/usr/bin/nc", "/usr/bin/nc.openbsd"] {
+            for parent in ["/usr/bin/sh", "/usr/bin/dash"] {
+                let event = linux_event(Some(image), "nc -l", parent, "sh").text("user", &["root"]);
+                assert!(!matched_ids(&compiled, &event, &[]).is_empty());
+            }
+        }
+        let event = linux_event(Some("/usr/lib/cargo/bin/coreutils/cat"), "cat -l", "", "")
+            .text("user", &["other"]);
+        assert!(!matched_ids(&compiled, &event, &[]).is_empty());
+        for (image, command, parent, parent_command, user) in [
+            (
+                "/usr/bin/nc.openbsd",
+                "nc -l",
+                "/usr/bin/dash",
+                "sh",
+                "other",
+            ),
+            (
+                "/usr/bin/nc.openbsd",
+                "ncat -l",
+                "/usr/bin/dash",
+                "sh",
+                "root",
+            ),
+            (
+                "/usr/bin/nc.openbsd",
+                "nc -l",
+                "/opt/other",
+                "other",
+                "root",
+            ),
+            ("/usr/bin/nc.openbsd", "nc", "/usr/bin/dash", "sh", "root"),
+            ("/usr/bin/busybox", "nc -l", "/usr/bin/dash", "sh", "root"),
+            ("/usr/bin/nc.openbsd", "nc -l", "/bin/busybox", "sh", "root"),
+            ("/usr/lib/cargo/bin/coreutils/cat", "cat -l", "", "", "root"),
+        ] {
+            let event =
+                linux_event(Some(image), command, parent, parent_command).text("user", &[user]);
+            // selection_b deliberately matches: `1 of` must still retain
+            // its independent OR semantics, while `all of` requires both.
+            let expected = condition == "1 of selection*" && command.contains(" -l");
+            assert_eq!(
+                !matched_ids(&compiled, &event, &[]).is_empty(),
+                expected,
+                "{condition}: {image} {command} {parent} {user}"
+            );
+        }
+    }
+}
+
+#[test]
+fn linux_image_alternatives_preserve_all_expand_and_shared_negation() {
+    for (fields, condition, image, command, expected) in [
+        (
+            "{Image|all: [/bin/rm, /usr/bin/rm]}",
+            "selection",
+            "/usr/bin/gnurm",
+            "gnurm",
+            true,
+        ),
+        (
+            "{Image|all: [/bin/rm, /usr/bin/rm]}",
+            "selection",
+            "/opt/other",
+            "rm",
+            false,
+        ),
+        (
+            "{Image|expand: '/bin/n\\%'}",
+            "selection",
+            "/usr/lib/cargo/bin/coreutils/n%",
+            "other",
+            true,
+        ),
+        (
+            "{Image|endswith: /nc}",
+            "not not selection",
+            "/usr/bin/nc.openbsd",
+            "nc",
+            true,
+        ),
+        (
+            "{Image|endswith: /nc}",
+            "selection or (other and not selection)",
+            "/usr/bin/nc.openbsd",
+            "nc",
+            false,
+        ),
+        (
+            "{Image|endswith: /nc}",
+            "selection or (other and not selection)",
+            "/usr/bin/nc",
+            "nc",
+            true,
+        ),
+    ] {
+        let source = source_rule(
+            "semantics",
+            "{product: linux, category: process_creation}",
+            &format!("  selection: {fields}\n  other: {{User: root}}\n  condition: {condition}\n"),
+        );
+        let c = convert_one(&source);
+        assert_accepted(&c, 1);
+        let compiled = compile(c.rules).unwrap();
+        let event = linux_event(Some(image), command, "", "").text("user", &["other"]);
+        assert_eq!(
+            !matched_ids(&compiled, &event, &[]).is_empty(),
+            expected,
+            "{fields} {condition} {image}"
+        );
+    }
+}
+
+#[test]
+fn linux_invocation_budget_is_separate_for_each_rule() {
+    let fields = ["Image", "ParentImage"]
+        .into_iter()
+        .flat_map(|field| {
+            [
+                "",
+                "|endswith",
+                "|cased",
+                "|expand",
+                "|endswith|cased",
+                "|cased|endswith",
+            ]
+            .map(|modifiers| format!("{field}{modifiers}: /bin/nc"))
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let oversized = simple(
+        "oversized",
+        "{product: linux, category: process_creation}",
+        &format!("{{{fields}}}"),
+        "selection",
+    );
+    let ordinary = simple(
+        "ordinary",
+        "{product: linux, category: process_creation}",
+        "{Image: /bin/nc}",
+        "selection",
+    );
+    let c = convert_sigma_hq(
+        &release(&[
+            ("rules/oversized.yml", &oversized),
+            ("rules/ordinary.yml", &ordinary),
+        ]),
+        None,
+        &Blocklist::default(),
+    )
+    .unwrap();
+    assert_accepted(&c, 2);
+    assert!(c.summary.dropped.is_empty());
+    let compiled = compile(c.rules).unwrap();
+    for image in ["/bin/nc", "/usr/lib/cargo/bin/coreutils/nc"] {
+        let ids = matched_ids(&compiled, &linux_event(Some(image), "nc", image, "nc"), &[]);
+        assert_eq!(ids.len(), 2, "{image}");
+    }
+    let ids = matched_ids(
+        &compiled,
+        &linux_event(
+            Some("/usr/bin/nc.openbsd"),
+            "nc",
+            "/usr/bin/nc.openbsd",
+            "nc",
+        ),
+        &[],
+    );
+    assert_eq!(ids.len(), 1);
+    assert!(ids.first().unwrap().starts_with("ordinary"));
+}
+
+#[test]
+fn linux_real_file_exclusions_do_not_trust_invoked_names() {
+    for negative in ["Image|endswith: /rm", "Image|endswith|neq: /rm"] {
+        let condition = if negative.contains("neq") {
+            "selection"
+        } else {
+            "not selection"
+        };
+        let c = convert_one(&simple(
+            "x",
+            "{product: linux, category: process_creation}",
+            &format!("{{{negative}}}"),
+            condition,
+        ));
+        let compiled = compile(c.rules).unwrap();
+        for (image, command, expected) in [
+            ("/usr/bin/rm", "rm", false),
+            ("/usr/bin/gnurm", "rm", false),
+            ("/opt/other", "rm", true),
+        ] {
+            assert_eq!(
+                !matched_ids(&compiled, &linux_event(Some(image), command, "", ""), &[]).is_empty(),
+                expected
+            );
+        }
+    }
+}
+
+// These rules are invented regression cases. Real source archives are
+// compared locally and are never embedded in the repository's fixtures.
+#[test]
+fn synthetic_linux_path_lists_preserve_original_and_alternative_matches() {
+    for (fields, image, command) in [
+        (
+            "{Image|endswith: [/rm, /cp, /mv, /df, /true]}",
+            "/usr/bin/gnurm",
+            "rm",
+        ),
+        (
+            "{Image|endswith: [/rm, /cp, /mv, /df, /true]}",
+            "/usr/bin/gnucp",
+            "cp",
+        ),
+        (
+            "{Image|endswith: [/rm, /cp, /mv, /df, /true]}",
+            "/usr/bin/gnumv",
+            "mv",
+        ),
+        (
+            "{Image|endswith: [/rm, /cp, /mv, /df, /true]}",
+            "/usr/bin/gnudf",
+            "df",
+        ),
+        (
+            "{Image|endswith: [/rm, /cp, /mv, /df, /true]}",
+            "/usr/bin/gnutrue",
+            "true",
+        ),
+        (
+            "{Image: [/bin/fixture-quill, /usr/bin/fixture-quill]}",
+            "/usr/lib/cargo/bin/coreutils/fixture-quill",
+            "fixture-quill",
+        ),
+        (
+            "{Image: ['*/fixture-prism', /usr/bin/fixture-quill]}",
+            "/opt/fixture-prism.real",
+            "fixture-prism",
+        ),
+        (
+            "{Image|endswith: [/fixture-quill, /fixture-prism]}",
+            "/opt/fixture-quill.real",
+            "fixture-quill",
+        ),
+    ] {
+        let source = source_rule(
+            "synthetic-path-list",
+            "{product: linux, category: process_creation}",
+            &format!(
+                "  selection_path: {fields}\n  selection_marker: {{CommandLine|contains: ' --fixture-marker'}}\n  condition: all of selection_*\n"
+            ),
+        );
+        let conversion = convert_one(&source);
+        assert_accepted(&conversion, 1);
+        let compiled = compile(conversion.rules).unwrap();
+        for path in [image.to_owned(), format!("/usr/bin/{command}")] {
+            let event = linux_event(Some(&path), &format!("{command} --fixture-marker"), "", "");
+            assert!(
+                !matched_ids(&compiled, &event, &[]).is_empty(),
+                "{fields}: {path}"
+            );
+            let missing_marker = linux_event(Some(&path), command, "", "");
+            assert!(matched_ids(&compiled, &missing_marker, &[]).is_empty());
+        }
+    }
+}
+
+#[test]
+fn synthetic_linux_filters_expand_paths_without_trusting_invocations() {
+    let source = source_rule(
+        "synthetic-exclusion-pair",
+        "{product: linux, category: process_creation}",
+        "  selection: {Image|endswith: /rm, CommandLine|contains: ' --fixture-prune'}\n  filter_saved: {Image|endswith: /rm, CommandLine|contains: ' --fixture-save'}\n  filter_account: {User: fixture-operator}\n  condition: selection and not 1 of filter_*\n",
+    );
+    let compiled = compile(convert_one(&source).rules).unwrap();
+    for (image, command, user, expected) in [
+        ("/usr/bin/rm", "rm --fixture-prune", "fixture-user", true),
+        ("/usr/bin/gnurm", "rm --fixture-prune", "fixture-user", true),
+        (
+            "/usr/bin/rm",
+            "rm --fixture-prune --fixture-save",
+            "fixture-user",
+            false,
+        ),
+        (
+            "/usr/bin/gnurm",
+            "rm --fixture-prune --fixture-save",
+            "fixture-user",
+            false,
+        ),
+        (
+            "/opt/fixture-other",
+            "rm --fixture-prune --fixture-save",
+            "fixture-user",
+            true,
+        ),
+        (
+            "/usr/bin/gnurm",
+            "rm --fixture-prune",
+            "fixture-operator",
+            false,
+        ),
+    ] {
+        let event = linux_event(Some(image), command, "", "").text("user", &[user]);
+        assert_eq!(
+            !matched_ids(&compiled, &event, &[]).is_empty(),
+            expected,
+            "{image}: {command}: {user}"
+        );
+    }
+}
+
+#[test]
+fn synthetic_linux_invocations_exclude_busybox_but_keep_original_image_matches() {
+    for field in ["Image", "ParentImage"] {
+        let source = simple(
+            "synthetic-multicall",
+            "{product: linux, category: process_creation}",
+            &format!("{{{field}|endswith: [/fixture-quill, /fixture-prism]}}"),
+            "selection",
+        );
+        let compiled = compile(convert_one(&source).rules).unwrap();
+        for image in [
+            None,
+            Some("/bin/busybox"),
+            Some("/usr/bin/busybox"),
+            Some("/opt/fixture-real"),
+        ] {
+            let mut event = TestEvent::new(RawEventKind::ProcessCreate).os(OsFamily::Linux);
+            let (image_field, command_field) = if field == "Image" {
+                ("image", "command_line")
+            } else {
+                ("parent_image", "parent_command_line")
+            };
+            if let Some(image) = image {
+                event = event.text(image_field, &[image]);
+            }
+            event = event.text(command_field, &["fixture-prism --fixture-marker"]);
+            assert_eq!(
+                !matched_ids(&compiled, &event, &[]).is_empty(),
+                image == Some("/opt/fixture-real"),
+                "{field}: {image:?}"
+            );
+        }
+        // The busybox guard belongs only to the added invocation branch.
+        let explicit = simple(
+            "synthetic-explicit-multicall",
+            "{product: linux, category: process_creation}",
+            &format!("{{{field}: [/bin/busybox, /usr/bin/busybox]}}"),
+            "selection",
+        );
+        let compiled = compile(convert_one(&explicit).rules).unwrap();
+        for busybox in ["/bin/busybox", "/usr/bin/busybox"] {
+            let event = linux_event(Some(busybox), "fixture-prism", busybox, "fixture-prism");
+            assert!(!matched_ids(&compiled, &event, &[]).is_empty());
+        }
+    }
+}
+
+#[test]
+fn linux_invocation_exception_is_selected_by_id_with_synthetic_conditions() {
+    // Only the ID is real: the names, paths, and detection are invented.
+    for (id, invocation) in [
+        ("3be619f4-d9ec-4ea8-a173-18fdd01996ab", false),
+        ("synthetic-firewall-control", true),
+    ] {
+        let source = simple(
+            id,
+            "{product: linux, category: process_creation}",
+            "{Image|endswith: [/fixture-firewall, /fixture-firewall-legacy], CommandLine|contains: ' --fixture-reload'}",
+            "selection",
+        );
+        let compiled = compile(convert_one(&source).rules).unwrap();
+        for (image, expected) in [
+            ("/usr/sbin/fixture-firewall", true),
+            ("/usr/sbin/fixture-firewall-legacy", true),
+            ("/usr/sbin/fixture-firewall-multi", invocation),
+        ] {
+            let event = linux_event(Some(image), "fixture-firewall --fixture-reload", "", "");
+            assert_eq!(
+                !matched_ids(&compiled, &event, &[]).is_empty(),
+                expected,
+                "{id}: {image}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "endpoint")]
+#[test]
+fn synthetic_linux_invocation_regexes_keep_large_name_lists_within_endpoint_limits() {
+    // Expanding each name into twelve strings would exceed 256 conditions.
+    let names = (0..24)
+        .map(|index| format!("/fixture-tool-{index}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = simple(
+        "synthetic-many-names",
+        "{product: linux, category: process_creation}",
+        &format!("{{Image|endswith: [{names}]}}"),
+        "selection",
+    );
+    let conversion = convert_one(&format!("level: medium\n{source}"));
+    assert_accepted(&conversion, 1);
+    let (pack, summary) = rulec::endpoint::convert(
+        Source::SigmaHq,
+        &conversion.summary.source_version,
+        &conversion.rules,
+    )
+    .unwrap();
+    assert_eq!(pack.len(), 1, "{summary:?}");
+    let rule = pack.first().unwrap();
+    let conditions = rule
+        .detection
+        .selections
+        .values()
+        .flatten()
+        .map(Vec::len)
+        .sum::<usize>();
+    assert!(conditions <= 256, "{conditions}");
+    let compiled = compile(conversion.rules).unwrap();
+    for index in 0..24 {
+        let event = linux_event(
+            Some("/opt/fixture-real"),
+            &format!("fixture-tool-{index} --fixture-marker"),
+            "",
+            "",
+        );
+        assert!(!matched_ids(&compiled, &event, &[]).is_empty());
+    }
+}
+
+#[test]
+fn agentic_linux_rules_share_image_alternatives() {
+    let rule = simple(
+        "agentic",
+        "{product: linux, category: process_creation}",
+        "{Image: /bin/rm}",
+        "selection",
+    );
+    let bytes = archive(
+        &[("wrapper/sigma/linux.yml", rule.as_bytes())],
+        SHA,
+        &[Some(MTIME)],
+    );
+    let c = convert_agentic_attack_detections(&bytes, None, &Blocklist::default()).unwrap();
+    assert_accepted(&c, 1);
+    assert_eq!(
+        c.rules.first().unwrap().source(),
+        Source::AgenticAttackDetections
+    );
+    let compiled = compile(c.rules).unwrap();
+    for (image, command) in [
+        ("/usr/bin/gnurm", "gnurm /tmp/x"),
+        ("/opt/other", "rm /tmp/x"),
+    ] {
+        assert!(
+            !matched_ids(&compiled, &linux_event(Some(image), command, "", ""), &[]).is_empty()
+        );
     }
 }

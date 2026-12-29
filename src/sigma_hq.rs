@@ -36,6 +36,27 @@ const PRIVATE_PATH_FIELDS: [&str; 3] = ["image", "parent_image", "target_filenam
 /// path, by equality or `startswith`.
 const PRIVATE_PATH_MODIFIERS: [&str; 5] = ["startswith", "all", "neq", "cased", "expand"];
 
+const LINUX: &str = "linux";
+const LINUX_IMAGE_FIELDS: [(&str, &str); 2] = [
+    ("image", "command_line"),
+    ("parent_image", "parent_command_line"),
+];
+const LINUX_PATH_MODIFIERS: [&str; 5] = ["endswith", "all", "neq", "cased", "expand"];
+const GNU_COMMANDS: [&str; 5] = ["rm", "cp", "mv", "df", "true"];
+const USR_BIN_DIR: &str = "/usr/bin/";
+// The first two directories also identify coreutils paths.
+const LINUX_COMMAND_DIRS: [&str; 4] = ["/bin/", USR_BIN_DIR, "/sbin/", "/usr/sbin/"];
+const UUTILS_DIR: &str = "/usr/lib/cargo/bin/coreutils/";
+const BUSYBOX_PATHS: [&str; 2] = ["/bin/busybox", "/usr/bin/busybox"];
+const INVOCATION_EXCEPTIONS: [(&str, &str); 1] = [(
+    "3be619f4-d9ec-4ea8-a173-18fdd01996ab",
+    "ufw invokes iptables to change its own logging chains during routine configuration",
+)];
+// Repeated image conditions with distinct modifiers otherwise multiply maps
+// exponentially. Count across all selections before allocating alternatives;
+// above this limit retain file forms but skip invocations for the whole rule.
+const MAX_LINUX_IMAGE_MAPS: usize = 1024;
+
 /// An archive-level error converting or inspecting a SigmaHQ source.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -579,7 +600,16 @@ fn convert_rule(
         .map(|mapping| {
             (
                 mapping.kind_name.clone(),
-                convert_mapping(detection, attributes.clone(), mapping),
+                convert_mapping(
+                    detection,
+                    attributes.clone(),
+                    mapping,
+                    !get(node, "id").and_then(text).is_some_and(|id| {
+                        INVOCATION_EXCEPTIONS
+                            .iter()
+                            .any(|(except, _)| id == *except)
+                    }),
+                ),
             )
         })
         .collect())
@@ -589,6 +619,7 @@ fn convert_mapping(
     detection: &Node,
     mut attributes: Vec<(String, Node)>,
     mapping: &Mapping,
+    accept_invocations: bool,
 ) -> MappedRule {
     let mapping = &*mapping.for_detection(detection);
     let mut converted = detection.clone();
@@ -605,11 +636,21 @@ fn convert_mapping(
         // After the prefilter, so it stays a fragment of both forms.
         accept_private_paths(&mut converted);
     }
+    let mut linux_expanded = if mapping.os.as_deref() == Some(LINUX) {
+        let mut expanded = converted.clone();
+        accept_linux_images(&mut expanded, mapping.kind, accept_invocations)?;
+        Some(expanded)
+    } else {
+        None
+    };
     if let Some(os) = &mapping.os {
         attributes.push(("os".into(), Node::Str(os.clone())))
     }
     if let Some(add) = &mapping.add {
-        add_logsource(&mut converted, add)?
+        add_logsource(&mut converted, add)?;
+        if let Some(expanded) = &mut linux_expanded {
+            add_logsource(expanded, add)?;
+        }
     }
     attributes.push((
         "logsource".into(),
@@ -620,6 +661,12 @@ fn convert_mapping(
     ));
     attributes.push(("detection".into(), converted));
     let mut rule = Rule::from_node(Node::Map(attributes)).map_err(read_reason)?;
+    if let Some(expanded) = linux_expanded {
+        // Validate the original rule at the normal depth limit first. Only
+        // converter-generated expressions may use the path expansion reserve.
+        (rule.detection, rule.fields) =
+            detection::parse_path_expansion(&expanded).map_err(read_reason)?;
+    }
     if rule.kind() == RawEventKind::Http && request_header_nulls(&mut rule.detection) {
         rule.fields.push(REQUEST_HEADER_NAMES.into());
         rule.fields.sort_unstable();
@@ -955,6 +1002,337 @@ fn private_form(value: &Node, cased: bool) -> Option<Node> {
         Node::Str(text) => Node::Str(format!("{PRIVATE_DIR}{text}")),
         _ => Node::Bytes([PRIVATE_DIR.as_bytes(), bytes].concat()),
     })
+}
+
+/// Finds identifiers used under an odd number of `not`s, including patterns
+/// and condition lists. Stand-ins preserve identifier selection semantics.
+fn negated_searches(detection: &Node) -> Result<BTreeSet<String>, String> {
+    fn visit(expr: &Expr, negated: bool, found: &mut BTreeSet<String>) {
+        match expr {
+            Expr::Leaf(leaf) if negated => {
+                found.insert(leaf.field.clone());
+            }
+            Expr::Not(inner) => visit(inner, !negated, found),
+            Expr::And(items) | Expr::Or(items) => {
+                for item in items {
+                    visit(item, negated, found);
+                }
+            }
+            Expr::Leaf(_) | Expr::Never => {}
+        }
+    }
+    let Node::Map(entries) = detection else {
+        return Err(reason::FORMAT_ERROR.into());
+    };
+    let indexed = Node::Map(
+        entries
+            .iter()
+            .enumerate()
+            .map(|(index, (name, body))| {
+                let body = if name == "condition" {
+                    body.clone()
+                } else {
+                    Node::Map(vec![(index.to_string(), Node::Null)])
+                };
+                (name.clone(), body)
+            })
+            .collect(),
+    );
+    let (expr, _) = detection::parse(&indexed).map_err(read_reason)?;
+    let mut found = BTreeSet::new();
+    visit(&expr, false, &mut found);
+    Ok(found
+        .into_iter()
+        .filter_map(|index| {
+            entries
+                .get(index.parse::<usize>().ok()?)
+                .map(|(name, _)| name.clone())
+        })
+        .collect())
+}
+
+/// Adds real-file alternatives everywhere and invocation alternatives only
+/// in positive identifiers. Each field OR stays inside its original map.
+fn accept_linux_images(
+    detection: &mut Node,
+    kind: RawEventKind,
+    accept_invocations: bool,
+) -> Result<(), String> {
+    let negated = if accept_invocations {
+        negated_searches(detection)?
+    } else {
+        BTreeSet::new()
+    };
+    let Node::Map(entries) = detection else {
+        return Err(reason::FORMAT_ERROR.into());
+    };
+    let accept_invocations =
+        accept_invocations && linux_invocation_maps_fit(entries, &negated, kind);
+    for (name, body) in entries {
+        if name == "condition" {
+            continue;
+        }
+        let invoked = accept_invocations && !negated.contains(name);
+        let was_list = matches!(body, Node::Seq(_));
+        let maps = match std::mem::replace(body, Node::Null) {
+            Node::Seq(items) => items,
+            other => vec![other],
+        };
+        let mut expanded = Vec::new();
+        for map in maps {
+            let Node::Map(conditions) = map else {
+                expanded.push(map);
+                continue;
+            };
+            let mut variants = vec![Vec::new()];
+            for (key, value) in conditions {
+                let invocation = invoked
+                    .then(|| invocation_condition(&key, &value, kind))
+                    .flatten();
+                let paths = with_linux_forms(key, value);
+                if let Some(invocation) = invocation {
+                    let mut invoked_variants = variants.clone();
+                    append_conditions(&mut invoked_variants, invocation);
+                    append_conditions(&mut variants, paths);
+                    variants.extend(invoked_variants);
+                } else {
+                    append_conditions(&mut variants, paths);
+                }
+            }
+            expanded.extend(variants.into_iter().map(Node::Map));
+        }
+        *body = if !was_list && expanded.len() == 1 {
+            expanded.pop().expect("one expanded map remains")
+        } else {
+            Node::Seq(expanded)
+        };
+    }
+    Ok(())
+}
+
+/// Checks the total projected map count before expanding any selection.
+fn linux_invocation_maps_fit(
+    entries: &[(String, Node)],
+    negated: &BTreeSet<String>,
+    kind: RawEventKind,
+) -> bool {
+    let mut total = 0;
+    for (name, body) in entries {
+        if name == "condition" {
+            continue;
+        }
+        let maps = match body {
+            Node::Seq(items) => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        for map in maps {
+            let mut variants = 1;
+            if !negated.contains(name)
+                && let Node::Map(conditions) = map
+            {
+                for (key, value) in conditions {
+                    if invocation_condition(key, value, kind).is_some() {
+                        variants *= 2;
+                        if variants > MAX_LINUX_IMAGE_MAPS {
+                            return false;
+                        }
+                    }
+                }
+            }
+            total += variants;
+            if total > MAX_LINUX_IMAGE_MAPS {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Moves into the last map and copies only where multiple maps need the values.
+fn append_conditions(maps: &mut [Vec<(String, Node)>], conditions: Vec<(String, Node)>) {
+    if let Some((last, others)) = maps.split_last_mut() {
+        for map in others {
+            map.extend_from_slice(&conditions);
+        }
+        last.extend(conditions);
+    }
+}
+
+fn linux_path_modifiers(key: &str) -> Option<(&str, Vec<&str>)> {
+    let mut parts = key.split('|');
+    let field = parts.next()?;
+    let modifiers: Vec<_> = parts.collect();
+    (LINUX_IMAGE_FIELDS.iter().any(|(image, _)| field == *image)
+        && modifiers.iter().all(|m| LINUX_PATH_MODIFIERS.contains(m)))
+    .then_some((field, modifiers))
+}
+
+fn same_path(left: &str, right: &str, cased: bool) -> bool {
+    if cased {
+        left == right
+    } else {
+        left.eq_ignore_ascii_case(right)
+    }
+}
+
+/// Returns the name immediately below a standard executable directory.
+fn standard_command<'a>(path: &'a str, cased: bool, dirs: &[&str]) -> Option<&'a str> {
+    dirs.iter().find_map(|dir| {
+        let (start, name) = path.split_at_checked(dir.len())?;
+        (same_path(start, dir, cased) && valid_basename(name)).then_some(name)
+    })
+}
+
+fn valid_basename(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '*', '?'])
+}
+
+fn valid_command(name: &str) -> bool {
+    valid_basename(name) && !name.chars().any(char::is_whitespace)
+}
+
+/// Lists each path's forms beside it; `all` needs an AND of such lists.
+fn with_linux_forms(key: String, value: Node) -> Vec<(String, Node)> {
+    let Some((field, modifiers)) = linux_path_modifiers(&key) else {
+        return vec![(key, value)];
+    };
+    let cased = modifiers.contains(&"cased");
+    let values = match &value {
+        Node::Seq(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let forms: Vec<_> = values
+        .iter()
+        .map(|value| {
+            let mut forms = vec![value.clone()];
+            if let Some(form) = linux_file_form(value, cased) {
+                forms.push(form);
+            }
+            forms
+        })
+        .collect();
+    if forms.iter().all(|forms| forms.len() == 1) {
+        return vec![(key, value)];
+    }
+    if modifiers.contains(&"all") {
+        let key = std::iter::once(field)
+            .chain(modifiers.into_iter().filter(|m| *m != "all"))
+            .collect::<Vec<_>>()
+            .join("|");
+        return forms
+            .into_iter()
+            .map(|forms| (key.clone(), Node::Seq(forms)))
+            .collect();
+    }
+    let mut unique = Vec::new();
+    for form in forms.into_iter().flatten() {
+        if !unique.contains(&form) {
+            unique.push(form);
+        }
+    }
+    vec![(key, Node::Seq(unique))]
+}
+
+fn linux_file_form(value: &Node, cased: bool) -> Option<Node> {
+    let path = match value {
+        Node::Str(path) => path.as_str(),
+        Node::Bytes(bytes) => std::str::from_utf8(bytes).ok()?,
+        _ => return None,
+    };
+    let (prefix, name) = path.rsplit_once('/')?;
+    let core_path = if matches!(value, Node::Str(_)) {
+        path.trim_start_matches('*')
+    } else {
+        path
+    };
+    let form = if GNU_COMMANDS.iter().any(|gnu| same_path(name, gnu, cased)) {
+        if standard_command(core_path, cased, &LINUX_COMMAND_DIRS[..2]).is_some() {
+            format!("{USR_BIN_DIR}gnu{name}")
+        } else {
+            format!("{prefix}/gnu{name}")
+        }
+    } else {
+        let name = standard_command(core_path, cased, &LINUX_COMMAND_DIRS[..2])?;
+        format!("{UUTILS_DIR}{name}")
+    };
+    Some(match value {
+        Node::Str(_) => Node::Str(form),
+        _ => Node::Bytes(form.into_bytes()),
+    })
+}
+
+fn escape_regex(text: &str) -> String {
+    let mut escaped = String::new();
+    for ch in text.chars() {
+        if "\\.^$|?*+()[]{}".contains(ch) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// Uses one regex per invoked name, with a whole-path busybox exclusion
+/// that also requires the image field to exist (`neq` semantics).
+fn invocation_condition(
+    key: &str,
+    value: &Node,
+    kind: RawEventKind,
+) -> Option<Vec<(String, Node)>> {
+    let (field, modifiers) = linux_path_modifiers(key)?;
+    if modifiers.contains(&"all") || modifiers.contains(&"neq") {
+        return None;
+    }
+    let command_line = LINUX_IMAGE_FIELDS
+        .iter()
+        .find(|(image, _)| field == *image)?
+        .1;
+    if !crate::catalog_fields(kind)?.contains(&command_line) {
+        return None;
+    }
+    let cased = modifiers.contains(&"cased");
+    let values = match value {
+        Node::Seq(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut regexes = Vec::new();
+    for value in values {
+        let pieces = match value {
+            Node::Str(text) => detection::sigma_string(text, modifiers.contains(&"expand")),
+            Node::Bytes(bytes) => vec![Piece::Lit(bytes.clone())],
+            _ => continue,
+        };
+        let (path, suffix) = match pieces.as_slice() {
+            [Piece::Lit(bytes)] => (bytes, modifiers.contains(&"endswith")),
+            [Piece::AnyStr, Piece::Lit(bytes)] => (bytes, true),
+            _ => continue,
+        };
+        let Ok(path) = std::str::from_utf8(path) else {
+            continue;
+        };
+        let name = standard_command(path, cased, &LINUX_COMMAND_DIRS)
+            .or_else(|| suffix.then(|| path.strip_prefix('/')).flatten())
+            .filter(|name| valid_command(name));
+        let Some(name) = name else { continue };
+        let dirs = LINUX_COMMAND_DIRS.map(escape_regex).join("|");
+        let regex = Node::Str(format!("^(?:-|{dirs})?{}(?: |$)", escape_regex(name)));
+        if !regexes.contains(&regex) {
+            regexes.push(regex);
+        }
+    }
+    if regexes.is_empty() {
+        return None;
+    }
+    Some(vec![
+        (
+            format!("{command_line}|re{}", if cased { "" } else { "|i" }),
+            Node::Seq(regexes),
+        ),
+        (
+            format!("{field}|neq"),
+            Node::Seq(BUSYBOX_PATHS.map(|path| Node::Str(path.into())).to_vec()),
+        ),
+    ])
 }
 
 fn add_logsource(detection: &mut Node, add: &Node) -> Result<(), String> {
@@ -1367,6 +1745,316 @@ mod tests {
             let compiled = compile(vec![rule]).unwrap();
             assert!(compiled.stats().excluded().is_empty());
         }
+    }
+
+    #[test]
+    fn linux_file_forms_preserve_modifiers_and_list_semantics() {
+        let expand = |condition: &str| {
+            let Node::Map(conditions) = yaml::load(&format!("{{{condition}}}")).unwrap() else {
+                panic!("test map");
+            };
+            Node::Map(
+                conditions
+                    .into_iter()
+                    .flat_map(|(k, v)| with_linux_forms(k, v))
+                    .collect(),
+            )
+        };
+        for (input, expected) in [
+            ("image: /bin/rm", "image: [/bin/rm, /usr/bin/gnurm]"),
+            ("image|endswith: /rm", "image|endswith: [/rm, /gnurm]"),
+            ("image: '*/rm'", "image: ['*/rm', '*/gnurm']"),
+            (
+                "image|endswith: /bin/cat",
+                "image|endswith: [/bin/cat, /usr/lib/cargo/bin/coreutils/cat]",
+            ),
+            (
+                "image: '*/usr/bin/id'",
+                "image: ['*/usr/bin/id', /usr/lib/cargo/bin/coreutils/id]",
+            ),
+            (
+                "parent_image|neq: [/bin/rm, /usr/bin/rm]",
+                "parent_image|neq: [/bin/rm, /usr/bin/gnurm, /usr/bin/rm]",
+            ),
+            (
+                "image|cased: /bin/RM",
+                "image|cased: [/bin/RM, /usr/lib/cargo/bin/coreutils/RM]",
+            ),
+            ("image: /BIN/RM", "image: [/BIN/RM, /usr/bin/gnuRM]"),
+            (
+                "image|expand: '/usr/bin/100\\%'",
+                "image|expand: ['/usr/bin/100\\%', '/usr/lib/cargo/bin/coreutils/100\\%']",
+            ),
+            (
+                "image: '/bin/a b'",
+                "image: ['/bin/a b', '/usr/lib/cargo/bin/coreutils/a b']",
+            ),
+            (
+                "image|all|neq: [/bin/cp, /usr/bin/df]",
+                "image|neq: [/bin/cp, /usr/bin/gnucp]; image|neq: [/usr/bin/df, /usr/bin/gnudf]",
+            ),
+            (
+                "image|endswith|all: [/bin/cat, /opt/foo]",
+                "image|endswith: [/bin/cat, /usr/lib/cargo/bin/coreutils/cat]; image|endswith: [/opt/foo]",
+            ),
+        ] {
+            let expected = Node::Map(
+                expected
+                    .split(';')
+                    .flat_map(|map| {
+                        let Node::Map(entries) = yaml::load(&format!("{{{map}}}")).unwrap() else {
+                            panic!("expected map");
+                        };
+                        entries
+                    })
+                    .collect(),
+            );
+            assert_eq!(expand(input), expected, "{input}");
+        }
+        for command in GNU_COMMANDS {
+            let value = Node::Str(format!("/usr/bin/{command}"));
+            assert_eq!(
+                linux_file_form(&value, false),
+                Some(Node::Str(format!("/usr/bin/gnu{command}")))
+            );
+        }
+        for condition in [
+            "image|contains: /bin/rm",
+            "image|startswith: /bin/rm",
+            "image|re: /bin/rm",
+            "image|windash: /bin/rm",
+            "image|base64: /bin/rm",
+            "image|base64offset: /bin/rm",
+            "image|utf16: /bin/rm",
+            "image|utf16le: /bin/rm",
+            "image|utf16be: /bin/rm",
+            "image|wide: /bin/rm",
+            "image: /bin/rm*",
+            "image: /bin/r?",
+            "image: /usr/bin/",
+            "image: /bin/x/id",
+            "image: /opt/id",
+            "command_line: /bin/rm",
+            "target_filename: /bin/rm",
+            "fields.Image: /bin/rm",
+            "image: null",
+            "image: 1",
+            "image: !never ''",
+        ] {
+            assert_eq!(
+                expand(condition),
+                yaml::load(&format!("{{{condition}}}")).unwrap(),
+                "{condition}"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_invocations_split_maps_without_renaming_identifiers() {
+        let mut node = yaml::load("selection_a: [{image|endswith: /nc, parent_image: /usr/bin/sh, user: root}, {image: /bin/cat, user: www}]\ncondition: 1 of selection*").unwrap();
+        accept_linux_images(&mut node, RawEventKind::ProcessCreate, true).unwrap();
+        let Node::Seq(maps) = get(&node, "selection_a").unwrap() else {
+            panic!("expanded list")
+        };
+        assert_eq!(maps.len(), 6);
+        for map in maps.iter().take(4) {
+            assert_eq!(get(map, "user").and_then(text), Some("root"));
+        }
+        assert_eq!(
+            get(&node, "condition").and_then(text),
+            Some("1 of selection*")
+        );
+        assert!(detection::parse(&node).is_ok());
+        let mut positive = yaml::load("selection: {image|endswith: /rm}\nfilter_a: {image|endswith: /rm}\ncondition: selection and not 1 of filter*").unwrap();
+        accept_linux_images(&mut positive, RawEventKind::ProcessCreate, true).unwrap();
+        assert!(matches!(get(&positive, "selection"), Some(Node::Seq(_))));
+        assert!(matches!(get(&positive, "filter_a"), Some(Node::Map(_))));
+        for condition in [
+            "selection and not selection",
+            "not 1 of selection*",
+            "all of selection* and not selection",
+            "not not not selection",
+        ] {
+            let mut node = yaml::load(&format!(
+                "selection: {{image|endswith: /rm}}\ncondition: {condition}"
+            ))
+            .unwrap();
+            accept_linux_images(&mut node, RawEventKind::ProcessCreate, true).unwrap();
+            assert_eq!(
+                get(&node, "selection"),
+                Some(&yaml::load("{image|endswith: [/rm, /gnurm]}").unwrap())
+            );
+        }
+        let node = yaml::load("selection: {image: /bin/rm}\ncondition: [selection, not selection]")
+            .unwrap();
+        assert!(negated_searches(&node).unwrap().contains("selection"));
+        let node = yaml::load("selection: {image: /bin/rm}\ncondition: not not selection").unwrap();
+        assert!(negated_searches(&node).unwrap().is_empty());
+    }
+
+    fn linux_image_map(count: usize) -> String {
+        let keys = [
+            "image",
+            "image|endswith",
+            "image|cased",
+            "image|expand",
+            "image|endswith|cased",
+            "image|cased|endswith",
+            "image|endswith|expand",
+            "image|expand|endswith",
+            "image|cased|expand",
+            "image|expand|cased",
+            "image|endswith|cased|expand",
+        ];
+        let fields = keys
+            .iter()
+            .take(count)
+            .map(|key| format!("{key}: /bin/rm"))
+            .chain(std::iter::once("parent_image|all: /bin/cat".into()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{{{fields}}}")
+    }
+
+    fn check_linux_map_limit(source: &str, expected_maps: Option<usize>) {
+        let mut node = yaml::load(source).unwrap();
+        let mut paths_only = node.clone();
+        accept_linux_images(&mut paths_only, RawEventKind::ProcessCreate, false).unwrap();
+        accept_linux_images(&mut node, RawEventKind::ProcessCreate, true).unwrap();
+        if let Some(expected_maps) = expected_maps {
+            let Node::Map(entries) = node else {
+                panic!("detection map")
+            };
+            let actual: usize = entries
+                .iter()
+                .filter(|(name, _)| name != "condition")
+                .map(|(_, body)| match body {
+                    Node::Seq(maps) => maps.len(),
+                    _ => 1,
+                })
+                .sum();
+            assert_eq!(actual, expected_maps);
+        } else {
+            assert_eq!(node, paths_only, "skip invocations across the entire rule");
+            let output = format!("{node:?}");
+            assert!(output.contains("/usr/bin/gnurm"));
+            assert!(output.contains("/usr/lib/cargo/bin/coreutils/cat"));
+        }
+    }
+
+    #[test]
+    fn linux_invocation_map_expansion_is_bounded() {
+        for (count, expected) in [(10, Some(MAX_LINUX_IMAGE_MAPS)), (11, None)] {
+            check_linux_map_limit(
+                &format!(
+                    "selection: {}\ncondition: selection",
+                    linux_image_map(count)
+                ),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn linux_invocation_map_limit_covers_all_maps_in_a_list() {
+        for (count, repeats, expected) in [
+            (9, 2, Some(MAX_LINUX_IMAGE_MAPS)),
+            (9, 3, None),
+            (10, 20, None),
+            (10, 80, None),
+        ] {
+            let aliases = std::iter::repeat_n("*map", repeats - 1)
+                .collect::<Vec<_>>()
+                .join(", ");
+            check_linux_map_limit(
+                &format!(
+                    "selection: [&map {}, {aliases}]\ncondition: selection",
+                    linux_image_map(count)
+                ),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn linux_invocation_map_limit_covers_all_selections() {
+        for (count, expected) in [(9, Some(MAX_LINUX_IMAGE_MAPS)), (10, None)] {
+            check_linux_map_limit(
+                &format!(
+                    "selection_a: &map {}\nselection_b: *map\ncondition: 1 of selection*",
+                    linux_image_map(count)
+                ),
+                expected,
+            );
+        }
+        // Crossing the budget in a later selection must also suppress the
+        // earlier selection's invocation alternatives.
+        check_linux_map_limit(
+            &format!(
+                "selection_a: {}\nselection_b: {{image: /bin/nc}}\ncondition: 1 of selection*",
+                linux_image_map(10)
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn linux_invocations_require_suitable_conditions_and_a_command_line_field() {
+        for (key, path) in [
+            ("image|endswith", "/nc"),
+            ("parent_image", "/usr/sbin/nc"),
+            ("image", "*/nc"),
+            ("image|endswith", "/bin/nc"),
+            ("image|expand", "/usr/bin/n\\%"),
+        ] {
+            assert!(
+                invocation_condition(key, &Node::Str(path.into()), RawEventKind::ProcessCreate)
+                    .is_some(),
+                "{key} {path}"
+            );
+        }
+        for (key, path) in [
+            ("image", "/nc"),
+            ("image|endswith", "iptables"),
+            ("image|endswith", "whoami"),
+            ("image|endswith", "crontab"),
+            ("image|endswith", "/a b"),
+            ("image|endswith", "/"),
+            ("image|endswith", "/tmp/nc"),
+            ("image", "/bin/n*"),
+            ("image|endswith", "/bin/n?"),
+            ("image|all", "/bin/nc"),
+            ("image|neq", "/bin/nc"),
+            ("image|contains", "/bin/nc"),
+            ("image|startswith", "/bin/nc"),
+            ("image|re", "/bin/nc"),
+            ("image|windash", "/bin/nc"),
+            ("target_filename", "/bin/nc"),
+            ("command_line", "/bin/nc"),
+        ] {
+            assert!(
+                invocation_condition(key, &Node::Str(path.into()), RawEventKind::ProcessCreate)
+                    .is_none(),
+                "{key} {path}"
+            );
+        }
+        assert!(
+            invocation_condition("image", &Node::Str("/bin/nc".into()), RawEventKind::Http)
+                .is_none()
+        );
+        let conditions = invocation_condition(
+            "image|cased",
+            &Node::Str("/bin/a.b+[c]".into()),
+            RawEventKind::ProcessCreate,
+        )
+        .unwrap();
+        assert_eq!(conditions.first().unwrap().0, "command_line|re");
+        assert_eq!(
+            conditions.first().unwrap().1,
+            Node::Seq(vec![Node::Str(
+                "^(?:-|/bin/|/usr/bin/|/sbin/|/usr/sbin/)?a\\.b\\+\\[c\\](?: |$)".into()
+            )])
+        );
     }
 
     #[test]

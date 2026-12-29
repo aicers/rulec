@@ -433,12 +433,48 @@
 //! - Conditions with `contains`, `endswith`, `re` or an encoding modifier
 //!   (`windash`, `base64`, `base64offset`, `utf16le`, `utf16be`, `utf16`,
 //!   `wide`), and conditions on other fields, `command_line` say, are left as
-//!   they are, as are the rules of Windows, Linux and network entries.
+//!   they are, as are the rules of Windows and network entries.
+//!
+//! Linux `image` and `parent_image` equality and `endswith` conditions also
+//! accept distribution-specific real paths. A final `/rm`, `/cp`, `/mv`,
+//! `/df` or `/true` gains a `gnu` prefix on its basename; `/bin` and
+//! `/usr/bin` forms use `/usr/bin/gnu<name>`. Other names directly below
+//! `/bin` or `/usr/bin` also accept `/usr/lib/cargo/bin/coreutils/<name>`.
+//! This includes leading-wildcard suffix patterns and applies under `not`
+//! and `neq` too. Lists retain OR semantics; `all` becomes an AND of lists
+//! of each value's alternatives. Case follows `cased`.
+//!
+//! A positive condition for a basename suffix (`/nc`, including `*/nc`)
+//! or a direct child of `/bin`, `/usr/bin`, `/sbin` or `/usr/sbin` also
+//! accepts that invoked name as the first word of `command_line` (or
+//! `parent_command_line`), if the record kind has that field. One regex per
+//! name accepts the bare name, a login-shell `-` prefix, or one of those
+//! four directories, followed by a space or end of text. Names containing
+//! whitespace, wildcards or another slash, and suffixes without a slash,
+//! do not gain this alternative. Each invocation alternative requires an
+//! image present and unequal to `/bin/busybox` and `/usr/bin/busybox`.
+//! The original image alternative remains. Maps split into lists of maps,
+//! preserving their other conditions and their selection names.
+//! Before splitting, the converter counts the projected maps across all
+//! selections and map lists in this rule conversion. If the total would
+//! exceed 1,024, it skips invocation alternatives for the entire rule.
+//! The rule retains its original conditions and real-file alternatives.
+//! The unexpanded rule must pass the normal 32-level expression-depth
+//! limit. Generated Linux alternatives may add at most three levels;
+//! the resulting rule remains within the bundle reader's nesting limit.
+//!
+//! Invocation alternatives are not added under `all`, `neq`, or in any
+//! selection used under an odd number of `not`s, including selection
+//! patterns. Rule `3be619f4-d9ec-4ea8-a173-18fdd01996ab` is also exempt:
+//! ufw routinely invokes iptables while configuring its own logging chains.
+//! Other fields, Windows and macOS output, and Linux `contains`,
+//! `startswith`, `re`, `windash` and encoding conditions are unchanged.
+//! `expand` follows the same handling as macOS path alternatives.
 //!
 //! The converter maps field names and `fieldref` targets, preserving values,
 //! modifiers and conditions, except for the header `null` tests and
-//! `/private` paths above. Unmapped field conditions retain their original
-//! key and become `!never ''`; unknown
+//! macOS and Linux path alternatives above. Unmapped field conditions retain
+//! their original key and become `!never ''`; unknown
 //! modifier names are checked before this replacement. Journald maps keyword
 //! lists to `fields.MESSAGE|contains: [values]`, and `sysmon_status` and
 //! `sysmon_error` map them to `event_title|contains: [values]`; other entries
@@ -470,8 +506,9 @@
 //! literal byte fragment between unescaped `*` and `?` in converted string
 //! condition values, with Sigma escapes decoded and the first fragment
 //! winning ties; regex, numeric, CIDR, fieldref, never and added conditions
-//! are excluded. It is taken from the values before `/private` forms are
-//! added, and is absent if no nonempty fragment exists.
+//! are excluded. It is taken before macOS and Linux alternatives are added,
+//! and is absent if no nonempty fragment exists. The engine does not use it
+//! for matching: an added alternative need not contain that fragment.
 //!
 //! ## Dropped rules and partial conditions
 //!
@@ -640,11 +677,12 @@
 //!   a limit on how many members a list has:
 //!   `f|windash|base64: ['a----', 'b----']` expands each member into 625
 //!   values, 1250 in all, and is read.
-//! - A detection nests `and`, `or` and `not` at most 32 deep, counting
+//! - A source detection nests `and`, `or` and `not` at most 32 deep, counting
 //!   those a search identifier's mappings and lists stand for, and a
 //!   `condition` nests `not` and parentheses at most 64 deep; a rule past
 //!   either is rejected as malformed. The first bound keeps every rule a
-//!   rule bundle stores readable from it.
+//!   rule bundle stores readable from it, including the three reserved
+//!   levels for generated Linux path alternatives.
 //! - A rule's YAML nests sequences and mappings at most 64 deep, the
 //!   rule's own top-level mapping included and every collection an alias
 //!   copies in counted where it lands; a rule past that is rejected as
