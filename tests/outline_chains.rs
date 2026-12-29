@@ -212,13 +212,54 @@ fn buffer_anchors_and_pcre_remain_distinct() {
         ));
         let expected = C::Unread;
         assert!(contains(&outlined.condition, &expected));
-        // Even precisely the expression emitted for a content chain has no
-        // provenance when originally authored as a regular expression.
+        // This is exactly the expression emitted for content:"abc" with
+        // depth 3; authored regexes still have no content provenance.
         let direct = Rule::from_yaml(&rule_text(
             "regex",
-            "    s:\n        uri|re: '\\x61\\x62\\x63'\n    condition: s\n",
+            "    s:\n        uri|re: '\\A\\x61\\x62\\x63'\n    condition: s\n",
         ))
         .unwrap();
         assert_eq!(direct.outline().condition, C::Unread);
+    }
+}
+
+#[test]
+fn initial_relative_content_retains_boundaries_and_case() {
+    for source in [Source::EtOpen, Source::SnortCommunity] {
+        let snort = source == Source::SnortCommunity;
+        for (options, expected, matching, nonmatching) in [
+            (
+                if snort {
+                    r#"content:"AbC",nocase,distance 0,within 3;"#
+                } else {
+                    r#"content:"AbC"; nocase; distance:0; within:3;"#
+                },
+                text("AbC", false, true, false),
+                b"aBcX".as_slice(),
+                b"xaBc".as_slice(),
+            ),
+            (
+                if snort {
+                    r#"content:"AbC",nocase,distance 1,within 3;"#
+                } else {
+                    r#"content:"AbC"; nocase; distance:1; within:3;"#
+                },
+                text("AbC", true, true, false),
+                b"xaBc".as_slice(),
+                b"aBc".as_slice(),
+            ),
+            (
+                if snort {
+                    r#"content:"AbC",nocase,within 4;"#
+                } else {
+                    r#"content:"AbC"; nocase; within:4;"#
+                },
+                text("AbC", true, true, false),
+                b"xaBc".as_slice(),
+                b"xxaBc".as_slice(),
+            ),
+        ] {
+            assert_chain(&converted(source, options), expected, matching, nonmatching);
+        }
     }
 }

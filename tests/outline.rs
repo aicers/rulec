@@ -104,6 +104,15 @@ fn wildcard_splits_and_invalid_fragments() {
     assert_case("uri.normalized|utf16le", "'ab'", expected.clone(), expected);
     let expected = text("YWJj", false, false, false);
     assert_case("uri.normalized|base64", "'abc'", expected.clone(), expected);
+    // The UTF-16 BOM and some encoded non-ASCII characters are not UTF-8.
+    assert_case("uri.normalized|utf16", "'abc'", C::Unread, C::Unread);
+    assert_case("uri.normalized|utf16le", "'é'", C::Unread, C::Unread);
+    assert_case(
+        "uri.normalized|utf16le",
+        "'é*ab'",
+        C::And(vec![C::Unread, text("a\0b\0", true, false, false)]),
+        C::Unread,
+    );
     let rule = read("uri.normalized|utf16be", "'a*b'", 0);
     // UTF-16 encoding preserves wildcard positions and exposes the produced bytes.
     assert_eq!(
@@ -230,6 +239,9 @@ fn boolean_structure_and_complete_metadata() {
         assert_eq!(outline.severity.as_deref(), rule.severity());
         assert_eq!(outline.os, Some(Os::Windows));
         assert_eq!(outline.kind, rule.kind());
+        let bundle = RuleBundle::new(rule.source(), vec![rule]).unwrap();
+        let restored = RuleBundle::from_bytes(&bundle.to_bytes().unwrap()).unwrap();
+        assert_eq!(restored.rules().first().unwrap().outline(), outline);
     }
     assert_eq!(read("uri.normalized", "'abc'", 0).outline().author, None);
 }
