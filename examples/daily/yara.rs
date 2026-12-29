@@ -26,36 +26,56 @@ const PREFIX: u64 = 128 * 1024;
 enum Number {
     Integer(i64),
     Float(f64),
+    // YARA stores literals above i64::MAX as unsigned. They exceed the cap,
+    // but are not valid operands for the signed arithmetic evaluated here.
+    Unsigned,
 }
 
 impl Number {
-    fn float(self) -> f64 {
+    fn float(self) -> Option<f64> {
         match self {
             // YARA promotes mixed arithmetic to f64, including its rounding.
-            Self::Integer(n) => n as f64,
-            Self::Float(n) => n,
+            Self::Integer(n) => Some(n as f64),
+            Self::Float(n) => Some(n),
+            Self::Unsigned => None,
         }
     }
 }
 
-fn constant_value(expr: &Expr<'_>) -> Option<Number> {
+#[derive(Clone, Copy)]
+enum Binding {
+    Count,
+    Number(Number),
+    Other,
+}
+
+fn constant_value(expr: &Expr<'_>, bindings: &BTreeMap<&str, Binding>) -> Option<Number> {
     use Number::{Float, Integer};
     match expr {
-        Expr::LiteralInteger(n) if !n.is_unsigned => Some(Integer(n.value)),
+        Expr::LiteralInteger(n) => Some(if n.is_unsigned {
+            Number::Unsigned
+        } else {
+            Integer(n.value)
+        }),
+        Expr::Ident(id) => match bindings.get(id.name) {
+            Some(Binding::Number(n)) => Some(*n),
+            _ => None,
+        },
         Expr::LiteralFloat(n) if n.value.is_finite() => Some(Float(n.value)),
-        Expr::Minus(n) => match constant_value(&n.operand)? {
+        Expr::Minus(n) => match constant_value(&n.operand, bindings)? {
             Integer(n) => n.checked_neg().map(Integer),
             Float(n) => Some(Float(-n)),
+            Number::Unsigned => None,
         },
-        Expr::BitwiseNot(n) => match constant_value(&n.operand)? {
+        Expr::BitwiseNot(n) => match constant_value(&n.operand, bindings)? {
             Integer(n) => Some(Integer(!n)),
-            Float(_) => None,
+            Float(_) | Number::Unsigned => None,
         },
         Expr::Add(n) | Expr::Sub(n) | Expr::Mul(n) | Expr::Div(n) | Expr::Mod(n) => {
             let mut operands = n.operands.iter();
-            let first = constant_value(operands.next()?)?;
+            let first = constant_value(operands.next()?, bindings)?;
             operands.try_fold(first, |lhs, rhs| {
-                let rhs = constant_value(rhs)?;
+                let rhs = constant_value(rhs, bindings)?;
                 if let (Integer(a), Integer(b)) = (lhs, rhs) {
                     return match expr {
                         Expr::Add(_) => a.checked_add(b),
@@ -67,7 +87,7 @@ fn constant_value(expr: &Expr<'_>) -> Option<Number> {
                     }
                     .map(Integer);
                 }
-                let (a, b) = (lhs.float(), rhs.float());
+                let (a, b) = (lhs.float()?, rhs.float()?);
                 let result = match expr {
                     Expr::Add(_) => a + b,
                     Expr::Sub(_) => a - b,
@@ -83,8 +103,10 @@ fn constant_value(expr: &Expr<'_>) -> Option<Number> {
         | Expr::BitwiseAnd(n)
         | Expr::BitwiseOr(n)
         | Expr::BitwiseXor(n) => {
-            let (Integer(a), Integer(b)) = (constant_value(&n.lhs)?, constant_value(&n.rhs)?)
-            else {
+            let (Integer(a), Integer(b)) = (
+                constant_value(&n.lhs, bindings)?,
+                constant_value(&n.rhs, bindings)?,
+            ) else {
                 return None;
             };
             match expr {
@@ -111,31 +133,37 @@ fn constant_value(expr: &Expr<'_>) -> Option<Number> {
     }
 }
 
-fn is_count(expr: &Expr<'_>, bindings: &BTreeMap<&str, bool>) -> bool {
+fn is_count(expr: &Expr<'_>, bindings: &BTreeMap<&str, Binding>) -> bool {
     match expr {
         Expr::PatternCount(_) => true,
-        Expr::Ident(id) => bindings.get(id.name).copied().unwrap_or(false),
+        Expr::Ident(id) => matches!(bindings.get(id.name), Some(Binding::Count)),
         _ => false,
     }
 }
 
 // Resolve declarations in lexical order, storing their meaning before a later
-// declaration can shadow a name. Non-count bindings must shadow counts too.
-fn count_bindings<'a>(walk: &DFSIter<'a>, expr: &Expr<'_>) -> BTreeMap<&'a str, bool> {
+// declaration can shadow a name. Unknown values must shadow known ones too.
+fn lexical_bindings<'a>(walk: &DFSIter<'a>, expr: &Expr<'_>) -> BTreeMap<&'a str, Binding> {
     let mut bindings = BTreeMap::new();
     for context in walk.contexts().rev() {
         match context {
             DFSContext::Body(Expr::With(with)) | DFSContext::WithDeclaration(Expr::With(with)) => {
                 for declaration in &with.declarations {
                     if declaration.expression.span().end() <= expr.span().start() {
-                        let count = is_count(&declaration.expression, &bindings);
-                        bindings.insert(declaration.identifier.name, count);
+                        let value = if is_count(&declaration.expression, &bindings) {
+                            Binding::Count
+                        } else {
+                            constant_value(&declaration.expression, &bindings)
+                                .map(Binding::Number)
+                                .unwrap_or(Binding::Other)
+                        };
+                        bindings.insert(declaration.identifier.name, value);
                     }
                 }
             }
             DFSContext::Body(Expr::ForIn(loop_expr)) => {
                 for variable in &loop_expr.variables {
-                    bindings.insert(variable.name, false);
+                    bindings.insert(variable.name, Binding::Other);
                 }
             }
             _ => {}
@@ -161,17 +189,13 @@ fn cap(text: &str) -> bool {
                 | Expr::Ne(b) => b,
                 _ => continue,
             };
-            let bindings = count_bindings(&walk, expr);
+            let bindings = lexical_bindings(&walk, expr);
             let pair = |count: &Expr<'_>, constant: &Expr<'_>| {
                 if !is_count(count, &bindings) {
                     return false;
                 }
-                // Unsigned literals exceed any scanner count; preserve their
-                // classification without evaluating overflowing signed arithmetic.
-                if matches!(constant, Expr::LiteralInteger(n) if n.is_unsigned) {
-                    return true;
-                }
-                constant_value(constant).is_some_and(|n| match n {
+                constant_value(constant, &bindings).is_some_and(|n| match n {
+                    Number::Unsigned => true,
                     Number::Integer(n) => {
                         n >= i64::try_from(MAX_MATCHES).expect("match limit fits i64")
                     }
@@ -305,18 +329,26 @@ fn license(comment: &str) -> Value {
 }
 
 fn repository_header(comment: &str) -> bool {
-    // Package headers open with the YARA-Forge title or directly with a
-    // Repository field. Any other opening line makes the block an ordinary note.
-    comment
+    let Some(block) = comment
         .strip_prefix("/*")
         .and_then(|block| block.strip_suffix("*/"))
-        .and_then(|block| {
-            block
-                .lines()
-                .map(header_field)
-                .find(|line| !line.is_empty())
-        })
-        .is_some_and(|line| line == "YARA Rule Set" || line.starts_with("Repository:"))
+    else {
+        return false;
+    };
+    let fields: Vec<_> = block.lines().map(header_field).collect();
+    let marker = fields.iter().position(|line| *line == "LICENSE");
+    let before_license = &fields[..marker.unwrap_or(fields.len())];
+    // A complete pair of package fields can follow decoration or description.
+    // Keep the title and short Repository form for headers with missing fields.
+    // Repository mentions in prose or in the license itself are not fields.
+    before_license
+        .iter()
+        .find(|line| !line.is_empty())
+        .is_some_and(|line| *line == "YARA Rule Set" || line.starts_with("Repository:"))
+        || (marker.is_some()
+            && before_license
+                .iter()
+                .any(|line| line.starts_with("Repository:")))
 }
 
 fn validate_count(input: usize, accepted: usize, private: usize, dropped: usize) -> Result<()> {
@@ -760,6 +792,203 @@ mod tests {
     }
 
     #[test]
+    fn numeric_with_bindings_match_direct_thresholds() {
+        let source = |condition: &str| {
+            format!("rule synthetic {{ strings: $a=\"synthetic\" condition: {condition} }}")
+        };
+        for (expression, expected) in [
+            ("999", false),
+            ("1000", true),
+            ("1001", true),
+            ("999.9", false),
+            ("1000.0", true),
+            ("0x400", true),
+            ("1KB", true),
+            ("500 + 500", true),
+            ("1200 - 200", true),
+            ("2 * 500", true),
+            ("3000\\3", true),
+            ("3000 % 2000", true),
+            ("500.25 * 2.0", true),
+            ("-(-1000)", true),
+            ("~(-1001)", true),
+            ("1 << 10", true),
+            ("3000 >> 1", true),
+            ("2001 & 2047", true),
+            ("1000 | 1", true),
+            ("1001 ^ 1", true),
+            ("(1 << 64) + 1000", true),
+            ("0xffffffffffffffff", true),
+            ("9223372036854775807 + 1", false),
+            ("1000\\0", false),
+            ("1000.0\\0.0", false),
+            ("1 << -1", false),
+            ("0xffffffffffffffff + 1", false),
+            ("filesize + 1000", false),
+            ("uint8(0) + 1000", false),
+            ("external + 1000", false),
+        ] {
+            for op in [">", ">=", "<", "<=", "==", "!="] {
+                for reverse in [false, true] {
+                    let comparison = |count: &str, limit: &str| {
+                        if reverse {
+                            format!("({limit}) {op} {count}")
+                        } else {
+                            format!("{count} {op} ({limit})")
+                        }
+                    };
+                    let direct = source(&comparison("#a", expression));
+                    let bound = source(&format!(
+                        "with limit = {expression}, alias = limit, n = #a, m = n : ({})",
+                        comparison("m", "alias")
+                    ));
+                    assert_eq!(AST::from(bound.as_str()).errors().len(), 0);
+                    assert_eq!(
+                        cap(&bound),
+                        expected,
+                        "{expression} {op}, reversed={reverse}"
+                    );
+                    assert_eq!(cap(&bound), cap(&direct));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_with_bindings_follow_lexical_declarations() {
+        for (condition, expected) in [
+            ("with base = 500, limit = base * 2 : (#a > limit)", true),
+            (
+                "with base = 1001 : (with limit = base - 1 : (#a > limit))",
+                true,
+            ),
+            (
+                "with limit = 1000 : (with limit = limit + 1 : (#a > limit))",
+                true,
+            ),
+            (
+                "with limit = 1000, saved = limit : (with limit = 1 : (#a > saved))",
+                true,
+            ),
+            (
+                "with limit = 1000 : (with limit = 999 : (#a > limit))",
+                false,
+            ),
+            (
+                "with limit = 999 : (with limit = 1000 : (#a > limit))",
+                true,
+            ),
+            (
+                "with limit = 1000 : ((with limit = 999 : (#a > limit)) or #a > limit)",
+                true,
+            ),
+            ("with limit = 1000 : (#a > limit) or #a > limit", true),
+            ("with limit = 999 : (#a > limit) or #a > limit", false),
+            ("with alias = limit, limit = 1000 : (#a > alias)", false),
+            (
+                "with limit = 1000, seen = math.to_number(#a > limit) : (seen == 1)",
+                true,
+            ),
+            (
+                "with seen = math.to_number(#a > limit), limit = 1000 : (seen == 1)",
+                false,
+            ),
+            (
+                "with limit = 1000 : (with seen = math.to_number(#a > limit), limit = 999 : (seen == 1))",
+                true,
+            ),
+            (
+                "with limit = 999 : (with seen = math.to_number(#a > limit), limit = 1000 : (seen == 1))",
+                false,
+            ),
+            (
+                "with limit = 1000, seen = math.to_number(with limit = 999 : (#a > limit)) : (seen == 1)",
+                false,
+            ),
+            ("(with limit = 1000 : (#a > 999)) or #a > limit", false),
+            ("with base = 500, limit = base + base : (#a > limit)", true),
+            (
+                "with base = 500, limit = base * 2 : (with base = 1 : (#a > limit))",
+                true,
+            ),
+            (
+                "with shift = 64, limit = (1 << shift) + 1000 : (#a > limit)",
+                true,
+            ),
+            (
+                "with divisor = 0, limit = 1000\\divisor : (#a > limit)",
+                false,
+            ),
+            (
+                "with value = 9223372036854775807, limit = value + 1 : (#a > limit)",
+                false,
+            ),
+            (
+                "with value = 1000, limit = value * filesize : (#a > limit)",
+                false,
+            ),
+            (
+                "with limit = 1000 : (with alias = limit, limit = 999 : (#a > alias))",
+                true,
+            ),
+            (
+                "with limit = 1000 : (for any limit in (1..2): (#a > limit))",
+                false,
+            ),
+            (
+                "with limit = 1000 : (for any limit in (1..2): (with alias = limit + 1000 : (#a > alias)))",
+                false,
+            ),
+            (
+                "with limit = 1000 : (for any i in (1..2): (#a > limit))",
+                true,
+            ),
+            (
+                "for any i in (1..2): (with limit = i + 1000 : (#a > limit))",
+                false,
+            ),
+            ("for any of ($a*): (with limit = 1000 : (# > limit))", true),
+            (
+                "with limit = 1000 : (with limit = external : (#a > limit))",
+                false,
+            ),
+            (
+                "with limit = 1000 : (with limit = filesize : (#a > limit))",
+                false,
+            ),
+            (
+                "with limit = 1000 : (with limit = uint8(0) : (#a > limit))",
+                false,
+            ),
+            (
+                "with limit = 1000 : (with limit = 1000\\0 : (#a > limit))",
+                false,
+            ),
+            ("with limit = 1000 : (filesize > limit)", false),
+            ("with limit = 1000, value = 1001 : (value > limit)", false),
+            ("with n = #a, limit = 1000 : (n + #b > limit)", false),
+            (
+                "with n = #a, limit = 1000 : (with n = limit : (n > limit))",
+                false,
+            ),
+            (
+                "with limit = 1000 : (with n = #a, limit = n : (n > limit))",
+                false,
+            ),
+            (
+                "with n = #a, limit = 1000 : (with n = limit : (#a > n))",
+                true,
+            ),
+        ] {
+            let source = format!(
+                "rule synthetic {{ strings: $a=\"synthetic\" $b=\"other\" condition: {condition} }}"
+            );
+            assert_eq!(AST::from(source.as_str()).errors().len(), 0, "{condition}");
+            assert_eq!(cap(&source), expected, "{condition}");
+        }
+    }
+
+    #[test]
     fn only_top_level_repository_headers_change_context() {
         let text = r#"/* Repository: synthetic/first
 LICENSE
@@ -767,9 +996,19 @@ MIT
 */
 private rule first { condition: false }
 // Repository: synthetic/line
-/* This sentence mentions Repository: synthetic/prose. */
+/* This sentence mentions Repository: synthetic/prose.
+LICENSE
+custom
+*/
 /* An ordinary note.
 Repository: synthetic/note
+*/
+/* An ordinary note mentioning a title:
+YARA Rule Set
+*/
+/* An ordinary license note.
+LICENSE
+Repository: synthetic/license-note
 */
 rule inside {
     strings: $a = "Repository: synthetic/string"
@@ -969,7 +1208,7 @@ rule missing { condition: false }"#;
         };
         let starred = |repo: &str, license: &str| {
             format!(
-                "/*\n * YARA Rule Set\n * Repository Name: Synthetic\n * Repository: {repo}\n * Retrieval Date: 2026-12-27\n * Number of Rules: 2\n *\n * \n * LICENSE\n * \n * {license}\n */\n"
+                "/**********************\n * Synthetic package description\n * Repository Name: Synthetic\n * Repository: {repo}\n * Retrieval Date: 2026-12-27\n * Number of Rules: 2\n *\n * \n * LICENSE\n * \n * {license}\n */\n"
             )
         };
         let known = [
@@ -979,10 +1218,10 @@ rule missing { condition: false }"#;
             &rule("helper"),
             &rule("duplicate"),
             // The second supported decoration has no stars.
-            "/*\nYARA Rule Set\nRepository Name: Synthetic\nRepository: synthetic/second\n\nLICENSE\n\nBSD License\n*/\n",
+            "/*\nSynthetic package description\nRepository Name: Synthetic\nRepository: synthetic/second\n\nLICENSE\n\nBSD License\n*/\n",
             &rule("second"),
             &rule("duplicate"),
-            "/* An ordinary note.\n * YARA Rule Set\n * Repository: synthetic/note\n * LICENSE\n * custom\n */\n",
+            "/* An ordinary note about YARA Rule Set.\n * This mentions Repository: synthetic/note\n * LICENSE\n * custom\n */\n",
             "/* YARA Rule Set notes\nRepository: synthetic/prose */\n// YARA Rule Set\n// Repository: synthetic/line\n",
             "rule inside { meta: author=\"Synthetic\" license_url=\"L\" strings: $a=\"/* YARA Rule Set */\"\n/* YARA Rule Set\nRepository: synthetic/body */\ncondition: $a }\n",
             &rule("later"),
@@ -1063,6 +1302,105 @@ rule missing { condition: false }"#;
                 (&json!("unknown"), &empty),
             ]
         );
+    }
+
+    #[test]
+    fn descriptive_headers_preserve_license_groups_and_private_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let mut text = String::from("/* Name: core\nCreation Date: 2026-12-27 */\n");
+        let cases = [
+            ("drl", "DRL 1.1", "DRL 1.1"),
+            ("bsd", "BSD-3-Clause", "BSD"),
+            ("apache", "Apache 2.0", "Apache 2.0"),
+            (
+                "gpl",
+                "GPL-3.0\n\nThird party Apache License Version 2.0",
+                "GPL-3.0",
+            ),
+            ("mit", "MIT", "MIT"),
+            ("custom_one", "synthetic private permission", "unknown"),
+            ("custom_two", "synthetic private permission", "unknown"),
+            (
+                "custom_three",
+                "different synthetic private permission",
+                "unknown",
+            ),
+            ("empty", "", "unknown"),
+        ];
+        for (id, license, _) in cases {
+            let visibility = if id == "mit" { "" } else { "private " };
+            let body = if id == "custom_two" {
+                "strings: $a=\"synthetic cap marker\" condition: with limit = 1000 : (#a >= limit)"
+            } else {
+                "condition: false"
+            };
+            text.push_str(&format!(
+                "/***********************\n * Synthetic rules from a repository\n * Repository: synthetic/{id} *\n * LICENSE\n * {license}\n */\n{visibility}rule {id} {{ meta: author=\"Synthetic\" license_url=\"L\" {body} }}\n"
+            ));
+        }
+        // A later declaration must not move the first rule to another group.
+        text.push_str(
+            "/* Synthetic duplicate package\nRepository: synthetic/duplicate\nLICENSE\nMIT\n*/\nrule custom_one { meta: author=\"Synthetic\" license_url=\"L\" condition: false }\n",
+        );
+        let (_, contexts, _) = inspect(&text);
+        for (id, license, kind) in cases {
+            let context = contexts.get(id).unwrap();
+            assert_eq!(context["repository"], format!("synthetic/{id}"));
+            assert_eq!(context["license_kind"], kind);
+            assert_eq!(context["license_hash"], digest(license.as_bytes()));
+        }
+        let report = convert_core(root.path(), &text);
+        assert!(report["error"].is_null());
+        assert_eq!(report["input_count"], 10);
+        assert_eq!(report["private_count"], 8);
+        assert_eq!(
+            report["licenses"],
+            json!({
+                "DRL 1.1":1,"BSD":1,"Apache 2.0":1,"GPL-3.0":1,"MIT":1,"unknown":4
+            })
+        );
+        assert_eq!(report["unknown_licenses"].as_array().unwrap().len(), 4);
+        assert_eq!(report["unknown_license_rules"].as_array().unwrap().len(), 4);
+        for group in report["unknown_licenses"].as_array().unwrap() {
+            let id = group["repository"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("synthetic/")
+                .unwrap();
+            assert_eq!(
+                group["license_hash"],
+                contexts.get(id).unwrap()["license_hash"]
+            );
+        }
+        let retained =
+            rulec::YaraBundle::from_bytes(&fs::read(root.path().join("yara.bundle")).unwrap())
+                .unwrap();
+        assert_eq!(retained.rules().len(), 9);
+        let counted = retained
+            .rules()
+            .iter()
+            .find(|rule| rule.id == "custom_two")
+            .unwrap();
+        assert_eq!(
+            report["match_cap"],
+            json!([{
+                "id":"custom_two", "author":"Synthetic",
+                "logic_hash":digest(counted.text.as_bytes())
+            }])
+        );
+        assert_eq!(
+            report["licenses"]
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|count| count.as_u64().unwrap())
+                .sum::<u64>(),
+            9
+        );
+        let public = report.to_string();
+        assert!(!public.contains("synthetic private permission"));
+        assert!(!public.contains("Third party Apache"));
+        assert!(!public.contains("condition:"));
     }
 
     #[test]
@@ -1328,7 +1666,8 @@ rule counted { meta:author="@Synthetic" license_url="L" logic_hash="counted-logi
         let root = tempfile::tempdir().unwrap();
         let text = r#"/* Name: core
 Creation Date: 2026-12-27 */
-/* Repository: synthetic/known
+/* Synthetic package description
+Repository: synthetic/known
 LICENSE
 MIT
 */
@@ -1349,7 +1688,7 @@ synthetic custom permission
 rule counted {
     meta: author="@Synthetic" license_url="L" logic_hash="synthetic-count-logic"
     strings: $a="synthetic count marker"
-    condition: $a and with n = #a, m = n : (m < 1001)
+    condition: $a and with n = #a, m = n, base = 500, limit = base * 2, alias = limit : (m < alias)
 }
 /* Repository: synthetic/missing */
 rule missing { meta: author="Synthetic" license_url="L" condition: false }

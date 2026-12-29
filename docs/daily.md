@@ -722,17 +722,16 @@ and common BSD names), known headings and standard grant/redistribution
 wording in the
 primary heading or opening grant. Later third-party notices do not determine
 the primary license. Duplicate rule IDs retain the first declaration's
-repository and license context, matching conversion. Only top-level block
-comments whose first nonempty line, after removing decorative stars and
-whitespace, is `YARA Rule Set` or begins with `Repository:` start a new
-context. In the usual package header `YARA Rule Set` is followed by
-`Repository Name:`, `Repository:`, other package fields and `LICENSE`; the
-`Repository:` field need not come first and is read from the lines before
-`LICENSE`. The short `/* Repository: ...` form is also recognized. Blocks
-opening with other text, even if a later line begins with `Repository:`,
-line comments, prose, rule-body comments and strings do not change the
-context. Every new header resets it: missing repository or license
-information uses `unknown` for that field instead of inheriting it.
+repository and license context, matching conversion. Top-level block comments
+with a `Repository:` field before a `LICENSE` marker start a new context even
+when decorative or descriptive lines precede those fields. Fields occupy their
+own lines after removing decorative stars and whitespace; incidental prose
+mentions are not fields. Headers whose first nonempty line is `YARA Rule Set`
+or starts with `Repository:` also reset context when fields are missing,
+including the short `/* Repository: ...` form. Repository fields inside license
+text, line comments, rule-body comments and strings do not change context.
+Every new header resets it: missing repository or license information uses
+`unknown` for that field instead of inheriting it.
 Unversioned Apache/GPL, LGPL-3.0, AGPL-3.0 and Apache License 1.1
 remain unknown. Missing text is unknown. Counts and baseline
 changes are reported; unknown licenses do not discard rules. Repository
@@ -740,11 +739,14 @@ and license-text hash identify unknown-license candidates. Conditions that
 compare string match counts with constants at least the scanner's shared
 1,000-match limit are reported, including reversed comparisons, integer and
 floating-point arithmetic, bitwise operations, unary minus, parentheses,
-hexadecimal and KB constants and loops over strings. Match-count aliases bound
-by `with`, including alias chains, follow lexical scope and name shadowing.
-Sums of counts and bindings to other values are not treated as count aliases.
-Expressions depending
-on file contents, loop variables or external values are not constants.
+hexadecimal and KB constants and loops over strings. Both match-count aliases
+and fixed numeric thresholds bound by `with` are resolved, including alias
+chains and supported arithmetic on numeric bindings. Declarations are evaluated
+in lexical order with nested scopes and name shadowing. All six comparison
+operators and either operand order are checked. Sums of counts and bindings to
+other values are not treated as count aliases. Expressions depending on file
+contents, loop variables or external values are not constants, including when
+bound through `with`.
 Arithmetic overflow and division by zero do not produce findings.
 Shifts follow YARA-X: left shifts discard high bits, signed right shifts
 extend the sign, and shifts by 64 or more yield zero.

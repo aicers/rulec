@@ -194,6 +194,46 @@ class YaraTests(unittest.TestCase):
             self.assertEqual([(c['details']['repository'], c['details']['license_hash']) for c in candidates], groups)
             self.assertEqual([c['marker'] for c in candidates], [f'<!-- rulec-yara:license:{hashlib.sha256(json.dumps(group).encode()).hexdigest()} -->' for group in groups])
 
+    def test_corrected_inspection_reports_feed_deltas_and_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            # Synthetic public projection: private rules count in licenses too.
+            kinds = ('DRL 1.1', 'BSD', 'Apache 2.0', 'GPL-3.0', 'MIT', 'unknown')
+            licenses = {kind: 1 for kind in kinds}
+            licenses['unknown'] = 3
+            summary = {'source_version': {'version': '1'}, 'accepted': {'yara': 6}, 'dropped': {}}
+            old = {'source': 'yara_forge', 'error': None, 'summary': summary, 'accepted_ids': [], 'private_count': 2, 'licenses': {kind: 0 for kind in kinds}}
+            old['licenses']['unknown'] = 8
+            license_hash = hashlib.sha256(b'synthetic permission').hexdigest()
+            groups = [('synthetic/one', license_hash), ('synthetic/two', license_hash), ('synthetic/one', hashlib.sha256(b'').hexdigest())]
+            fallback = hashlib.sha256(b'synthetic rule text').hexdigest()
+            caps = [{'id': name, 'author': '@synthetic', 'logic_hash': logic} for name, logic in [('counted', 'stable'), ('other', 'stable'), ('fallback', fallback)]]
+            new = {**old, 'licenses': licenses, 'match_cap': caps, 'unknown_licenses': [{'repository': repo, 'license_kind': 'unknown', 'license_hash': digest} for repo, digest in groups]}
+            run.save(output / 'yara_forge.json', new)
+            delta = run.delta([new], [old])['sources'][0]
+            self.assertEqual(delta['license_delta'], {**{kind: 1 for kind in kinds}, 'unknown': -5})
+            self.assertEqual(sum(licenses.values()), summary['accepted']['yara'] + new['private_count'])
+            self.assertEqual(delta['private_delta'], 0)
+            candidates = yara.candidates(output)
+            keys = [('cap', [entry['id'], entry['logic_hash']]) for entry in caps] + [('license', list(group)) for group in groups]
+            markers = [f'<!-- rulec-yara:{kind}:{hashlib.sha256(json.dumps(key).encode()).hexdigest()} -->' for kind, key in keys]
+            self.assertEqual([c['marker'] for c in candidates], markers)
+            self.assertEqual(len(set(markers)), 6)
+            planned, deferred = run.issue_plan(candidates * 2, [])
+            self.assertEqual(len(planned), 6)
+            self.assertEqual(deferred, [])
+            for state in ('open', 'closed'):
+                self.assertEqual(run.issue_plan(candidates, [{'state': state, 'body': marker} for marker in markers]), ([], []))
+            for candidate in candidates:
+                body = yara.body(candidate, {'run_url': 'synthetic-run'})
+                self.assertNotIn('synthetic permission', body)
+                self.assertNotIn('synthetic rule text', body)
+            new['match_cap'][0]['logic_hash'] = 'changed'
+            run.save(output / 'yara_forge.json', new)
+            changed = yara.candidates(output)
+            self.assertNotEqual(changed[0]['marker'], markers[0])
+            self.assertEqual([c['marker'] for c in changed[1:]], markers[1:])
+
     def test_shared_quota_and_independent_candidates_on_et_failure(self):
         class Api:
             def issues(self): return []
