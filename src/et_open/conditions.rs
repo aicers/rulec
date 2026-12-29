@@ -6,7 +6,7 @@ use super::{
     data::{self, Direction},
     parse::{Header, Pattern, Value},
 };
-use crate::{Cidr, HEADER_BLOCK_HEADERS, reason};
+use crate::{Cidr, HEADER_BLOCK_HEADERS, ReadError, Rule, expr::ContentFragment, reason, yaml};
 
 /// The range holding every IPv6 address and no IPv4 address.
 const ANY_IPV6: &str = "::/0";
@@ -16,6 +16,7 @@ const ANY_BYTE: &str = r"[\x00-\xff]";
 pub(crate) struct Detection {
     pub yaml: String,
     next: usize,
+    chains: BTreeMap<String, Vec<ContentFragment>>,
     truth: Option<String>,
 }
 
@@ -34,6 +35,11 @@ pub(crate) fn byte_value(bytes: &[u8]) -> String {
 }
 
 impl Detection {
+    pub(crate) fn read_rule(&self, text: &str) -> Result<Rule, ReadError> {
+        let node = yaml::load(text).map_err(|e| ReadError::Format(format!("YAML: {e}")))?;
+        Rule::from_node_with_chains(node, &self.chains)
+    }
+
     fn leaf(&mut self, field: &str, modifier: &str, value: &str) -> String {
         let id = format!("s{}", self.next);
         self.next += 1;
@@ -608,11 +614,42 @@ fn chain_condition(
             regex.push_str(r"\z");
         }
     }
-    Ok(detection.leaf(
+    let id = detection.leaf(
         field,
         if caseless { "|re|i" } else { "|re" },
         &quote(&regex),
-    ))
+    );
+    // A standalone PCRE has no retained content provenance.
+    if chain.iter().any(|p| matches!(p.value, Value::Content(_))) {
+        let fragments = chain
+            .iter()
+            .enumerate()
+            .map(|(index, p)| {
+                let bytes = match &p.value {
+                    Value::Content(bytes) => Some(bytes.clone()),
+                    Value::Pcre { .. } => None,
+                };
+                let fixed_at_start = index == 0
+                    && (p.start
+                        || bytes.as_ref().is_some_and(|bytes| {
+                            let len = u64::try_from(bytes.len()).ok();
+                            if p.relative() {
+                                p.distance.unwrap_or(0) == 0 && p.within == len
+                            } else {
+                                p.offset.unwrap_or(0) == 0 && p.depth == len
+                            }
+                        }));
+                ContentFragment {
+                    bytes,
+                    open_start: !fixed_at_start,
+                    open_end: !p.end,
+                    cased: !p.nocase,
+                }
+            })
+            .collect();
+        detection.chains.insert(id.clone(), fragments);
+    }
+    Ok(id)
 }
 
 fn pcre_chain_safe(expression: &str, relative: bool, cursor_used: bool) -> bool {

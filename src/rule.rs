@@ -1,6 +1,6 @@
 //! Clumit Sigma rules and how they are read.
 
-use std::str::FromStr;
+use std::{collections::BTreeMap, str::FromStr};
 
 use giganto_client::RawEventKind;
 use serde::{Deserialize, Serialize};
@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     attrs::{Model, Os, Source},
     detection,
-    expr::Expr,
+    expr::{ContentFragment, Expr},
+    outline::{self, RuleOutline},
     reason,
     yaml::{self, Node},
 };
@@ -109,6 +110,13 @@ impl Rule {
     }
 
     pub(crate) fn from_node(node: Node) -> Result<Self, ReadError> {
+        Self::from_node_with_chains(node, &BTreeMap::new())
+    }
+
+    pub(crate) fn from_node_with_chains(
+        node: Node,
+        chains: &BTreeMap<String, Vec<ContentFragment>>,
+    ) -> Result<Self, ReadError> {
         validate_never(&node, NeverPosition::Root)?;
         let Node::Map(entries) = node else {
             return Err(ReadError::Format(
@@ -202,7 +210,11 @@ impl Rule {
         let kind = logsource(get("logsource"))?;
         let detection = get("detection")
             .ok_or_else(|| ReadError::Format("the rule has no `detection`".to_string()))?;
-        let (detection, fields) = detection::parse(detection)?;
+        let (detection, fields) = if chains.is_empty() {
+            detection::parse(detection)?
+        } else {
+            detection::parse_with_chains(detection, chains)?
+        };
 
         Ok(Self {
             source,
@@ -224,6 +236,26 @@ impl Rule {
             detection,
             fields,
         })
+    }
+
+    /// Returns the rule's metadata and the text-only outline of its detection.
+    ///
+    /// The outline describes text requirements; it is not a matcher. See
+    /// the crate's outline translation table for the meaning of unread conditions.
+    #[must_use]
+    pub fn outline(&self) -> RuleOutline {
+        RuleOutline {
+            source: self.source,
+            source_rule_id: self.source_rule_id.clone(),
+            title: self.title.clone(),
+            author: self.author.clone(),
+            classification: self.classification.clone(),
+            techniques: self.techniques.clone(),
+            severity: self.severity.clone(),
+            os: self.os,
+            kind: self.kind,
+            condition: outline::condition(&self.detection, false),
+        }
     }
 
     /// Returns the source the rule comes from.

@@ -1,12 +1,12 @@
 //! Reads the `detection` section of a rule: search identifiers, field
 //! conditions with their modifiers, and the condition.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     cidr::Cidr,
     condition,
-    expr::{Cmp, Expr, Leaf, Piece, RegexPattern, StrPattern, Test},
+    expr::{Cmp, ContentFragment, Expr, Leaf, Piece, RegexPattern, StrPattern, Test},
     rule::ReadError,
     yaml::Node,
 };
@@ -44,16 +44,27 @@ fn format_err(message: impl Into<String>) -> ReadError {
 /// every field name its search identifiers use, sorted and without
 /// repeats — those of identifiers the condition leaves out included.
 pub(crate) fn parse(detection: &Node) -> Result<(Expr, Vec<String>), ReadError> {
-    parse_with_depth(detection, MAX_DEPTH)
+    parse_with_chains(detection, &BTreeMap::new())
 }
 
 /// Reads generated path alternatives after the unexpanded rule has passed
 /// the ordinary reader, reserving bounded depth for the added expressions.
 pub(crate) fn parse_path_expansion(detection: &Node) -> Result<(Expr, Vec<String>), ReadError> {
-    parse_with_depth(detection, MAX_PATH_EXPANSION_DEPTH)
+    parse_with_depth(detection, MAX_PATH_EXPANSION_DEPTH, &BTreeMap::new())
 }
 
-fn parse_with_depth(detection: &Node, max_depth: usize) -> Result<(Expr, Vec<String>), ReadError> {
+pub(crate) fn parse_with_chains(
+    detection: &Node,
+    chains: &BTreeMap<String, Vec<ContentFragment>>,
+) -> Result<(Expr, Vec<String>), ReadError> {
+    parse_with_depth(detection, MAX_DEPTH, chains)
+}
+
+fn parse_with_depth(
+    detection: &Node,
+    max_depth: usize,
+    chains: &BTreeMap<String, Vec<ContentFragment>>,
+) -> Result<(Expr, Vec<String>), ReadError> {
     let Node::Map(entries) = detection else {
         return Err(format_err("`detection` is not a mapping"));
     };
@@ -64,7 +75,14 @@ fn parse_with_depth(detection: &Node, max_depth: usize) -> Result<(Expr, Vec<Str
         if name == "condition" {
             conditions = Some(body);
         } else {
-            let expr = search(name, body)?;
+            let mut expr = search(name, body)?;
+            if let Expr::Leaf(Leaf {
+                test: Test::Regex(regex),
+                ..
+            }) = &mut expr
+            {
+                regex.content_chain = chains.get(name).cloned();
+            }
             searches.push((name.as_str(), expr));
         }
     }
@@ -615,6 +633,7 @@ fn value_tests(
             };
             Test::Regex(RegexPattern {
                 expr,
+                content_chain: None,
                 caseless: mods.contains(&Modifier::ReI),
                 multiline: mods.contains(&Modifier::ReM),
                 dotall: mods.contains(&Modifier::ReS),

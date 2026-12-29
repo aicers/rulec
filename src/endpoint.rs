@@ -912,6 +912,7 @@ mod tests {
                 field: "image".into(),
                 test: Test::Regex(RegexPattern {
                     expr: "(?=a)".into(),
+                    content_chain: None,
                     caseless: false,
                     multiline: false,
                     dotall: false,
