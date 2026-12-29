@@ -18,7 +18,7 @@ yara-x-parser = { version = "=1.25.0", optional = true }
 # Measures per-thread CPU time for reproducible conversion screening.
 cpu-time = { version = "1", optional = true }
 # Endpoint pack types and the evaluator used to verify translated rules.
-senta-protocol = { git = "https://github.com/aicers/senta-protocol.git", tag = "0.10.0", features = ["rules"], optional = true }
+senta-protocol = { git = "https://github.com/aicers/senta-protocol.git", tag = "0.11.2", features = ["rules"], optional = true }
 # Compiles translated PCRE patterns with the endpoint evaluator settings.
 regex = { version = "1", optional = true }
 # Parses quoted, multiline caller-supplied indicator CSV records.

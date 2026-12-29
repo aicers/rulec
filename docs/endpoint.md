@@ -5,7 +5,7 @@ The optional `endpoint` feature exports `rulec::endpoint`. Call
 SigmaHQ release or emerging-threat rules. Other sources and mixed-source input
 return errors. No archive is opened and no network access occurs.
 
-The result contains senta-protocol 0.10.0 `EndpointRule` values and a serializable
+The result contains senta-protocol 0.11.2 `EndpointRule` values and a serializable
 `Summary`. Rules are strictly sorted by source tag, upstream ID and kind;
 summary lists are sorted as well. Every input rule contributes once to either
 `retained` (by Giganto kind name) or `dropped` (by reason, with upstream ID and
